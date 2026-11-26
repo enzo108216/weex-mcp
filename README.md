@@ -53,6 +53,28 @@ When Trade is disabled, its 26 tools are omitted from `tools/list`; direct calls
 still fail closed with `module_disabled`. Selecting a runtime profile does not
 enable Trade.
 
+### Candidate MCP/Trader boundary contract
+
+The reviewed next-generation MCP/Trader boundary is recorded as
+`CANDIDATE_NEEDS_IMPLEMENTATION`. It is not active runtime behavior: the
+current `0.2.0` catalog, preview/confirm flow, manifest version 1, and tool
+contract version 1 remain authoritative until the coordinated implementation
+and release gates pass.
+
+The candidate boundary digest is
+`sha256:bf2e49afa2111210977c21399ec6af4083752811290eae7e9afee8c14861be90`.
+Its reviewed compatibility policies include `BC-ERR-001` (stable typed errors
+replace arbitrary upstream error payloads) and `BC-PARTNER-001` (Partner data
+is limited to documented fields and hidden-container metadata). The
+self-contained implementation contract, 79-capability inventory, and exact
+field-source matrix are maintained in the official
+[WEEX Agent Skills repository](https://github.com/weex-labs/weex-agent-skills/tree/main/skills/weex-trader-skill/references).
+From the matching Agent Skills checkout, run
+`python3 skills/weex-trader-skill/scripts/verify_mcp_boundary_pair.py --mcp-root <this-checkout>`
+to verify the complete candidate digest set. Source baseline revisions stay in
+the contract; the final two candidate commits are recorded externally to avoid
+a self-referential commit hash.
+
 ## Installation
 
 The source tree is prepared as version `0.2.0`, but that version is currently

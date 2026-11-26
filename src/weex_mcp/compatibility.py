@@ -8,6 +8,21 @@ MANIFEST_VERSION = 1
 TOOL_CONTRACT_VERSION = "1"
 _RUNTIME_PROFILES = frozenset({"default", "local_user", "broker_server"})
 
+# Reviewed implementation metadata for the coordinated MCP/Trader migration.
+# This is deliberately excluded from the active v1 compatibility manifest.
+BOUNDARY_CONTRACT_CANDIDATE = {
+    "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
+    "schema_version": 1,
+    "boundary_contract_digest": "sha256:bf2e49afa2111210977c21399ec6af4083752811290eae7e9afee8c14861be90",
+    "direct_tools_digest": "sha256:7a25945e4f879fa21d5442fd8741c1d0331d510b1f2b7a38a204cb36eee2831f",
+    "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
+    "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
+    "matrix_digest": "sha256:cf98b6645eb3712522d08af1871b50ab5803e18b5b4eea586c691eca50a865b8",
+    "replacement_change_ids": ["BC-ERR-001", "BC-PARTNER-001"],
+    "source_skill_baseline_commit": "a5f2cdaf506adb7b75de706701116bcdb09166d0",
+    "source_openapi_main": "cc9b95b9db6e61c7e10176b5b70fb05b05b0146c",
+}
+
 
 def build_compatibility_manifest(
     *,

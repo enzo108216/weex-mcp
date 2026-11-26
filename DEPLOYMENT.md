@@ -1,5 +1,25 @@
 # WEEX MCP deployment
 
+## Candidate MCP/Trader boundary contract
+
+The coordinated MCP/Trader migration is pinned as
+`CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
+`sha256:bf2e49afa2111210977c21399ec6af4083752811290eae7e9afee8c14861be90`.
+It is not active runtime behavior and must not be used to advertise a changed
+tool catalog, credential boundary, or authorization protocol before the
+implementation, cross-version, staging, and release gates pass.
+
+The candidate includes `BC-ERR-001` and `BC-PARTNER-001`. Rollout notes must
+state that arbitrary upstream error objects and undocumented Partner nested
+values are narrowed to reviewed typed projections. Old/new MCP and Trader
+combinations must fail closed; no request-level fallback, shadow write, or
+dual-send is permitted.
+
+Before implementation work, run the tracked Agent Skills pair validator with
+this checkout as `--mcp-root`. It must match the complete candidate metadata;
+the final Skill/MCP candidate commit pair is recorded outside the contract to
+avoid a self-referential commit hash.
+
 Transport and runtime profile are separate choices:
 
 - `default`: used by `weex-mcp stdio` and `build_default_service`. It exposes

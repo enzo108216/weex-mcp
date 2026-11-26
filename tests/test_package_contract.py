@@ -62,6 +62,24 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("host", readme.lower())
         self.assertIn("not", readme.lower())
 
+    def test_candidate_mcp_skill_boundary_is_documented_without_claiming_activation(self):
+        readme = (ROOT / "README.md").read_text()
+        deployment = (ROOT / "DEPLOYMENT.md").read_text()
+
+        for text in (readme, deployment):
+            self.assertIn("CANDIDATE_NEEDS_IMPLEMENTATION", text)
+            self.assertIn("BC-ERR-001", text)
+            self.assertIn("BC-PARTNER-001", text)
+            self.assertIn(
+                "sha256:bf2e49afa2111210977c21399ec6af4083752811290eae7e9afee8c14861be90",
+                text,
+            )
+            self.assertIn("not active runtime behavior", text)
+        self.assertIn(
+            "https://github.com/weex-labs/weex-mcp",
+            readme,
+        )
+
     def test_source_tree_excludes_uncontracted_rate_limiting(self):
         self.assertFalse((ROOT / "src" / "weex_mcp" / "rate_limit.py").exists())
 
