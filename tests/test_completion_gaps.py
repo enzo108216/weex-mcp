@@ -3,16 +3,17 @@ import unittest
 
 
 class FakeSecretProvider:
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
-            key_id=str(credential_argument["key_id"]),
+            key_id=invocation_context.credential_binding.binding_id,
             api_key="AK_TEST",
             api_secret="SK_TEST",
             api_passphrase="PP_TEST",
-            permissions=frozenset([required_permission]),
-            fingerprint="fp_test",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
@@ -35,9 +36,9 @@ class FakeMarketRulesAdapter:
 
 class CompletionGapTests(unittest.TestCase):
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a", request_id="request_a")
+        return authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a", request_id="request_a")
 
     def _trade_credential(self):
         return {
@@ -48,9 +49,16 @@ class CompletionGapTests(unittest.TestCase):
         }
 
     def test_default_trade_preview_with_credential_ref_requires_provider_and_creates_no_preview(self):
+        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
         from weex_mcp.service import build_default_service
 
-        response = build_default_service(trade_enabled=True).handle_jsonrpc(
+        response = build_default_service(
+            trade_enabled=True,
+            trade_adapter=WeexTradeRestAdapter(
+                secret_provider=UnconfiguredSecretProvider()
+            ),
+        ).handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": "default_preview",
@@ -77,7 +85,7 @@ class CompletionGapTests(unittest.TestCase):
         self.assertEqual(response["result"]["error"]["code"], "secret_provider_unconfigured")
         self.assertNotIn("preview_id", response["result"])
 
-    def test_trade_preview_resolves_provider_with_read_only_access_probe(self):
+    def test_trade_place_preview_uses_public_rules_without_account_probe(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
         from weex_mcp.service import build_default_service
 
@@ -113,9 +121,7 @@ class CompletionGapTests(unittest.TestCase):
         )
 
         self.assertTrue(response["result"]["ok"])
-        self.assertEqual(len(network_calls), 1)
-        self.assertEqual(network_calls[0]["method"], "GET")
-        self.assertEqual(network_calls[0]["url"], "https://api-spot.weex.com/api/v3/account")
+        self.assertEqual(network_calls, [])
 
     def test_trade_preview_fails_when_provider_is_unconfigured(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
@@ -199,19 +205,18 @@ class CompletionGapTests(unittest.TestCase):
             secret_provider=FakeSecretProvider(),
             transport=lambda prepared, timeout: b'{"code":"0","data":{}}',
         )
-        credential = {"type": "credential_ref", "ref": "ref", "key_id": "key"}
         with self.assertRaises(WeexRestBusinessError):
-            adapter.get_balance(market="spot", trading_mode="live", credential_argument=credential, context=self._context())
+            adapter.get_balance(market="spot", trading_mode="live", context=self._context())
         with self.assertRaises(WeexRestBusinessError):
             adapter.get_positions(
-                market="futures", trading_mode="live", credential_argument=credential, context=self._context()
+                market="futures", trading_mode="live", context=self._context()
             )
 
     def test_trade_rejection_is_an_outer_error_and_is_not_cached(self):
         from weex_mcp.service import build_default_service
 
         class RejectingAdapter:
-            def resolve_credential(self, *, credential_argument, context):
+            def resolve_credential(self, *, context, required_capabilities):
                 from weex_mcp.secret_provider import ResolvedWeexCredential
 
                 return ResolvedWeexCredential(
@@ -219,11 +224,12 @@ class CompletionGapTests(unittest.TestCase):
                     api_key="AK_FAKE",
                     api_secret="SK_FAKE",
                     api_passphrase="PP_FAKE",
-                    permissions=frozenset(["TRADE"]),
-                    fingerprint="rejecting-fp",
+                    permissions=required_capabilities,
+                    fingerprint=context.credential_binding.credential_fingerprint,
+                    valid_until=context.credential_binding.valid_until,
                 )
 
-            def preview_order(self, *, arguments, credential, credential_argument, context):
+            def preview_order(self, *, arguments, credential, context):
                 return {
                     "risk_signature": "rejecting",
                     "summary": {
@@ -295,6 +301,7 @@ class CompletionGapTests(unittest.TestCase):
         self.assertEqual(result["result"]["error"]["code"], "upstream_error")
 
     def test_audit_sink_records_safe_account_and_trade_events(self):
+        from weex_mcp.adapters.trade_guard import FailClosedTradeAdapter
         from weex_mcp.audit import MemoryAuditSink
         from weex_mcp.service import build_default_service
 
@@ -303,7 +310,12 @@ class CompletionGapTests(unittest.TestCase):
                 return {"balances": []}
 
         sink = MemoryAuditSink()
-        service = build_default_service(account_adapter=AccountAdapter(), audit_sink=sink)
+        service = build_default_service(
+            trade_enabled=True,
+            account_adapter=AccountAdapter(),
+            trade_adapter=FailClosedTradeAdapter(),
+            audit_sink=sink,
+        )
         service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
@@ -361,9 +373,10 @@ class CompletionGapTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.service import build_default_service
         from weex_mcp.settings import Settings
-        from weex_mcp.tenant_context import TenantContext
 
         class AccountAdapter:
             def get_balance(self, **kwargs):
@@ -394,7 +407,7 @@ class CompletionGapTests(unittest.TestCase):
                         },
                     },
                 },
-                context=TenantContext(tenant_id="tenant", user_id="user", session_id="session"),
+                context=authenticated_context(tenant_id="tenant", user_id="user", session_id="session"),
             )
             lines = audit_path.read_text(encoding="utf-8").splitlines()
 

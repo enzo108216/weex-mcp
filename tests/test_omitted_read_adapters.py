@@ -215,9 +215,21 @@ class OmittedMarketAdapterTests(unittest.TestCase):
 
 class OmittedAccountAdapterTests(unittest.TestCase):
     def _provider(self):
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import ResolvedWeexCredential
 
-        return RequestSecretProvider()
+        class Provider:
+            def resolve(self, *, invocation_context, required_capabilities):
+                return ResolvedWeexCredential(
+                    key_id=invocation_context.credential_binding.binding_id,
+                    api_key="AK_ACCOUNT",
+                    api_secret="SK_ACCOUNT",
+                    api_passphrase="PP_ACCOUNT",
+                    permissions=required_capabilities,
+                    fingerprint=invocation_context.credential_binding.credential_fingerprint,
+                    valid_until=invocation_context.credential_binding.valid_until,
+                )
+
+        return Provider()
 
     def _credential(self):
         return {
@@ -228,9 +240,9 @@ class OmittedAccountAdapterTests(unittest.TestCase):
         }
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="anonymous", user_id="anonymous", session_id="anonymous")
+        return authenticated_context(tenant_id="anonymous", user_id="anonymous", session_id="anonymous")
 
     def test_new_read_methods_use_only_user_data_endpoints(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -250,7 +262,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             return json.dumps(responses.pop(0)).encode()
 
         adapter = WeexAccountRestAdapter(secret_provider=self._provider(), transport=transport, time_func=lambda: 1)
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
         results = [
             adapter.get_config(market="futures", trading_mode="live", **common),
             adapter.get_commission_rate(market="futures", trading_mode="live", symbol="BTCUSDT", **common),
@@ -322,7 +334,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             transport=lambda prepared, timeout: json.dumps(next(payloads)).encode(),
             time_func=lambda: 1,
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
 
         with self.assertRaises(WeexRestBusinessError):
             adapter.get_commission_rate(
@@ -341,7 +353,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             secret_provider=self._provider(),
             transport=lambda prepared, timeout: calls.append(prepared) or b"[]",
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
 
         with self.assertRaises(ValueError):
             adapter.get_conditional_orders(
@@ -375,8 +387,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             market="spot",
             trading_mode="live",
             limit="1000",
-            credential_argument=self._credential(),
-            context=self._context(),
+                        context=self._context(),
         )
         self.assertEqual(calls[0]["query"]["limit"], "1000")
 
@@ -393,8 +404,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             adapter.get_config(
                 market="spot",
                 trading_mode="live",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_futures_trade_history_enforces_current_seven_day_and_365_day_rules(self):
@@ -406,7 +416,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             transport=lambda prepared, timeout: b"[]",
             time_func=lambda: now_ms / 1000,
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
 
         with self.assertRaises(ValueError):
             adapter.get_trades(

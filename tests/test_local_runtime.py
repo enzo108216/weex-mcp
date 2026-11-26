@@ -67,7 +67,7 @@ class LocalRuntimeTests(unittest.TestCase):
                 "params": {"name": "trade_preview_order", "arguments": {}},
             }
         )
-        self.assertEqual(disabled_trade["result"]["structuredContent"]["error"]["code"], "module_disabled")
+        self.assertEqual(disabled_trade["result"]["structuredContent"]["error"]["code"], "unauthorized")
 
         for name in (
             "broker_oauth_generate_authorization_url",
@@ -86,6 +86,8 @@ class LocalRuntimeTests(unittest.TestCase):
                 self.assertEqual(called["error"]["code"], -32602)
 
     def test_local_plaintext_credential_is_rejected_before_account_adapter(self):
+        from tests.context_helpers import authenticated_context
+
         class AccountAdapter:
             calls = 0
 
@@ -113,7 +115,8 @@ class LocalRuntimeTests(unittest.TestCase):
                         },
                     },
                 },
-            }
+            },
+            context=authenticated_context(),
         )
 
         self.assertEqual(response["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
@@ -139,12 +142,14 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
 
     def test_local_partner_schema_is_ref_only_and_dispatches_injected_adapter(self):
+        from tests.context_helpers import authenticated_context
+
         class PartnerAdapter:
             calls = 0
 
             def verify_referrals(self, **kwargs):
                 self.calls += 1
-                self.credential = kwargs["credential_argument"]
+                self.context = kwargs["context"]
                 return {
                     "endpoint": "partner.verify-referrals",
                     "method": "GET",
@@ -180,11 +185,12 @@ class LocalRuntimeTests(unittest.TestCase):
                         "user_ids": ["1"],
                     },
                 },
-            }
+            },
+            context=authenticated_context(),
         )
         self.assertTrue(response["result"]["structuredContent"]["ok"])
         self.assertEqual(adapter.calls, 1)
-        self.assertEqual(adapter.credential["ref"], "ref")
+        self.assertEqual(adapter.context.credential_binding.binding_id, "credref_a")
 
         plaintext = service.handle_jsonrpc(
             {
@@ -203,7 +209,8 @@ class LocalRuntimeTests(unittest.TestCase):
                         "user_ids": ["1"],
                     },
                 },
-            }
+            },
+            context=authenticated_context(),
         )
         self.assertEqual(plaintext["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
         self.assertEqual(adapter.calls, 1)

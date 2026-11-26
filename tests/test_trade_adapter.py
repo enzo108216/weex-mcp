@@ -3,16 +3,17 @@ import unittest
 
 
 class FakeSecretProvider:
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
-            key_id=credential_argument["key_id"],
+            key_id=invocation_context.credential_binding.binding_id,
             api_key="AK_TEST",
             api_secret="SK_TEST",
             api_passphrase="PP_TEST",
-            permissions=frozenset([required_permission]),
-            fingerprint="fp_trade_test",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
@@ -63,24 +64,31 @@ class TradeAdapterTests(unittest.TestCase):
                     "quantity": "0.001",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
-
-    def _credential(self):
-        from weex_mcp.credential_context import CredentialContext
-
-        return CredentialContext.from_argument(
-            {"type": "credential_ref", "ref": "credref_trade", "key_id": "key_trade", "permissions": ["TRADE"]}
+        return authenticated_context(
+            tenant_id="tenant_a",
+            user_id="user_a",
+            session_id="session_a",
+            credential_fingerprint="fp_trade_test",
         )
 
-    def _credential_argument(self):
-        return {"type": "credential_ref", "ref": "credref_trade", "key_id": "key_trade", "permissions": ["TRADE"]}
+    def _credential(self):
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+
+        return ResolvedWeexCredential(
+            key_id="key_trade",
+            api_key="AK_TEST",
+            api_secret="SK_TEST",
+            api_passphrase="PP_TEST",
+            permissions=frozenset({"futuresTrading", "spotTrading"}),
+            fingerprint="fp_trade_test",
+            valid_until=3_000_000_000_000,
+        )
 
     def test_futures_limit_preview_rejects_price_beyond_exchange_precision(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
@@ -121,8 +129,7 @@ class TradeAdapterTests(unittest.TestCase):
                     "client_order_id": "mcp-price-precision",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertIn("price", str(ctx.exception))
@@ -147,8 +154,7 @@ class TradeAdapterTests(unittest.TestCase):
                 "client_order_id": "mcp-test-1",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertEqual(preview["summary"]["endpoint"], "/capi/v3/sim/order")
@@ -196,14 +202,13 @@ class TradeAdapterTests(unittest.TestCase):
                 "client_order_id": "mcp-test-susdt",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertEqual(captured, {"market": "futures", "symbol": "BTCUSDT"})
         self.assertEqual(preview["summary"]["request_body"]["symbol"], "BTCSUSDT")
 
-    def test_demo_confirm_submits_signed_request_with_raw_credential_argument(self):
+    def test_demo_confirm_submits_signed_request_with_resolved_credential(self):
         from weex_mcp.adapters.trade_rest import WeexFuturesTradeRestAdapter
         from weex_mcp.trade_execution import TradeExecution
 
@@ -251,8 +256,7 @@ class TradeAdapterTests(unittest.TestCase):
         result = adapter.confirm_order(
             execution=preview,
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertEqual(result["exchange_order_id"], "demo_order_1")
@@ -297,8 +301,7 @@ class TradeAdapterTests(unittest.TestCase):
             adapter.confirm_order(
                 execution=preview,
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "definitive_rejection")
 
@@ -319,8 +322,7 @@ class TradeAdapterTests(unittest.TestCase):
                     "quantity": "0.001",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertIn("demo futures", str(ctx.exception))
@@ -347,8 +349,7 @@ class TradeAdapterTests(unittest.TestCase):
                     getattr(adapter, method_name)(
                         arguments=mutation_arguments,
                         credential=self._credential(),
-                        credential_argument=self._credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
 
         with self.assertRaises(ValueError):
@@ -360,8 +361,7 @@ class TradeAdapterTests(unittest.TestCase):
                     "order_ids": ["1"],
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         execution = TradeExecution(
@@ -382,8 +382,7 @@ class TradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_trigger_fields_are_futures_only_and_validated(self):
@@ -408,37 +407,32 @@ class TradeAdapterTests(unittest.TestCase):
             adapter.preview_order(
                 arguments={"market": "spot", **common},
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         with self.assertRaises(ValueError):
             adapter.preview_order(
                 arguments={"market": "futures", **common, "tp_trigger_price": "NaN"},
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         with self.assertRaises(ValueError):
             adapter.preview_order(
                 arguments={"market": "futures", **common, "tp_working_type": "anything"},
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         with self.assertRaises(ValueError):
             adapter.preview_order(
                 arguments={"market": "futures", **{key: value for key, value in common.items() if key != "tp_trigger_price"}},
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         preview = adapter.preview_order(
             arguments={"market": "futures", **common},
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
         self.assertEqual(preview["summary"]["request_body"]["tpTriggerPrice"], "100")
         self.assertEqual(preview["summary"]["request_body"]["TpWorkingType"], "MARK_PRICE")
@@ -466,8 +460,7 @@ class TradeAdapterTests(unittest.TestCase):
                     "client_order_id": "nested-error-1",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
 

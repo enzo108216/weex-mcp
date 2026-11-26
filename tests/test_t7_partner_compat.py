@@ -4,16 +4,17 @@ import unittest
 
 
 class _SecretProvider:
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
-            key_id=str(credential_argument["key_id"]),
+            key_id=invocation_context.credential_binding.binding_id,
             api_key="AK_TEST",
             api_secret="SK_TEST",
             api_passphrase="PP_TEST",
-            permissions=frozenset({required_permission}),
-            fingerprint="fp_test",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
@@ -46,8 +47,9 @@ class T7PartnerCompatibilityTests(unittest.TestCase):
         self.assertEqual(service.partner_adapter.locale, "zh-CN")
 
     def test_partner_success_preserves_locale_and_http_status(self) -> None:
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.partner import WeexPartnerRestAdapter
-        from weex_mcp.tenant_context import TenantContext
 
         prepared_requests: list[dict[str, object]] = []
 
@@ -62,12 +64,7 @@ class T7PartnerCompatibilityTests(unittest.TestCase):
             time_func=lambda: 1.0,
         )
         result = adapter.get_affiliate_uids(
-            credential_argument={
-                "type": "credential_ref",
-                "key_id": "key",
-                "ref": "ref",
-            },
-            context=TenantContext(
+            context=authenticated_context(
                 tenant_id="tenant",
                 user_id="user",
                 session_id="session",

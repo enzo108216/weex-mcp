@@ -8,17 +8,18 @@ class StatelessTradeAdapter:
         self.preview_actions = []
         self.execute_actions = []
 
-    def resolve_credential(self, *, credential_argument, context):
-        from dataclasses import replace
+    def resolve_credential(self, *, context, required_capabilities):
+        from weex_mcp.secret_provider import ResolvedWeexCredential
 
-        from weex_mcp.secret_provider import PlaintextSecretProvider
-
-        resolved = PlaintextSecretProvider().resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="TRADE",
+        return ResolvedWeexCredential(
+            key_id=context.credential_binding.binding_id,
+            api_key="AK_ONE",
+            api_secret="SK_INLINE",
+            api_passphrase="PP_INLINE",
+            permissions=required_capabilities,
+            fingerprint=context.credential_binding.credential_fingerprint,
+            valid_until=context.credential_binding.valid_until,
         )
-        return replace(resolved, permissions=frozenset(["TRADE"]))
 
     def _preview(self, action, arguments, *, binding_name, binding):
         self.preview_calls += 1
@@ -40,7 +41,7 @@ class StatelessTradeAdapter:
         self.execute_actions.append(action)
         return {"success": True, "status": "accepted", "action": action}
 
-    def preview_order(self, *, arguments, credential, credential_argument, context):
+    def preview_order(self, *, arguments, credential, context):
         body = {
             "symbol": arguments["symbol"],
             "side": arguments["side"],
@@ -50,12 +51,12 @@ class StatelessTradeAdapter:
         }
         return self._preview("order", arguments, binding_name="request_body", binding=body)
 
-    def confirm_order(self, *, execution, credential, credential_argument, context):
+    def confirm_order(self, *, execution, credential, context):
         result = self._confirm("order")
         result["client_order_id"] = execution.summary["request_body"]["newClientOrderId"]
         return result
 
-    def preview_cancel_order(self, *, arguments, credential, credential_argument, context):
+    def preview_cancel_order(self, *, arguments, credential, context):
         query = {}
         if arguments.get("order_id"):
             query["orderId"] = arguments["order_id"]
@@ -63,10 +64,10 @@ class StatelessTradeAdapter:
             query["origClientOrderId"] = arguments["client_order_id"]
         return self._preview("cancel_order", arguments, binding_name="request_query", binding=query)
 
-    def confirm_cancel_order(self, *, execution, credential, credential_argument, context):
+    def confirm_cancel_order(self, *, execution, credential, context):
         return self._confirm("cancel_order")
 
-    def preview_leverage(self, *, arguments, credential, credential_argument, context):
+    def preview_leverage(self, *, arguments, credential, context):
         explicit_fields = {
             "cross_leverage": "crossLeverage",
             "isolated_long_leverage": "isolatedLongLeverage",
@@ -95,14 +96,14 @@ class StatelessTradeAdapter:
         }
         return self._preview("update_leverage", arguments, binding_name="request_body", binding=body)
 
-    def confirm_leverage(self, *, execution, credential, credential_argument, context):
+    def confirm_leverage(self, *, execution, credential, context):
         return self._confirm("update_leverage")
 
-    def preview_margin_mode(self, *, arguments, credential, credential_argument, context):
+    def preview_margin_mode(self, *, arguments, credential, context):
         body = {"symbol": arguments["symbol"], "marginType": arguments["margin_mode"]}
         return self._preview("change_margin_mode", arguments, binding_name="request_body", binding=body)
 
-    def confirm_margin_mode(self, *, execution, credential, credential_argument, context):
+    def confirm_margin_mode(self, *, execution, credential, context):
         return self._confirm("change_margin_mode")
 
 
@@ -128,13 +129,16 @@ class StatelessTradeTests(unittest.TestCase):
         }
 
     def _call(self, service, name, arguments):
+        from tests.context_helpers import authenticated_context
+
         return service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": name,
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
-            }
+            },
+            context=authenticated_context(),
         )["result"]
 
     def test_service_has_no_preview_or_idempotency_store(self):
@@ -286,7 +290,7 @@ class StatelessTradeTests(unittest.TestCase):
         self.assertEqual(adapter.preview_calls, 1)
         self.assertEqual(adapter.execute_calls, 0)
 
-    def test_parameter_or_credential_change_rejects_before_execution(self):
+    def test_parameter_change_rejects_but_caller_credential_change_is_ignored(self):
         from weex_mcp.service import build_default_service
 
         adapter = StatelessTradeAdapter()
@@ -318,9 +322,8 @@ class StatelessTradeTests(unittest.TestCase):
                 "confirmation": {"accepted": True},
             },
         )
-        self.assertFalse(changed_credential["ok"])
-        self.assertEqual(changed_credential["error"]["code"], "approval_mismatch")
-        self.assertEqual(adapter.execute_calls, 0)
+        self.assertTrue(changed_credential["ok"])
+        self.assertEqual(adapter.execute_calls, 1)
 
         for credential in (
             self._credential(api_secret="SK_CHANGED"),
@@ -337,9 +340,8 @@ class StatelessTradeTests(unittest.TestCase):
                         "confirmation": {"accepted": True},
                     },
                 )
-                self.assertFalse(changed_credential_version["ok"])
-                self.assertEqual(changed_credential_version["error"]["code"], "approval_mismatch")
-                self.assertEqual(adapter.execute_calls, 0)
+                self.assertTrue(changed_credential_version["ok"])
+        self.assertEqual(adapter.execute_calls, 3)
 
     def test_approval_binding_allows_same_route_and_rejects_host_or_route_change(self):
         from weex_mcp.service import build_default_service
@@ -703,12 +705,11 @@ class StatelessTradeTests(unittest.TestCase):
         from weex_mcp.service import build_default_service
 
         class NonJsonAdapter(StatelessTradeAdapter):
-            def preview_order(self, *, arguments, credential, credential_argument, context):
+            def preview_order(self, *, arguments, credential, context):
                 result = super().preview_order(
                     arguments=arguments,
                     credential=credential,
-                    credential_argument=credential_argument,
-                    context=context,
+                                        context=context,
                 )
                 result["risk"]["not_json"] = object()
                 return result

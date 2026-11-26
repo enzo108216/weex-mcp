@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 
 
 class FakeSecretProvider:
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
@@ -14,8 +14,9 @@ class FakeSecretProvider:
             api_key="AK_TEST",
             api_secret="SK_TEST",
             api_passphrase="PP_TEST",
-            permissions=frozenset(["TRADE"]),
-            fingerprint="fp_trade",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
@@ -64,7 +65,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             },
         }
 
-    def _call_tool(self, service, name, arguments):
+    def _call_tool(self, service, name, arguments, *, context=None):
         return service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
@@ -72,12 +73,12 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
             },
+            context=context or self._context(),
             protocol_version="2025-11-25",
         )["result"]["structuredContent"]
 
-    def test_default_trade_preview_authenticates_plaintext_before_issuing_token(self):
+    def test_trade_preview_ignores_caller_plaintext_and_uses_bound_provider(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
         from weex_mcp.service import build_default_service
 
         private_calls = []
@@ -87,7 +88,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             return json.dumps({"code": "-1002", "msg": "invalid key"}).encode()
 
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=FakeSecretProvider(),
             market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
         )
@@ -99,15 +100,12 @@ class TradeRestCompleteTests(unittest.TestCase):
 
         result = self._call_tool(service, "trade_preview_order", self._plaintext_order())
 
-        self.assertFalse(result["ok"])
-        self.assertNotIn("approval_token", result)
-        self.assertEqual(len(private_calls), 1)
-        self.assertEqual(private_calls[0]["method"], "GET")
-        self.assertEqual(private_calls[0]["url"], "https://api-spot.weex.com/api/v3/account")
+        self.assertTrue(result["ok"])
+        self.assertIn("preview_id", result)
+        self.assertEqual(private_calls, [])
 
     def test_invalid_spot_demo_order_is_rejected_before_private_access_probe(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
         from weex_mcp.service import build_default_service
 
         private_calls = []
@@ -117,7 +115,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             return json.dumps({"canTrade": True}).encode()
 
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=FakeSecretProvider(),
             market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
         )
@@ -131,30 +129,45 @@ class TradeRestCompleteTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "invalid_arguments")
         self.assertEqual(private_calls, [])
 
-    def test_default_trade_preview_rejects_authenticated_key_without_trade_access(self):
+    def test_trade_preview_rejects_denied_upstream_trade_evidence(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
         from weex_mcp.service import build_default_service
 
+        private_calls = []
+
         def transport(prepared, timeout):
+            private_calls.append(prepared)
             return json.dumps({"canTrade": False, "balances": []}).encode()
 
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=FakeSecretProvider(),
             market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
         )
         service = build_default_service(trade_enabled=True, trade_adapter=adapter)
 
-        result = self._call_tool(service, "trade_preview_order", self._plaintext_order())
+        result = self._call_tool(
+            service,
+            "trade_preview_order",
+            self._plaintext_order(),
+            context=authenticated_context(
+                upstream_permission_evidence={
+                    "accountDetails": "verified",
+                    "spotTrading": "denied",
+                    "futuresTrading": "verified",
+                }
+            ),
+        )
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "permission_denied")
         self.assertNotIn("approval_token", result)
+        self.assertEqual(private_calls, [])
 
-    def test_trade_access_probe_rejects_nested_failure_under_success_code(self):
+    def test_place_order_preview_does_not_call_account_probe(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
         from weex_mcp.service import build_default_service
 
         private_calls = []
@@ -166,7 +179,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             ).encode()
 
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=FakeSecretProvider(),
             market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
         )
@@ -174,15 +187,11 @@ class TradeRestCompleteTests(unittest.TestCase):
 
         result = self._call_tool(service, "trade_preview_order", self._plaintext_order())
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["code"], "upstream_error")
-        self.assertNotIn("approval_token", result)
-        self.assertEqual(len(private_calls), 1)
-        self.assertEqual(private_calls[0]["method"], "GET")
+        self.assertTrue(result["ok"])
+        self.assertEqual(private_calls, [])
 
-    def test_futures_live_and_demo_previews_use_read_only_account_config_probe(self):
+    def test_futures_live_and_demo_place_previews_use_public_rules_only(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
         from weex_mcp.service import build_default_service
 
         private_calls = []
@@ -192,7 +201,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             return json.dumps({"canTrade": True}).encode()
 
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=FakeSecretProvider(),
             market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
         )
@@ -209,19 +218,10 @@ class TradeRestCompleteTests(unittest.TestCase):
             result = self._call_tool(service, "trade_preview_order", arguments)
             self.assertTrue(result["ok"])
 
-        self.assertEqual(len(private_calls), 2)
-        self.assertTrue(all(call["method"] == "GET" for call in private_calls))
-        self.assertTrue(
-            all(
-                call["url"]
-                == "https://api-contract.weex.com/capi/v3/account/accountConfig"
-                for call in private_calls
-            )
-        )
+        self.assertEqual(private_calls, [])
 
-    def test_default_trade_confirm_repeats_read_only_trade_access_preflight(self):
+    def test_trade_confirm_does_not_add_account_probe_for_place_order(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
         from weex_mcp.service import build_default_service
 
         private_calls = []
@@ -233,7 +233,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             return json.dumps({"orderId": "1001", "clientOrderId": "permission-probe-1"}).encode()
 
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=FakeSecretProvider(),
             market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
         )
@@ -254,19 +254,22 @@ class TradeRestCompleteTests(unittest.TestCase):
         self.assertTrue(confirmed["ok"])
         access_calls = [call for call in private_calls if call["method"] == "GET"]
         mutation_calls = [call for call in private_calls if call["method"] == "POST"]
-        self.assertEqual(len(access_calls), 2)
+        self.assertEqual(len(access_calls), 0)
         self.assertEqual(len(mutation_calls), 1)
 
     def test_preview_rejects_exchange_info_without_required_trading_rules(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
         from weex_mcp.secret_provider import ResolvedWeexCredential
-        from weex_mcp.tenant_context import TenantContext
 
         class Provider:
-            def resolve(self, *, credential_argument, context, required_permission):
+            def resolve(self, *, invocation_context, required_capabilities):
                 return ResolvedWeexCredential(
                     key_id="resolved-key", api_key="AK_TEST", api_secret="SK_TEST", api_passphrase="PP_TEST",
-                    permissions=frozenset([required_permission]), fingerprint="resolved-fp",
+                    permissions=required_capabilities,
+                    fingerprint=invocation_context.credential_binding.credential_fingerprint,
+                    valid_until=invocation_context.credential_binding.valid_until,
                 )
 
         class IncompleteExchangeInfo:
@@ -274,33 +277,46 @@ class TradeRestCompleteTests(unittest.TestCase):
                 return {"market": market, "symbols": [{"symbol": symbol or "BTCUSDT"}]}
 
         adapter = WeexTradeRestAdapter(secret_provider=Provider(), market_adapter=IncompleteExchangeInfo())
-        context = TenantContext(tenant_id="t", user_id="u", session_id="s")
+        context = authenticated_context(
+            tenant_id="t",
+            user_id="u",
+            session_id="s",
+            credential_fingerprint="resolved-fp",
+        )
         credential = Provider().resolve(
-            credential_argument={"type": "credential_ref", "ref": "r", "key_id": "k"},
-            context=context,
-            required_permission="TRADE",
+            invocation_context=context,
+            required_capabilities=frozenset(
+                {"trade.spot.place_order", "spotTrading"}
+            ),
         )
         with self.assertRaises(Exception) as ctx:
             adapter.preview_order(
                 arguments={"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "1", "client_order_id": "incomplete-rules-1"},
                 credential=credential,
-                credential_argument={"type": "credential_ref", "ref": "r", "key_id": "k"},
-                context=context,
+                                context=context,
             )
         self.assertEqual(getattr(ctx.exception, "code", None), "invalid_response")
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
+        return authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
 
     def _credential_argument(self):
         return {"type": "credential_ref", "ref": "ref_trade", "key_id": "key_trade", "permissions": ["TRADE"]}
 
     def _credential(self):
-        from weex_mcp.credential_context import CredentialContext
+        from weex_mcp.secret_provider import ResolvedWeexCredential
 
-        return CredentialContext.from_argument(self._credential_argument())
+        return ResolvedWeexCredential(
+            key_id="key_trade",
+            api_key="AK_TEST",
+            api_secret="SK_TEST",
+            api_passphrase="PP_TEST",
+            permissions=frozenset({"spotTrading", "futuresTrading"}),
+            fingerprint="fp_credential",
+            valid_until=3_000_000_000_000,
+        )
 
     def _preview_record(self, preview_result, *, market, trading_mode):
         from weex_mcp.trade_execution import TradeExecution
@@ -349,11 +365,11 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
                 "order_type": "LIMIT", "quantity": "1", "price": "100", "time_in_force": "GTC", "client_order_id": "mcp-client-id",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         result = adapter.confirm_order(
             execution=self._preview_record(preview, market="spot", trading_mode="live"),
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         self.assertEqual(captured["method"], "POST")
@@ -370,11 +386,11 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "SELL",
                 "position_side": "SHORT", "order_type": "MARKET", "quantity": "0.01", "client_order_id": "mcp-client-id",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         adapter.confirm_order(
             execution=self._preview_record(preview, market="futures", trading_mode="live"),
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         self.assertEqual(captured["method"], "POST")
@@ -392,13 +408,13 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
                 "position_side": "LONG", "order_type": "MARKET", "quantity": "0.01", "client_order_id": "mcp-client-id",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         with self.assertRaises(TradeMutationError) as ctx:
             adapter.confirm_order(
                 execution=self._preview_record(preview, market="futures", trading_mode="live"),
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
 
         self.assertEqual(ctx.exception.outcome_class, "unknown")
@@ -414,12 +430,12 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
                 "position_side": "LONG", "order_type": "MARKET", "quantity": "0.01", "client_order_id": "mcp-client-id",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         result = adapter.confirm_order(
             execution=self._preview_record(preview, market="futures", trading_mode="live"),
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         self.assertEqual(result["exchange_order_id"], "2002")
@@ -438,13 +454,13 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
                 "position_side": "LONG", "order_type": "MARKET", "quantity": "0.01", "client_order_id": "mcp-client-id",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         with self.assertRaises(TradeMutationError) as ctx:
             adapter.confirm_order(
                 execution=self._preview_record(preview, market="futures", trading_mode="live"),
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertEqual(ctx.exception.outcome_class, "unknown")
 
@@ -472,7 +488,7 @@ class TradeRestCompleteTests(unittest.TestCase):
         with self.assertRaises(TradeMutationError) as ctx:
             adapter.confirm_cancel_order(
                 execution=execution,
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertEqual(ctx.exception.outcome_class, "unknown")
 
@@ -505,14 +521,14 @@ class TradeRestCompleteTests(unittest.TestCase):
 
         preview = adapter.preview_order(
             arguments=base_arguments | {"quantity": "2"},
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         self.assertEqual(preview["summary"]["quantity"], "2")
 
         with self.assertRaises(ValueError) as ctx:
             adapter.preview_order(
                 arguments=base_arguments | {"quantity": "2.001"},
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertIn("maximum", str(ctx.exception))
 
@@ -555,8 +571,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                     "client_order_id": "spot-min-value",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertIn("5 USDT", str(ctx.exception))
@@ -588,14 +603,14 @@ class TradeRestCompleteTests(unittest.TestCase):
 
         preview = adapter.preview_order(
             arguments=base_arguments | {"quantity": "1"},
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         self.assertEqual(preview["summary"]["quantity"], "1")
 
         with self.assertRaises(ValueError) as ctx:
             adapter.preview_order(
                 arguments=base_arguments | {"quantity": "1.001"},
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertIn("maximum", str(ctx.exception))
 
@@ -618,8 +633,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "client_order_id": "mcp-client-id",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertEqual(preview["summary"]["request_body"]["symbol"], "BTCUSDT")
@@ -648,8 +662,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                     adapter.preview_leverage(
                         arguments=arguments,
                         credential=self._credential(),
-                        credential_argument=self._credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
 
     def test_margin_mode_preview_rejects_unknown_symbol(self):
@@ -668,8 +681,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                     "margin_mode": "cross",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_spot_and_futures_live_cancel_requests(self):
@@ -687,11 +699,11 @@ class TradeRestCompleteTests(unittest.TestCase):
                 arguments = {"market": market, "trading_mode": "live", "symbol": "BTCUSDT"}
                 arguments["order_id" if market == "spot" else "client_order_id"] = "1001" if market == "spot" else "client-1"
                 preview = adapter.preview_cancel_order(
-                    arguments=arguments, credential=self._credential(), credential_argument=self._credential_argument(), context=self._context()
+                    arguments=arguments, credential=self._credential(), context=self._context()
                 )
                 result = adapter.confirm_cancel_order(
                     execution=self._preview_record(preview, market=market, trading_mode="live"), credential=self._credential(),
-                    credential_argument=self._credential_argument(), context=self._context(),
+                    context=self._context(),
                 )
                 self.assertEqual(captured["method"], "DELETE")
                 self.assertEqual(captured["url"], expected_url)
@@ -707,12 +719,12 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "order_id": "1001",
                 "client_order_id": "client-1",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         self.assertEqual(preview["summary"]["request_query"], {"orderId": "1001", "origClientOrderId": "client-1"})
         adapter.confirm_cancel_order(
             execution=self._preview_record(preview, market="futures", trading_mode="live"),
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         self.assertIn("?orderId=1001&origClientOrderId=client-1", captured["url"])
 
@@ -724,7 +736,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     adapter.preview_cancel_order(
                         arguments={"market": "spot", "trading_mode": "live", "order_id": order_id},
-                        credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                        credential=self._credential(), context=self._context(),
                     )
                 self.assertEqual(captured, {})
 
@@ -733,7 +745,7 @@ class TradeRestCompleteTests(unittest.TestCase):
         adapter = self._adapter({"data": {"status": "CANCELED"}}, captured)
         preview = adapter.preview_cancel_order(
             arguments={"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "order_id": "1001"},
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         from weex_mcp.adapters.trade_guard import TradeMutationError
@@ -741,7 +753,7 @@ class TradeRestCompleteTests(unittest.TestCase):
         with self.assertRaises(TradeMutationError) as ctx:
             adapter.confirm_cancel_order(
                 execution=self._preview_record(preview, market="futures", trading_mode="live"),
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertEqual(ctx.exception.outcome_class, "unknown")
 
@@ -764,15 +776,13 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "client_order_id": "client-1",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         result = adapter.confirm_cancel_order(
             execution=self._preview_record(preview, market="futures", trading_mode="live"),
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -795,15 +805,13 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "client_order_id": "client-1",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         result = adapter.confirm_cancel_order(
             execution=self._preview_record(preview, market="spot", trading_mode="live"),
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -826,16 +834,14 @@ class TradeRestCompleteTests(unittest.TestCase):
                         "client_order_id": "client-1",
                     },
                     credential=self._credential(),
-                    credential_argument=self._credential_argument(),
-                    context=self._context(),
+                                        context=self._context(),
                 )
 
                 with self.assertRaises(TradeMutationError) as raised:
                     adapter.confirm_cancel_order(
                         execution=self._preview_record(preview, market="spot", trading_mode="live"),
                         credential=self._credential(),
-                        credential_argument=self._credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
 
                 self.assertEqual(raised.exception.outcome_class, "unknown")
@@ -848,7 +854,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
                 "margin_mode": "cross", "leverage": "5",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         from weex_mcp.adapters.trade_guard import TradeMutationError
@@ -856,7 +862,7 @@ class TradeRestCompleteTests(unittest.TestCase):
         with self.assertRaises(TradeMutationError) as ctx:
             adapter.confirm_leverage(
                 execution=self._preview_record(preview, market="futures", trading_mode="live"),
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertEqual(ctx.exception.outcome_class, "unknown")
 
@@ -877,11 +883,11 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
                 "margin_mode": "cross", "leverage": "5",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         result = adapter.confirm_leverage(
             execution=self._preview_record(preview, market="futures", trading_mode="live"), credential=self._credential(),
-            credential_argument=self._credential_argument(), context=self._context(),
+            context=self._context(),
         )
 
         self.assertEqual(captured["url"], "https://api-contract.weex.com/capi/v3/account/leverage")
@@ -916,8 +922,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "isolated_short_leverage": "4",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertEqual(private_calls, [])
@@ -947,8 +952,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                             field: "101",
                         },
                         credential=self._credential(),
-                        credential_argument=self._credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
         self.assertEqual(private_calls, [])
 
@@ -980,14 +984,12 @@ class TradeRestCompleteTests(unittest.TestCase):
         preview = successful.preview_leverage(
             arguments=arguments,
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
         result = successful.confirm_leverage(
             execution=self._preview_record(preview, market="futures", trading_mode="live"),
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
         self.assertTrue(result["success"])
         self.assertEqual(len(successful_calls), 1)
@@ -1013,8 +1015,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                 failed_preview = adapter.preview_leverage(
                     arguments=arguments,
                     credential=self._credential(),
-                    credential_argument=self._credential_argument(),
-                    context=self._context(),
+                                        context=self._context(),
                 )
                 with self.assertRaises(TradeMutationError) as ctx:
                     adapter.confirm_leverage(
@@ -1022,8 +1023,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                             failed_preview, market="futures", trading_mode="live"
                         ),
                         credential=self._credential(),
-                        credential_argument=self._credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
                 self.assertEqual(ctx.exception.outcome_class, "unknown")
                 self.assertTrue(ctx.exception.write_attempted)
@@ -1047,8 +1047,7 @@ class TradeRestCompleteTests(unittest.TestCase):
         margin_preview = margin_adapter.preview_leverage(
             arguments=margin_arguments,
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
         with self.assertRaises(TradeMutationError) as margin_ctx:
             margin_adapter.confirm_leverage(
@@ -1056,8 +1055,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                     margin_preview, market="futures", trading_mode="live"
                 ),
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(margin_ctx.exception.outcome_class, "unknown")
         self.assertEqual(len(margin_calls), 1)
@@ -1097,8 +1095,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                     "margin_mode": "cross",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertEqual(context.exception.code, "upstream_rejected")
@@ -1137,8 +1134,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                             "margin_mode": "cross",
                         },
                         credential=self._credential(),
-                        credential_argument=self._credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
 
                 self.assertEqual(context.exception.code, "invalid_response")
@@ -1165,14 +1161,12 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "leverage": "3",
             },
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
         result = adapter.confirm_leverage(
             execution=self._preview_record(preview, market="futures", trading_mode="live"),
             credential=self._credential(),
-            credential_argument=self._credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertEqual(
@@ -1211,8 +1205,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                     "leverage": "2",
                 },
                 credential=self._credential(),
-                credential_argument=self._credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertEqual(ctx.exception.code, "invalid_response")
@@ -1298,11 +1291,11 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
                 "margin_mode": "isolated", "separated_type": "SEPARATED",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
         result = adapter.confirm_margin_mode(
             execution=self._preview_record(preview, market="futures", trading_mode="live"), credential=self._credential(),
-            credential_argument=self._credential_argument(), context=self._context(),
+            context=self._context(),
         )
 
         self.assertEqual(captured["url"], "https://api-contract.weex.com/capi/v3/account/marginType")
@@ -1317,12 +1310,12 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
                 "margin_mode": "cross",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         result = adapter.confirm_margin_mode(
             execution=self._preview_record(preview, market="futures", trading_mode="live"), credential=self._credential(),
-            credential_argument=self._credential_argument(), context=self._context(),
+            context=self._context(),
         )
 
         self.assertEqual(captured["url"], "https://api-contract.weex.com/capi/v3/account/marginType")
@@ -1336,7 +1329,7 @@ class TradeRestCompleteTests(unittest.TestCase):
                 "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
                 "margin_mode": "isolated",
             },
-            credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+            credential=self._credential(), context=self._context(),
         )
 
         from weex_mcp.adapters.trade_guard import TradeMutationError
@@ -1344,7 +1337,7 @@ class TradeRestCompleteTests(unittest.TestCase):
         with self.assertRaises(TradeMutationError) as ctx:
             adapter.confirm_margin_mode(
                 execution=self._preview_record(preview, market="futures", trading_mode="live"),
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertEqual(ctx.exception.outcome_class, "unknown")
 
@@ -1357,12 +1350,12 @@ class TradeRestCompleteTests(unittest.TestCase):
                     "market": "spot", "trading_mode": "demo", "symbol": "BTCUSDT", "side": "BUY",
                     "order_type": "MARKET", "quantity": "1",
                 },
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         with self.assertRaises(ValueError):
             adapter.preview_cancel_order(
                 arguments={"market": "futures", "trading_mode": "demo", "symbol": "BTCUSDT", "order_id": "1"},
-                credential=self._credential(), credential_argument=self._credential_argument(), context=self._context(),
+                credential=self._credential(), context=self._context(),
             )
         self.assertEqual(captured, {})
 

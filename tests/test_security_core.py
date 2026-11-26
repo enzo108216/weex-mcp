@@ -26,13 +26,25 @@ class CredentialContextTests(unittest.TestCase):
         self.assertNotIn("SK_INLINE", serialized)
         self.assertNotIn("PP_INLINE", serialized)
 
-    def test_tenant_context_rejects_empty_or_control_character_identity(self):
-        from weex_mcp.tenant_context import TenantContext
+    def test_authenticated_context_rejects_invalid_principal_and_request_identity(self):
+        from weex_mcp.invocation_context import CorrelationContext, VerifiedPrincipal
 
-        for values in (("", "user", "session"), ("tenant", "", "session"), ("tenant", "user", ""), ("tenant\n", "user", "session")):
-            with self.subTest(values=values):
+        for principal_id, tenant_id in (
+            ("", "tenant"),
+            ("user", ""),
+            ("user", "tenant\n"),
+        ):
+            with self.subTest(principal_id=principal_id, tenant_id=tenant_id):
                 with self.assertRaises(ValueError):
-                    TenantContext(*values)
+                    VerifiedPrincipal(
+                        principal_id,
+                        tenant_id,
+                        "test",
+                        1,
+                        "local_process",
+                    )
+        with self.assertRaises(ValueError):
+            CorrelationContext("")
 
     def test_credential_ref_has_stable_fingerprint_without_exposing_ref(self):
         from weex_mcp.credential_context import CredentialContext
@@ -53,9 +65,10 @@ class CredentialContextTests(unittest.TestCase):
         self.assertNotIn("credref_super_secret_reference", credential.safe_audit_dict().values())
 
     def test_caller_key_id_is_absent_from_tool_response_and_memory_audit(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.audit import MemoryAuditSink
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         class AccountAdapter:
             def get_balance(self, **kwargs):
@@ -82,7 +95,7 @@ class CredentialContextTests(unittest.TestCase):
                     },
                 },
             },
-            context=TenantContext(tenant_id="tenant", user_id="user", session_id="session"),
+            context=authenticated_context(tenant_id="tenant", user_id="user", session_id="session"),
         )
 
         result = response["result"]
@@ -94,10 +107,9 @@ class CredentialContextTests(unittest.TestCase):
 
         audits = [result["audit"], result["structuredContent"]["audit"], content_payload["audit"], sink.events[0]]
         fingerprints = {audit["credential_fingerprint"] for audit in audits}
-        self.assertEqual(len(fingerprints), 1)
-        self.assertRegex(fingerprints.pop(), r"^fp_[0-9a-f]{16}$")
+        self.assertEqual(fingerprints, {"fp_credential"})
         for audit in audits:
-            self.assertEqual(audit["permissions"], ["USER_DATA"])
+            self.assertEqual(audit["credential_binding_id"], "credref_a")
 
     def test_resolved_credential_safe_audit_dict_excludes_raw_key_id(self):
         from weex_mcp.secret_provider import ResolvedWeexCredential
@@ -229,17 +241,18 @@ class CredentialContextTests(unittest.TestCase):
         self.assertIn("BTCUSDT", serialized)
 
     def test_account_and_trade_provider_errors_never_echo_provider_message(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.account import WeexAccountRestAdapter
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
         from weex_mcp.secret_provider import SecretProviderError
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         class LeakingProvider:
             def resolve(self, **kwargs):
                 raise SecretProviderError("provider_failed", "provider failed for api_secret=TOPSECRET")
 
-        context = TenantContext(tenant_id="tenant", user_id="user", session_id="session")
+        context = authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
         credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
         account_response = build_default_service(
             account_adapter=WeexAccountRestAdapter(secret_provider=LeakingProvider())
@@ -286,10 +299,12 @@ class CredentialContextTests(unittest.TestCase):
             self.assertNotIn("api_secret", serialized)
             self.assertEqual(response["result"]["error"]["code"], "provider_failed")
 
-    def test_concurrent_plaintext_account_requests_do_not_cross_credentials(self):
+    def test_concurrent_bound_account_requests_do_not_cross_credentials(self):
+        from tests.context_helpers import authenticated_context, credential_fingerprint
+
         from weex_mcp.adapters.account import WeexAccountRestAdapter
         from weex_mcp.audit import MemoryAuditSink
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import StaticMappingSecretProvider
         from weex_mcp.service import build_default_service
 
         barrier = threading.Barrier(2)
@@ -303,16 +318,46 @@ class CredentialContextTests(unittest.TestCase):
             return json.dumps({"balances": [{"asset": labels[api_key], "free": "1", "locked": "0"}]}).encode()
 
         audit = MemoryAuditSink()
+        fingerprints = {
+            "binding-one": credential_fingerprint(
+                key_id="key-one",
+                api_key="AK_CONCURRENT_ONE",
+                api_secret="SK_CONCURRENT_ONE",
+                api_passphrase="PP_CONCURRENT_ONE",
+            ),
+            "binding-two": credential_fingerprint(
+                key_id="key-two",
+                api_key="AK_CONCURRENT_TWO",
+                api_secret="SK_CONCURRENT_TWO",
+                api_passphrase="PP_CONCURRENT_TWO",
+            ),
+        }
+        records = {
+            "binding-one": {
+                "key_id": "key-one",
+                "api_key": "AK_CONCURRENT_ONE",
+                "api_secret": "SK_CONCURRENT_ONE",
+                "api_passphrase": "PP_CONCURRENT_ONE",
+                "valid_until": 3_000_000_000_000,
+            },
+            "binding-two": {
+                "key_id": "key-two",
+                "api_key": "AK_CONCURRENT_TWO",
+                "api_secret": "SK_CONCURRENT_TWO",
+                "api_passphrase": "PP_CONCURRENT_TWO",
+                "valid_until": 3_000_000_000_000,
+            },
+        }
         service = build_default_service(
             account_adapter=WeexAccountRestAdapter(
-                secret_provider=RequestSecretProvider(),
+                secret_provider=StaticMappingSecretProvider(records),
                 transport=transport,
                 time_func=lambda: 1234.567,
             ),
             audit_sink=audit,
         )
 
-        def call(api_key, api_secret, api_passphrase):
+        def call(binding_id, fingerprint, api_key):
             response = service.handle_jsonrpc(
                 {
                     "jsonrpc": "2.0",
@@ -324,31 +369,34 @@ class CredentialContextTests(unittest.TestCase):
                             "market": "spot",
                             "trading_mode": "live",
                             "credential": {
-                                "type": "plaintext",
-                                "api_key": api_key,
-                                "api_secret": api_secret,
-                                "api_passphrase": api_passphrase,
+                                "type": "credential_ref",
+                                "key_id": "caller-ignored",
+                                "ref": "caller-ignored",
                             },
                         },
                     },
-                }
+                },
+                context=authenticated_context(
+                    binding_id=binding_id,
+                    credential_fingerprint=fingerprint,
+                ),
             )["result"]
             return response["data"]["balances"][0]["asset"], response
 
-        credentials = (
-            ("AK_CONCURRENT_ONE", "SK_CONCURRENT_ONE", "PP_CONCURRENT_ONE"),
-            ("AK_CONCURRENT_TWO", "SK_CONCURRENT_TWO", "PP_CONCURRENT_TWO"),
+        bindings = (
+            ("binding-one", fingerprints["binding-one"], "AK_CONCURRENT_ONE"),
+            ("binding-two", fingerprints["binding-two"], "AK_CONCURRENT_TWO"),
         )
         with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [executor.submit(call, *credential) for credential in credentials]
+            futures = [executor.submit(call, *binding) for binding in bindings]
             results = [future.result(timeout=3) for future in futures]
 
         self.assertEqual([label for label, _response in results], ["ACCOUNT_ONE", "ACCOUNT_TWO"])
-        self.assertCountEqual(captured_keys, [credential[0] for credential in credentials])
+        self.assertCountEqual(captured_keys, [binding[2] for binding in bindings])
         serialized = json.dumps([response for _label, response in results] + audit.events, sort_keys=True)
-        for credential in credentials:
-            for secret in credential:
-                self.assertNotIn(secret, serialized)
+        for record in records.values():
+            for field in ("api_key", "api_secret", "api_passphrase"):
+                self.assertNotIn(record[field], serialized)
         self.assertEqual(len({event["credential_fingerprint"] for event in audit.events}), 2)
 
     def test_rest_business_error_safe_details_redacts_upstream_message(self):

@@ -3,10 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 from ..adapters.partner import PartnerAdapter, PartnerAdapterError
-from ..credential_context import CredentialContext, CredentialError
+from ..invocation_context import AuthenticatedInvocationContext
 from ..response import error_response, ok_response
 from ..secret_provider import SecretProviderError
-from ..tenant_context import TenantContext
 
 _PARTNER_ERROR_MESSAGES = {
     "partner_authentication_error": "WEEX Partner authentication failed.",
@@ -33,7 +32,7 @@ _CREDENTIAL_ERROR_MESSAGES = {
 
 def get_affiliate_uids(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -41,14 +40,13 @@ def get_affiliate_uids(
         arguments,
         context,
         required_fields=(),
-        call=lambda credential_argument: adapter.get_affiliate_uids(
+        call=lambda: adapter.get_affiliate_uids(
             uid=arguments.get("uid"),
             start_time=arguments.get("start_time"),
             end_time=arguments.get("end_time"),
             page=arguments.get("page"),
             page_size=arguments.get("page_size"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -56,7 +54,7 @@ def get_affiliate_uids(
 
 def get_channel_user_trade_and_asset(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -64,14 +62,13 @@ def get_channel_user_trade_and_asset(
         arguments,
         context,
         required_fields=(),
-        call=lambda credential_argument: adapter.get_channel_user_trade_and_asset(
+        call=lambda: adapter.get_channel_user_trade_and_asset(
             uid=arguments.get("uid"),
             start_time=arguments.get("start_time"),
             end_time=arguments.get("end_time"),
             page=arguments.get("page"),
             page_size=arguments.get("page_size"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -79,7 +76,7 @@ def get_channel_user_trade_and_asset(
 
 def get_affiliate_commission(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -87,7 +84,7 @@ def get_affiliate_commission(
         arguments,
         context,
         required_fields=(),
-        call=lambda credential_argument: adapter.get_affiliate_commission(
+        call=lambda: adapter.get_affiliate_commission(
             uid=arguments.get("uid"),
             start_time=arguments.get("start_time"),
             end_time=arguments.get("end_time"),
@@ -96,7 +93,6 @@ def get_affiliate_commission(
             page=arguments.get("page"),
             page_size=arguments.get("page_size"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -104,7 +100,7 @@ def get_affiliate_commission(
 
 def query_sub_channel_transactions(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -112,7 +108,7 @@ def query_sub_channel_transactions(
         arguments,
         context,
         required_fields=("product_type", "start_time", "end_time"),
-        call=lambda credential_argument: adapter.query_sub_channel_transactions(
+        call=lambda: adapter.query_sub_channel_transactions(
             sub_uid=arguments.get("sub_uid"),
             start_time=arguments.get("start_time"),
             end_time=arguments.get("end_time"),
@@ -120,7 +116,6 @@ def query_sub_channel_transactions(
             page_num=arguments.get("page_num"),
             page_size=arguments.get("page_size"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -128,7 +123,7 @@ def query_sub_channel_transactions(
 
 def verify_referrals(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -136,10 +131,9 @@ def verify_referrals(
         arguments,
         context,
         required_fields=("user_ids",),
-        call=lambda credential_argument: adapter.verify_referrals(
+        call=lambda: adapter.verify_referrals(
             user_ids=_required_text_list(arguments, "user_ids"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -147,7 +141,7 @@ def verify_referrals(
 
 def get_referral_assets(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -155,12 +149,11 @@ def get_referral_assets(
         arguments,
         context,
         required_fields=("user_id", "start_time", "end_time"),
-        call=lambda credential_argument: adapter.get_referral_assets(
+        call=lambda: adapter.get_referral_assets(
             user_id=_required_text(arguments, "user_id"),
             start_time=_required_text(arguments, "start_time"),
             end_time=_required_text(arguments, "end_time"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -168,7 +161,7 @@ def get_referral_assets(
 
 def get_referral_deal_data(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     adapter: PartnerAdapter,
 ) -> dict[str, Any]:
@@ -176,12 +169,11 @@ def get_referral_deal_data(
         arguments,
         context,
         required_fields=("start_time", "end_time"),
-        call=lambda credential_argument: adapter.get_referral_deal_data(
+        call=lambda: adapter.get_referral_deal_data(
             user_ids=arguments.get("user_ids"),
             start_time=_required_text(arguments, "start_time"),
             end_time=_required_text(arguments, "end_time"),
             expected_environment=arguments.get("expected_environment"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -189,18 +181,12 @@ def get_referral_deal_data(
 
 def _call_partner_adapter(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     required_fields: tuple[str, ...],
     call: Any,
 ) -> dict[str, Any]:
-    try:
-        credential = CredentialContext.from_argument(arguments.get("credential"))
-        credential.require_permission_if_declared("USER_DATA")
-    except CredentialError as exc:
-        return error_response(exc.code, exc.message, audit=context.audit_dict())
-
-    audit = context.audit_dict() | credential.safe_audit_dict()
+    audit = context.audit_dict()
     missing = [field for field in required_fields if field not in arguments]
     if missing:
         return error_response(
@@ -210,7 +196,7 @@ def _call_partner_adapter(
             audit=audit,
         )
     try:
-        data = call(dict(arguments["credential"]))
+        data = call()
     except SecretProviderError as exc:
         code = (
             exc.code

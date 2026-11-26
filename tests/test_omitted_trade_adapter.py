@@ -2,15 +2,6 @@ import json
 import unittest
 
 
-def credential_argument():
-    return {
-        "type": "plaintext",
-        "api_key": "AK_WRITE",
-        "api_secret": "SK_WRITE",
-        "api_passphrase": "PP_WRITE",
-    }
-
-
 class RulesAdapter:
     def get_exchange_info(self, *, market, symbol=None):
         return {
@@ -33,16 +24,28 @@ class RulesAdapter:
 
 class OmittedTradeAdapterTests(unittest.TestCase):
     def _resolved(self, provider, context):
-        return provider.resolve(
-            credential_argument=credential_argument(),
-            context=context,
-            required_permission="TRADE",
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+
+        del provider, context
+        return ResolvedWeexCredential(
+            key_id="key-write",
+            api_key="AK_WRITE",
+            api_secret="SK_WRITE",
+            api_passphrase="PP_WRITE",
+            permissions=frozenset({"futuresTrading", "spotTrading"}),
+            fingerprint="fp_write",
+            valid_until=3_000_000_000_000,
         )
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="anonymous", user_id="anonymous", session_id="anonymous")
+        return authenticated_context(
+            tenant_id="anonymous",
+            user_id="anonymous",
+            session_id="anonymous",
+            credential_fingerprint="fp_write",
+        )
 
     def _adapter(self, transport):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
@@ -82,7 +85,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         resolved = self._resolved(provider, self._context())
         common = {
             "credential": resolved,
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
         cases = [
@@ -259,7 +261,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         resolved = self._resolved(provider, self._context())
         common = {
             "credential": resolved,
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
         executions = [
@@ -359,7 +360,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
         common = {
             "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
 
@@ -414,7 +414,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
         common = {
             "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
 
@@ -483,8 +482,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -521,8 +519,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -572,8 +569,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertFalse(result["all_succeeded"])
@@ -659,8 +655,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                             risk_signature="risk",
                         ),
                         credential=self._resolved(provider, self._context()),
-                        credential_argument=credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
 
                 self.assertEqual(raised.exception.outcome_class, "unknown")
@@ -689,8 +684,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -723,8 +717,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     risk_signature="risk",
                 ),
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertEqual(raised.exception.outcome_class, "unknown")
@@ -756,8 +749,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     risk_signature="risk",
                 ),
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertEqual(raised.exception.outcome_class, "unknown")
@@ -772,7 +764,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
         common = {
             "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
 
@@ -836,8 +827,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -869,8 +859,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -911,8 +900,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -953,8 +941,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -998,8 +985,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         result = adapter.confirm_mutation(
             execution=execution,
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -1044,8 +1030,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         result = adapter.confirm_mutation(
             execution=execution,
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -1075,8 +1060,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     "adjustment": "increase",
                 },
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_position_without_recognized_size_cannot_be_adjusted(self):
@@ -1102,8 +1086,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     "enabled": True,
                 },
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_tp_sl_place_requires_exactly_one_determinate_result(self):
@@ -1137,8 +1120,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 

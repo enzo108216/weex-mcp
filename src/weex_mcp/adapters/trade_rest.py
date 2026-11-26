@@ -7,15 +7,20 @@ import json
 import re
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..secret_provider import ResolvedWeexCredential, SecretProvider, SecretProviderError
-from ..tenant_context import TenantContext
+from ..invocation_context import AuthenticatedInvocationContext
+from ..secret_provider import (
+    ResolvedWeexCredential,
+    SecretProvider,
+    SecretProviderError,
+    resolve_bound_credential,
+    validate_resolved_credential,
+)
 from ..trade_execution import TradeExecution, canonical_payload_hash
 from .market import MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
@@ -118,10 +123,9 @@ class WeexTradeRestAdapter:
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        self._credential_for_request(credential, credential_argument, context)
+        self._credential_for_request(credential, context)
         binding = build_trade_request_binding("order", arguments)
         market = str(binding["market"])
         trading_mode = str(binding["trading_mode"])
@@ -153,8 +157,7 @@ class WeexTradeRestAdapter:
         *,
         execution: TradeExecution,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         body = dict(execution.summary.get("request_body") or {})
         endpoint = str(execution.summary.get("endpoint") or "")
@@ -163,7 +166,7 @@ class WeexTradeRestAdapter:
             if execution.summary.get("action") not in (None, "order"):
                 raise ValueError("Execution action is not an order.")
             _validate_execution_order(execution.market, execution.trading_mode, endpoint, body)
-            credential = self._credential_for_request(credential, credential_argument, context)
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         payload = self._request(
@@ -200,10 +203,9 @@ class WeexTradeRestAdapter:
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        self._credential_for_request(credential, credential_argument, context)
+        self._credential_for_request(credential, context)
         binding = build_trade_request_binding("cancel_order", arguments)
         return _preview(
             action="cancel_order",
@@ -219,8 +221,7 @@ class WeexTradeRestAdapter:
         *,
         execution: TradeExecution,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         path = str(execution.summary.get("endpoint") or "")
         query = {str(k): str(v) for k, v in dict(execution.summary.get("request_query") or {}).items()}
@@ -230,7 +231,7 @@ class WeexTradeRestAdapter:
                 raise ValueError("Execution action is not a cancel_order.")
             if path not in {SPOT_ORDER_PATH, FUTURES_ORDER_PATH} or execution.trading_mode != "live":
                 raise ValueError("Execution endpoint is not a supported live cancel endpoint.")
-            credential = self._credential_for_request(credential, credential_argument, context)
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         payload = self._request(
@@ -267,10 +268,9 @@ class WeexTradeRestAdapter:
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        resolved_credential = self._credential_for_request(credential, credential_argument, context)
+        resolved_credential = self._credential_for_request(credential, context)
         market, trading_mode = _normalize_market_mode(arguments)
         if market != "futures" or trading_mode != "live":
             raise ValueError("Leverage endpoint only supports live futures.")
@@ -334,18 +334,17 @@ class WeexTradeRestAdapter:
             risk_alerts=["leverage_change_requires_confirmation"],
         )
 
-    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
-        return self._confirm_mutation(execution=execution, expected_action="update_leverage", endpoint=FUTURES_LEVERAGE_PATH, credential=credential, credential_argument=credential_argument, context=context)
+    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
+        return self._confirm_mutation(execution=execution, expected_action="update_leverage", endpoint=FUTURES_LEVERAGE_PATH, credential=credential, context=context)
 
     def preview_margin_mode(
         self,
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        self._credential_for_request(credential, credential_argument, context)
+        self._credential_for_request(credential, context)
         market, trading_mode = _normalize_market_mode(arguments)
         if market != "futures" or trading_mode != "live":
             raise ValueError("Margin mode endpoint only supports live futures.")
@@ -366,8 +365,8 @@ class WeexTradeRestAdapter:
             risk_alerts=["margin_mode_change_requires_confirmation"],
         )
 
-    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
-        return self._confirm_mutation(execution=execution, expected_action="change_margin_mode", endpoint=FUTURES_MARGIN_MODE_PATH, credential=credential, credential_argument=credential_argument, context=context)
+    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
+        return self._confirm_mutation(execution=execution, expected_action="change_margin_mode", endpoint=FUTURES_MARGIN_MODE_PATH, credential=credential, context=context)
 
     def preview_mutation(
         self,
@@ -375,10 +374,9 @@ class WeexTradeRestAdapter:
         action: str,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        resolved = self._credential_for_request(credential, credential_argument, context)
+        resolved = self._credential_for_request(credential, context)
         market, trading_mode = _normalize_market_mode(arguments)
         if trading_mode != "live":
             raise ValueError("Extended trade mutations only support live trading_mode.")
@@ -423,8 +421,7 @@ class WeexTradeRestAdapter:
         *,
         execution: TradeExecution,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         action = execution.action
         endpoint = str(execution.summary.get("endpoint") or "")
@@ -449,7 +446,7 @@ class WeexTradeRestAdapter:
                 raise ValueError("Execution request binding is invalid.")
             binding = raw_binding
             mutation_details = _mutation_identity_details(action=action, request_binding=binding)
-            credential = self._credential_for_request(credential, credential_argument, context)
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         position_before: dict[str, Any] | None = None
@@ -796,13 +793,13 @@ class WeexTradeRestAdapter:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX positions response was invalid.", payload=payload)
         return data
 
-    def _confirm_mutation(self, *, execution: TradeExecution, expected_action: str, endpoint: str, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def _confirm_mutation(self, *, execution: TradeExecution, expected_action: str, endpoint: str, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         request_body = dict(execution.summary.get("request_body") or {})
         mutation_details = _mutation_identity_details(action=expected_action, request_binding=request_body)
         try:
             if execution.summary.get("action") != expected_action or execution.summary.get("endpoint") != endpoint or execution.market != "futures" or execution.trading_mode != "live":
                 raise ValueError("Execution does not match the requested trade mutation.")
-            credential = self._credential_for_request(credential, credential_argument, context)
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         payload = self._request(
@@ -842,21 +839,30 @@ class WeexTradeRestAdapter:
         )
         return result
 
-    def _resolve_trade_credential(self, credential_argument: dict[str, Any], context: TenantContext) -> Any:
-        return self.secret_provider.resolve(credential_argument=credential_argument, context=context, required_permission="TRADE")
-
-    def resolve_credential(self, *, credential_argument: dict[str, Any], context: TenantContext) -> ResolvedWeexCredential:
-        return self._resolve_trade_credential(credential_argument, context)
+    def resolve_credential(
+        self,
+        *,
+        context: AuthenticatedInvocationContext,
+        required_capabilities: frozenset[str],
+    ) -> ResolvedWeexCredential:
+        return resolve_bound_credential(
+            self.secret_provider,
+            invocation_context=context,
+            required_capabilities=required_capabilities,
+        )
 
     def validate_trade_access(
         self,
         *,
         arguments: dict[str, Any],
+        action: str,
         credential: ResolvedWeexCredential,
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> ResolvedWeexCredential:
         """Authenticate the request key through a read-only endpoint before preview."""
 
+        if action in {"order", "batch_order", "conditional_order"}:
+            return credential
         market, _ = _normalize_market_mode(arguments)
         path = SPOT_ACCOUNT_CONFIG_PATH if market == "spot" else FUTURES_ACCOUNT_CONFIG_PATH
         payload = self._request(
@@ -877,15 +883,20 @@ class WeexTradeRestAdapter:
                 message="WEEX account configuration did not contain a boolean canTrade value.",
                 payload=payload,
             )
-        return replace(
-            credential,
-            permissions=credential.permissions | frozenset({"USER_DATA", "TRADE"}),
-        )
+        return credential
 
-    def _credential_for_request(self, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> Any:
+    def _credential_for_request(
+        self,
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+    ) -> ResolvedWeexCredential:
         if isinstance(credential, ResolvedWeexCredential):
+            validate_resolved_credential(context, credential)
             return credential
-        return self._resolve_trade_credential(credential_argument, context)
+        raise SecretProviderError(
+            "credential_invalid",
+            "Trade request is missing a resolved credential.",
+        )
 
     def _request(
         self,
@@ -966,32 +977,32 @@ class WeexTradeRestAdapter:
 class WeexFuturesTradeRestAdapter(WeexTradeRestAdapter):
     """Compatibility adapter limited to futures demo trading."""
 
-    def preview_order(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_order(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         if str(arguments.get("market") or "").lower() != "futures" or str(arguments.get("trading_mode") or "").lower() != "demo":
             raise ValueError("WeexFuturesTradeRestAdapter only supports demo futures orders.")
-        return super().preview_order(arguments=arguments, credential=credential, credential_argument=credential_argument, context=context)
+        return super().preview_order(arguments=arguments, credential=credential, context=context)
 
-    def confirm_order(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_order(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         if execution.market != "futures" or execution.trading_mode != "demo":
             raise ValueError("WeexFuturesTradeRestAdapter only supports demo futures orders.")
-        return super().confirm_order(execution=execution, credential=credential, credential_argument=credential_argument, context=context)
+        return super().confirm_order(execution=execution, credential=credential, context=context)
 
-    def preview_cancel_order(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_cancel_order(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support cancel mutations.")
 
-    def confirm_cancel_order(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_cancel_order(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support cancel mutations.")
 
-    def preview_leverage(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_leverage(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support leverage mutations.")
 
-    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support leverage mutations.")
 
-    def preview_margin_mode(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_margin_mode(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support margin-mode mutations.")
 
-    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support margin-mode mutations.")
 
     def preview_mutation(self, **_: Any) -> dict[str, Any]:

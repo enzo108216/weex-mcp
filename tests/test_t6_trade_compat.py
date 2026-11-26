@@ -61,9 +61,13 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             )
 
     def test_futures_batch_preview_and_confirm_preserve_attached_tp_sl_body(self) -> None:
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
-        from weex_mcp.tenant_context import TenantContext
+        from weex_mcp.secret_provider import (
+            ResolvedWeexCredential,
+            UnconfiguredSecretProvider,
+        )
         from weex_mcp.trade_execution import TradeExecution
 
         class RulesAdapter:
@@ -89,22 +93,20 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             calls.append(prepared)
             return b'[{"clientOrderId":"batch-1","orderId":"1","success":true}]'
 
-        provider = RequestSecretProvider()
-        credential_argument = {
-            "type": "plaintext",
-            "api_key": "AK_TEST",
-            "api_secret": "SK_TEST",
-            "api_passphrase": "PP_TEST",
-        }
-        context = TenantContext(
+        provider = UnconfiguredSecretProvider()
+        context = authenticated_context(
             tenant_id="tenant",
             user_id="user",
             session_id="session",
         )
-        resolved = provider.resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="TRADE",
+        resolved = ResolvedWeexCredential(
+            key_id="key-test",
+            api_key="AK_TEST",
+            api_secret="SK_TEST",
+            api_passphrase="PP_TEST",
+            permissions=frozenset({"futuresTrading"}),
+            fingerprint=context.credential_binding.credential_fingerprint,
+            valid_until=context.credential_binding.valid_until,
         )
         adapter = WeexTradeRestAdapter(
             secret_provider=provider,
@@ -136,8 +138,7 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             action="batch_order",
             arguments=arguments,
             credential=resolved,
-            credential_argument=credential_argument,
-            context=context,
+                        context=context,
         )
         execution = TradeExecution(
             action="batch_order",
@@ -151,8 +152,7 @@ class T6TradeCompatibilityTests(unittest.TestCase):
         result = adapter.confirm_mutation(
             execution=execution,
             credential=resolved,
-            credential_argument=credential_argument,
-            context=context,
+                        context=context,
         )
 
         body = calls[0]["body"]["batchOrders"][0]

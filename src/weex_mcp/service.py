@@ -16,13 +16,12 @@ from .adapters.trade_rest import WeexTradeRestAdapter
 from .approval_token import ApprovalTokenCodec
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink, make_fingerprint
 from .compatibility import build_compatibility_manifest
-from .credential_context import CredentialContext, CredentialError
 from .execution_authorization import ExecutionAuthorizer, FailClosedExecutionAuthorizer
+from .invocation_context import AuthenticatedInvocationContext
 from .response import error_response, jsonrpc_error, jsonrpc_result, mcp_call_tool_result
 from .schema_validation import SchemaValidationError, validate_tool_arguments
 from .secret_provider import RequestSecretProvider, SecretProvider
 from .settings import Settings
-from .tenant_context import TenantContext
 from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
 from .tools.account import (
     get_balance,
@@ -161,7 +160,7 @@ class McpService:
         self,
         request: Any,
         *,
-        context: TenantContext | None = None,
+        context: AuthenticatedInvocationContext | None = None,
         protocol_version: str | None = None,
     ) -> dict[str, Any] | None:
         if not isinstance(request, dict):
@@ -252,9 +251,8 @@ class McpService:
             name = params.get("name")
             if not isinstance(name, str) or not self.registry.has_tool(name):
                 return jsonrpc_error(request_id, -32602, "Unknown tool.")
-            active_context = context or TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request")
             tool = self.registry.get_tool(name)
-            payload = self._call_tool(params, context=active_context)
+            payload = self._call_tool(params, context=context)
             allow_sensitive_success = bool(
                 tool is not None and tool.allow_sensitive_success and payload.get("ok") is True
             )
@@ -279,7 +277,12 @@ class McpService:
             response["result"].pop("resultType", None)
         return response
 
-    def _call_tool(self, params: dict[str, Any], *, context: TenantContext | None) -> dict[str, Any]:
+    def _call_tool(
+        self,
+        params: dict[str, Any],
+        *,
+        context: AuthenticatedInvocationContext | None,
+    ) -> dict[str, Any]:
         name = params.get("name")
         raw_arguments = params.get("arguments")
         if raw_arguments is None:
@@ -298,6 +301,24 @@ class McpService:
         if tool is None:
             return error_response("unknown_tool", "Unknown tool.")
 
+        if tool.module in {"account", "partner", "trade"} and (
+            not isinstance(context, AuthenticatedInvocationContext)
+            or context.account_binding is None
+            or context.credential_binding is None
+        ):
+            return self._finish_tool(
+                tool,
+                arguments,
+                context if isinstance(context, AuthenticatedInvocationContext) else None,
+                self._with_confirm_not_sent(
+                    name,
+                    arguments,
+                    error_response(
+                        "unauthorized",
+                        "Complete authenticated invocation context is required for this tool.",
+                    ),
+                ),
+            )
         if tool.module == "trade" and not self.settings.trade_enabled:
             return self._finish_tool(
                 tool,
@@ -313,17 +334,29 @@ class McpService:
                     ),
                 ),
             )
-        if tool.module in {"account", "partner", "trade"} and context is None:
-            return self._finish_tool(
-                tool,
-                arguments,
-                context,
-                self._with_confirm_not_sent(
-                    name,
+        if tool.module in {"account", "partner", "trade"}:
+            assert isinstance(context, AuthenticatedInvocationContext)
+            assert context.account_binding is not None
+            market = str(arguments.get("market") or "").strip().lower()
+            if market == "contract":
+                market = "futures"
+            if (
+                market in {"spot", "futures"}
+                and market not in context.account_binding.allowed_markets
+            ):
+                return self._finish_tool(
+                    tool,
                     arguments,
-                    error_response("unauthorized", "Tenant context is required for this tool."),
-                ),
-            )
+                    context,
+                    self._with_confirm_not_sent(
+                        name,
+                        arguments,
+                        error_response(
+                            "permission_denied",
+                            "Account binding does not allow the requested market.",
+                        ),
+                    ),
+                )
 
         try:
             validate_tool_arguments(arguments, tool.input_schema, defer_conditional=True)
@@ -358,7 +391,12 @@ class McpService:
             result["outcome"] = outcome
         return result
 
-    def _dispatch_tool(self, name: str, arguments: dict[str, Any], context: TenantContext | None) -> dict[str, Any]:
+    def _dispatch_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: AuthenticatedInvocationContext | None,
+    ) -> dict[str, Any]:
         if name == "broker_oauth_generate_authorization_url":
             if self.broker_oauth_adapter is None:
                 return error_response("adapter_not_configured", "Broker OAuth adapter is not configured.")
@@ -395,7 +433,10 @@ class McpService:
             return get_catalog(arguments, adapter=self.market_adapter)
 
         if context is None:
-            return error_response("unauthorized", "Tenant context is required for this tool.")
+            return error_response(
+                "unauthorized",
+                "Authenticated invocation context is required for this tool.",
+            )
 
         if name == "account_get_balance":
             return get_balance(arguments, context, adapter=self.account_adapter)
@@ -487,7 +528,13 @@ class McpService:
                 )
         return error_response("unknown_tool", "Unknown tool.")
 
-    def _finish_tool(self, tool: ToolDefinition, arguments: dict[str, Any], context: TenantContext | None, result: dict[str, Any]) -> dict[str, Any]:
+    def _finish_tool(
+        self,
+        tool: ToolDefinition,
+        arguments: dict[str, Any],
+        context: AuthenticatedInvocationContext | None,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
         if tool.module not in {"account", "broker", "partner", "trade"}:
             return result
         event: dict[str, Any] = {
@@ -500,12 +547,6 @@ class McpService:
             event.update(context.audit_dict())
         if not result.get("ok") and isinstance(result.get("error"), dict):
             event["error_code"] = result["error"].get("code")
-        try:
-            credential = CredentialContext.from_argument(arguments.get("credential"))
-        except CredentialError:
-            credential = None
-        if credential is not None:
-            event.update(credential.safe_audit_dict())
         try:
             self.audit_sink.record(event)
         except Exception as exc:  # Audit plumbing must not leak secrets or alter tool results.
@@ -534,7 +575,21 @@ def build_default_service(
         settings = Settings(trade_enabled=bool(trade_enabled))
     elif trade_enabled is not None and trade_enabled != settings.trade_enabled:
         settings = replace(settings, trade_enabled=trade_enabled)
-    active_registry = registry or build_default_registry()
+    if registry is not None:
+        active_registry = registry
+    else:
+        # Explicit adapter injection is a Python Host composition signal. A
+        # service built without injected private adapters remains public-only.
+        enabled_modules = {"market"}
+        if account_adapter is not None:
+            enabled_modules.add("account")
+        if partner_adapter is not None:
+            enabled_modules.add("partner")
+        if broker_oauth_adapter is not None:
+            enabled_modules.add("broker")
+        if trade_adapter is not None:
+            enabled_modules.add("trade")
+        active_registry = build_default_registry(enabled_modules=enabled_modules)
     active_secret_provider = secret_provider or RequestSecretProvider()
     active_market_adapter: MarketPriceAdapter
     if market_adapter is not None:

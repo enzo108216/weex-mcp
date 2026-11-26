@@ -352,13 +352,13 @@ class PackageContractTests(unittest.TestCase):
         responses = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(len(responses), 2)
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(responses[1]["result"]["tools"]), 26)
-        self.assertFalse(
-            any(tool["name"].startswith("trade_") for tool in responses[1]["result"]["tools"])
+        self.assertEqual(len(responses[1]["result"]["tools"]), 13)
+        self.assertTrue(
+            all(tool["name"].startswith("market_") for tool in responses[1]["result"]["tools"])
         )
         self.assertNotIn("resultType", responses[1]["result"])
 
-    def test_stdio_cli_honors_trade_enabled_environment_setting(self):
+    def test_stdio_cli_remains_public_only_when_trade_flag_is_set(self):
         requests = "\n".join(
             json.dumps(request)
             for request in (
@@ -402,9 +402,8 @@ class PackageContractTests(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         responses = [json.loads(line) for line in completed.stdout.splitlines()]
-        result = responses[-1]["result"]["structuredContent"]
-        self.assertEqual(result["error"]["code"], "credential_missing")
-        self.assertNotEqual(result["error"]["code"], "module_disabled")
+        self.assertNotIn("result", responses[-1])
+        self.assertEqual(responses[-1]["error"]["code"], -32602)
 
     def test_stdio_cli_reports_invalid_environment_without_traceback(self):
         environment = os.environ.copy()

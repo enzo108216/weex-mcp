@@ -15,8 +15,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..secret_provider import SecretProvider
-from ..tenant_context import TenantContext
+from ..invocation_context import AuthenticatedInvocationContext
+from ..secret_provider import SecretProvider, resolve_bound_credential
 
 PARTNER_BASE_URL = "https://api-spot.weex.com"
 PARTNER_PRODUCTION_ENVIRONMENT = "partner_production"
@@ -92,6 +92,15 @@ _ENDPOINTS = {
         weight=10,
     ),
 }
+_HOST_CAPABILITIES = {
+    "affiliate_uids": "partner.read.get_affiliate_uids",
+    "channel_trade_asset": "partner.read.get_channel_user_trade_and_asset",
+    "affiliate_commission": "partner.read.get_affiliate_commission",
+    "sub_channel_transactions": "partner.read.query_sub_channel_transactions",
+    "verify_referrals": "partner.read.verify_referrals",
+    "referral_assets": "partner.read.get_referral_assets",
+    "referral_deal_data": "partner.read.get_referral_deal_data",
+}
 
 
 class PartnerAdapterError(RuntimeError):
@@ -136,8 +145,7 @@ class PartnerAdapter(Protocol):
     def get_affiliate_uids(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         uid: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
@@ -149,8 +157,7 @@ class PartnerAdapter(Protocol):
     def get_channel_user_trade_and_asset(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         uid: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
@@ -162,8 +169,7 @@ class PartnerAdapter(Protocol):
     def get_affiliate_commission(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         uid: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
@@ -177,8 +183,7 @@ class PartnerAdapter(Protocol):
     def query_sub_channel_transactions(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         product_type: str,
         start_time: str | None,
         end_time: str | None,
@@ -191,8 +196,7 @@ class PartnerAdapter(Protocol):
     def verify_referrals(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         user_ids: list[str],
         expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
@@ -200,8 +204,7 @@ class PartnerAdapter(Protocol):
     def get_referral_assets(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         user_id: str,
         start_time: str,
         end_time: str,
@@ -211,8 +214,7 @@ class PartnerAdapter(Protocol):
     def get_referral_deal_data(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         start_time: str,
         end_time: str,
         user_ids: list[str] | None = None,
@@ -268,8 +270,7 @@ class WeexPartnerRestAdapter:
     def get_affiliate_uids(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         uid: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
@@ -279,13 +280,12 @@ class WeexPartnerRestAdapter:
     ) -> dict[str, Any]:
         self._require_expected_environment(expected_environment)
         query = _common_query(uid, start_time, end_time, page, page_size)
-        return self._execute("affiliate_uids", query=query, body={}, credential_argument=credential_argument, context=context)
+        return self._execute("affiliate_uids", query=query, body={}, context=context)
 
     def get_channel_user_trade_and_asset(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         uid: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
@@ -295,13 +295,12 @@ class WeexPartnerRestAdapter:
     ) -> dict[str, Any]:
         self._require_expected_environment(expected_environment)
         query = _common_query(uid, start_time, end_time, page, page_size)
-        return self._execute("channel_trade_asset", query=query, body={}, credential_argument=credential_argument, context=context)
+        return self._execute("channel_trade_asset", query=query, body={}, context=context)
 
     def get_affiliate_commission(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         uid: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
@@ -327,13 +326,12 @@ class WeexPartnerRestAdapter:
         _put_if_present(query, "productType", normalized_product)
         _put_if_present(query, "page", normalized_page)
         _put_if_present(query, "pageSize", normalized_size)
-        return self._execute("affiliate_commission", query=query, body={}, credential_argument=credential_argument, context=context)
+        return self._execute("affiliate_commission", query=query, body={}, context=context)
 
     def query_sub_channel_transactions(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         product_type: str,
         start_time: str | None,
         end_time: str | None,
@@ -372,13 +370,12 @@ class WeexPartnerRestAdapter:
         body["productType"] = normalized_product
         _put_if_present(body, "pageNum", int(normalized_page) if normalized_page is not None else None)
         _put_if_present(body, "pageSize", int(normalized_size) if normalized_size is not None else None)
-        return self._execute("sub_channel_transactions", query={}, body=body, credential_argument=credential_argument, context=context)
+        return self._execute("sub_channel_transactions", query={}, body=body, context=context)
 
     def verify_referrals(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         user_ids: list[str],
         expected_environment: str | None = None,
     ) -> dict[str, Any]:
@@ -388,15 +385,13 @@ class WeexPartnerRestAdapter:
             "verify_referrals",
             query={"userIds": ",".join(normalized_ids)},
             body={},
-            credential_argument=credential_argument,
             context=context,
         )
 
     def get_referral_assets(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         user_id: str,
         start_time: str,
         end_time: str,
@@ -409,15 +404,13 @@ class WeexPartnerRestAdapter:
             "referral_assets",
             query={"userId": normalized_user_id, "startTime": normalized_start, "endTime": normalized_end},
             body={},
-            credential_argument=credential_argument,
             context=context,
         )
 
     def get_referral_deal_data(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         start_time: str,
         end_time: str,
         user_ids: list[str] | None = None,
@@ -434,7 +427,6 @@ class WeexPartnerRestAdapter:
             "referral_deal_data",
             query=query,
             body={},
-            credential_argument=credential_argument,
             context=context,
         )
 
@@ -455,16 +447,17 @@ class WeexPartnerRestAdapter:
         *,
         query: Mapping[str, Any],
         body: Mapping[str, Any],
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         endpoint = _ENDPOINTS[endpoint_name]
         if (endpoint.method == "GET" and body) or (endpoint.method == "POST" and query):
             raise PartnerAdapterError("partner_contract_error", category="local_policy")
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="USER_DATA",
+        credential = resolve_bound_credential(
+            self.secret_provider,
+            invocation_context=context,
+            required_capabilities=frozenset(
+                {_HOST_CAPABILITIES[endpoint_name], "accountDetails"}
+            ),
         )
         query_string = urlencode(query, doseq=True)
         body_string = json.dumps(body, ensure_ascii=False, separators=(",", ":")) if endpoint.method == "POST" else ""

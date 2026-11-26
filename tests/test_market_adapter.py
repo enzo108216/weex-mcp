@@ -229,8 +229,9 @@ class MarketAdapterTests(unittest.TestCase):
         )
 
     def test_market_tool_uses_injected_adapter_and_normalizes_symbol(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         adapter = FakeMarketAdapter()
         service = build_default_service(market_adapter=adapter)
@@ -244,7 +245,7 @@ class MarketAdapterTests(unittest.TestCase):
                     "arguments": {"market": "spot", "symbol": "btc/usdt"},
                 },
             },
-            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+            context=authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
         )
 
         self.assertTrue(response["result"]["ok"])
@@ -564,8 +565,9 @@ class MarketAdapterTests(unittest.TestCase):
         self.assertEqual(result["symbol"], "BTCUSDT")
 
     def test_market_adapter_error_fails_closed_without_leaking_url(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         class BrokenAdapter:
             def get_symbol_price(self, *, market, symbol, price_type=None):
@@ -582,7 +584,7 @@ class MarketAdapterTests(unittest.TestCase):
                     "arguments": {"market": "spot", "symbol": "BTCUSDT"},
                 },
             },
-            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+            context=authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
         )
 
         self.assertFalse(response["result"]["ok"])
@@ -602,9 +604,10 @@ class MarketAdapterTests(unittest.TestCase):
             adapter.get_symbol_price(market="spot", symbol="BTCUSDT")
 
     def test_market_tool_returns_error_when_price_missing(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.market import WeexMarketRestAdapter
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         def fake_transport(url, timeout_seconds):
             return json.dumps({"code": "0", "msg": "success", "data": {}}).encode()
@@ -620,7 +623,7 @@ class MarketAdapterTests(unittest.TestCase):
                     "arguments": {"market": "spot", "symbol": "BTCUSDT"},
                 },
             },
-            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+            context=authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
         )
 
         self.assertFalse(response["result"]["ok"])

@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any, Protocol
 
+from ..invocation_context import AuthenticatedInvocationContext
+
 
 class TradeAdapterError(ValueError):
     def __init__(self, code: str, message: str):
@@ -216,7 +218,12 @@ def safe_outcome_identity(value: Any) -> str | None:
 
 
 class TradeGuardAdapter(Protocol):
-    def resolve_credential(self, *, credential_argument: dict[str, Any], context: Any) -> Any:
+    def resolve_credential(
+        self,
+        *,
+        context: AuthenticatedInvocationContext,
+        required_capabilities: frozenset[str],
+    ) -> Any:
         ...
 
     def preview_order(
@@ -224,8 +231,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -234,8 +240,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -244,8 +249,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -254,8 +258,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -264,8 +267,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -274,8 +276,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -284,8 +285,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -294,8 +294,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -305,8 +304,7 @@ class TradeGuardAdapter(Protocol):
         action: str,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -315,8 +313,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -335,8 +332,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("live_trade_adapter_not_configured")
 
@@ -348,8 +344,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("cancel_order_adapter_not_configured")
 
@@ -361,8 +356,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("leverage_adapter_not_configured")
 
@@ -374,8 +368,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("margin_mode_adapter_not_configured")
 

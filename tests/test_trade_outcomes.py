@@ -18,24 +18,26 @@ class OutcomeAdapter:
         self.confirm_exception = None
         self.resolve_exception = None
 
-    def resolve_credential(self, *, credential_argument, context):
-        from dataclasses import replace
-
-        from weex_mcp.secret_provider import PlaintextSecretProvider
+    def resolve_credential(self, *, context, required_capabilities):
+        from weex_mcp.secret_provider import ResolvedWeexCredential
 
         if self.resolve_exception is not None:
             raise self.resolve_exception
-        resolved = PlaintextSecretProvider().resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="TRADE",
+        return ResolvedWeexCredential(
+            key_id="outcome-key",
+            api_key="AK",
+            api_secret="SK",
+            api_passphrase="PP",
+            permissions=required_capabilities,
+            fingerprint=context.credential_binding.credential_fingerprint,
+            valid_until=context.credential_binding.valid_until,
         )
-        return replace(resolved, permissions=frozenset(["TRADE"]))
 
-    def validate_trade_access(self, *, arguments, credential, context):
+    def validate_trade_access(self, *, arguments, action, credential, context):
+        del action
         return credential
 
-    def preview_order(self, *, arguments, credential, credential_argument, context):
+    def preview_order(self, *, arguments, credential, context):
         return {
             "risk_signature": "order-risk",
             "summary": {
@@ -54,12 +56,12 @@ class OutcomeAdapter:
             "risk": {"status": "review_required"},
         }
 
-    def confirm_order(self, *, execution, credential, credential_argument, context):
+    def confirm_order(self, *, execution, credential, context):
         if self.confirm_exception is not None:
             raise self.confirm_exception
         return dict(self.confirm_result)
 
-    def preview_mutation(self, *, action, arguments, credential, credential_argument, context):
+    def preview_mutation(self, *, action, arguments, credential, context):
         assert action == "batch_order"
         return {
             "risk_signature": "batch-risk",
@@ -78,7 +80,7 @@ class OutcomeAdapter:
             "risk": {"status": "review_required"},
         }
 
-    def confirm_mutation(self, *, execution, credential, credential_argument, context):
+    def confirm_mutation(self, *, execution, credential, context):
         if self.confirm_exception is not None:
             raise self.confirm_exception
         return dict(self.confirm_result)
@@ -131,13 +133,18 @@ class TradeOutcomeWireTests(unittest.TestCase):
         }
 
     def _call(self, service, name, arguments):
+        from tests.context_helpers import authenticated_context
+
         response = service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": name,
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
-            }
+            },
+            context=authenticated_context(
+                credential_fingerprint="fp_outcome",
+            ),
         )
         return response["result"]["structuredContent"]
 
@@ -616,29 +623,43 @@ class TradeRestOutcomeTests(unittest.TestCase):
         self.fail("expected a typed mutation error")
 
     def _components(self, transport):
+        from tests.context_helpers import authenticated_context, credential_fingerprint
+
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
         from weex_mcp.secret_provider import StaticMappingSecretProvider
-        from weex_mcp.tenant_context import TenantContext
 
         provider = StaticMappingSecretProvider(
             {
                 "profile": {
+                    "key_id": "key",
                     "api_key": "AK",
                     "api_secret": "SK",
                     "api_passphrase": "PP",
-                    "permissions": ["TRADE"],
+                    "valid_until": 3_000_000_000_000,
                 }
             }
         )
-        context = TenantContext(tenant_id="tenant", user_id="user", session_id="session")
-        credential_argument = {"type": "credential_ref", "key_id": "key", "ref": "profile"}
+        fingerprint = credential_fingerprint(
+            key_id="key",
+            api_key="AK",
+            api_secret="SK",
+            api_passphrase="PP",
+        )
+        context = authenticated_context(
+            tenant_id="tenant",
+            user_id="user",
+            session_id="session",
+            binding_id="profile",
+            credential_fingerprint=fingerprint,
+        )
         resolved = provider.resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="TRADE",
+            invocation_context=context,
+            required_capabilities=frozenset(
+                {"trade.futures.place_order", "futuresTrading"}
+            ),
         )
         adapter = WeexTradeRestAdapter(secret_provider=provider, transport=transport)
-        return adapter, resolved, credential_argument, context
+        return adapter, resolved, context
 
     def _order_execution(self):
         from weex_mcp.trade_execution import TradeExecution
@@ -666,12 +687,11 @@ class TradeRestOutcomeTests(unittest.TestCase):
         )
 
     def _confirm_order(self, transport):
-        adapter, resolved, credential_argument, context = self._components(transport)
+        adapter, resolved, context = self._components(transport)
         return adapter.confirm_order(
             execution=self._order_execution(),
             credential=resolved,
-            credential_argument=credential_argument,
-            context=context,
+                        context=context,
         )
 
     def test_order_mutation_classifies_rejection_and_uncertain_transport_failures(self):
@@ -714,7 +734,7 @@ class TradeRestOutcomeTests(unittest.TestCase):
     def test_actual_adapter_pre_transport_validation_is_typed_not_sent(self):
         from weex_mcp.trade_execution import TradeExecution
 
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: self.fail("pre-transport validation invoked mutation transport")
         )
         invalid_execution = TradeExecution(
@@ -743,8 +763,7 @@ class TradeRestOutcomeTests(unittest.TestCase):
             lambda: adapter.confirm_order(
                 execution=invalid_execution,
                 credential=resolved,
-                credential_argument=credential_argument,
-                context=context,
+                                context=context,
             )
         )
         self.assertEqual(error.outcome_class, "not_sent")
@@ -759,7 +778,7 @@ class TradeRestOutcomeTests(unittest.TestCase):
         self.assertEqual(order["_outcome"]["operation_reference"], "42")
         self.assertNotIn("raw", order["_outcome"])
 
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: json.dumps(
                 {
                     "symbol": "BTCUSDT",
@@ -791,8 +810,7 @@ class TradeRestOutcomeTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=resolved,
-            credential_argument=credential_argument,
-            context=context,
+                        context=context,
         )
         self.assertEqual(leverage["_outcome"]["class"], "accepted")
         self.assertNotIn("client_order_id", leverage["_outcome"])
@@ -816,15 +834,14 @@ class TradeRestOutcomeTests(unittest.TestCase):
             risk_signature="risk",
         )
 
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: b'{"invalid":"positions"}'
         )
         pre_read = self._capture_mutation_error(
             lambda: adapter.confirm_mutation(
                 execution=execution,
                 credential=resolved,
-                credential_argument=credential_argument,
-                context=context,
+                                context=context,
             )
         )
         self.assertEqual(pre_read.outcome_class, "not_sent")
@@ -837,15 +854,14 @@ class TradeRestOutcomeTests(unittest.TestCase):
                 b'{"invalid":"positions"}',
             )
         )
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: next(responses)
         )
         post_read = self._capture_mutation_error(
             lambda: adapter.confirm_mutation(
                 execution=execution,
                 credential=resolved,
-                credential_argument=credential_argument,
-                context=context,
+                                context=context,
             )
         )
         self.assertEqual(post_read.outcome_class, "unknown")
@@ -858,15 +874,14 @@ class TradeRestOutcomeTests(unittest.TestCase):
                 b'{"code":"-1050","msg":"post-read auth/rate failure"}',
             )
         )
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: next(responses)
         )
         post_read_business = self._capture_mutation_error(
             lambda: adapter.confirm_mutation(
                 execution=execution,
                 credential=resolved,
-                credential_argument=credential_argument,
-                context=context,
+                                context=context,
             )
         )
         self.assertEqual(post_read_business.outcome_class, "unknown")
@@ -923,13 +938,12 @@ class TradeRestOutcomeTests(unittest.TestCase):
                 json.dumps([{"orderId": "1", "clientOrderId": "unrelated", "success": True}]).encode(),
             )
         )
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: next(responses)
         )
         common = {
             "execution": execution,
             "credential": resolved,
-            "credential_argument": credential_argument,
             "context": context,
         }
 
@@ -990,13 +1004,12 @@ class TradeRestOutcomeTests(unittest.TestCase):
                 ).encode(),
             )
         )
-        adapter, resolved, credential_argument, context = self._components(
+        adapter, resolved, context = self._components(
             lambda _prepared, _timeout: next(responses)
         )
         common = {
             "execution": execution,
             "credential": resolved,
-            "credential_argument": credential_argument,
             "context": context,
         }
 

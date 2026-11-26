@@ -11,10 +11,16 @@ from .adapters.trade_rest import (
     build_trade_request_binding,
 )
 from .compatibility import build_compatibility_manifest
+from .invocation_context import (
+    AccountBinding,
+    AuthenticatedInvocationContext,
+    CorrelationContext,
+    CredentialBinding,
+    VerifiedPrincipal,
+)
 from .schema_validation import SchemaValidationError, validate_tool_arguments
 from .secret_provider import ResolvedWeexCredential
 from .settings import Settings
-from .tenant_context import TenantContext
 from .tool_registry import ToolRegistry, build_default_registry
 from .tools import account as account_tools
 from .tools import market as market_tools
@@ -94,19 +100,53 @@ class _DescriptionSecretProvider:
     def resolve(
         self,
         *,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
-        required_permission: str,
+        invocation_context: AuthenticatedInvocationContext,
+        required_capabilities: frozenset[str],
     ) -> ResolvedWeexCredential:
-        del credential_argument, context
+        del required_capabilities
+        binding = invocation_context.credential_binding
+        if binding is None:
+            raise AssertionError("request description requires a credential binding")
         return ResolvedWeexCredential(
             key_id="request-description",
-            api_key="",
-            api_secret="",
-            api_passphrase="",
-            permissions=frozenset({required_permission}),
-            fingerprint="request-description",
+            api_key="request-description",
+            api_secret="request-description",
+            api_passphrase="request-description",
+            permissions=frozenset(),
+            fingerprint=binding.credential_fingerprint,
+            valid_until=None,
         )
+
+
+def _description_context() -> AuthenticatedInvocationContext:
+    return AuthenticatedInvocationContext(
+        principal=VerifiedPrincipal(
+            "request-description",
+            "request-description",
+            "library",
+            0,
+            "local_process",
+        ),
+        account_binding=AccountBinding(
+            "request-description",
+            "request-description",
+            frozenset({"spot", "futures"}),
+            "sha256:" + "0" * 64,
+        ),
+        credential_binding=CredentialBinding(
+            "request-description",
+            "request-description",
+            frozenset(
+                f"account.{market}.{name.removeprefix('account_')}"
+                for market in ("spot", "futures")
+                for name in _ACCOUNT_HANDLERS
+            ),
+            {"accountDetails": "unverified"},
+            None,
+        ),
+        execution_grant=None,
+        correlation=CorrelationContext("request-description"),
+    )
 
 
 class _DescribingAccountAdapter(WeexAccountRestAdapter):
@@ -314,11 +354,7 @@ def _describe_account(
     )
     result = handler(
         arguments,
-        TenantContext(
-            tenant_id="request-description",
-            user_id="request-description",
-            session_id="request-description",
-        ),
+        _description_context(),
         adapter=adapter,
     )
     return _description_from_tool_result(result)

@@ -13,19 +13,19 @@ class RecordingTradeAdapter:
         self.execute_calls = 0
         self.resolve_calls = 0
 
-    def resolve_credential(self, *, credential_argument, context):
+    def resolve_credential(self, *, context, required_capabilities):
         self.resolve_calls += 1
         return self.provider.resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="TRADE",
+            invocation_context=context,
+            required_capabilities=required_capabilities,
         )
 
-    def validate_trade_access(self, *, arguments, credential, context):
+    def validate_trade_access(self, *, arguments, action, credential, context):
+        del action
         self.events.append("access")
         return credential
 
-    def preview_order(self, *, arguments, credential, credential_argument, context):
+    def preview_order(self, *, arguments, credential, context):
         self.events.append("preview")
         return {
             "risk_signature": "order-risk",
@@ -45,7 +45,7 @@ class RecordingTradeAdapter:
             "risk": {"status": "review_required", "alerts": ["order"]},
         }
 
-    def confirm_order(self, *, execution, credential, credential_argument, context):
+    def confirm_order(self, *, execution, credential, context):
         self.events.append("confirm")
         self.execute_calls += 1
         return {"success": True, "status": "accepted"}
@@ -95,14 +95,15 @@ class ExecutionAuthorizationContractTests(unittest.TestCase):
         return importlib.import_module("weex_mcp.execution_authorization")
 
     def test_default_authorizer_fails_closed_without_leaking_ref(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.trade_execution import TradeExecution
 
         module = self._module()
         authorizer = module.FailClosedExecutionAuthorizer()
         with self.assertRaises(module.ExecutionAuthorizationError) as raised:
             authorizer.authorize(
-                context=TenantContext(tenant_id="local", user_id="user", session_id="session"),
+                context=authenticated_context(tenant_id="local", user_id="user", session_id="session"),
                 credential_fingerprint="fp_credential",
                 execution=TradeExecution(
                     action="order",
@@ -137,6 +138,17 @@ class ExecutionAuthorizationContractTests(unittest.TestCase):
 
 
 class DelegatedExecutionTests(unittest.TestCase):
+    def _profile_fingerprint(self, *, other: bool = False):
+        from tests.context_helpers import credential_fingerprint
+
+        suffix = "_OTHER" if other else ""
+        return credential_fingerprint(
+            key_id="other-key" if other else "key",
+            api_key=f"AK{suffix}",
+            api_secret=f"SK{suffix}",
+            api_passphrase=f"PP{suffix}",
+        )
+
     def _arguments(self):
         return {
             "market": "spot",
@@ -155,16 +167,18 @@ class DelegatedExecutionTests(unittest.TestCase):
         provider = StaticMappingSecretProvider(
             {
                 "profile": {
+                    "key_id": "key",
                     "api_key": "AK",
                     "api_secret": "SK",
                     "api_passphrase": "PP",
-                    "permissions": ["TRADE"],
+                    "valid_until": 3_000_000_000_000,
                 },
                 "other-profile": {
+                    "key_id": "other-key",
                     "api_key": "AK_OTHER",
                     "api_secret": "SK_OTHER",
                     "api_passphrase": "PP_OTHER",
-                    "permissions": ["TRADE"],
+                    "valid_until": 3_000_000_000_000,
                 }
             }
         )
@@ -187,15 +201,122 @@ class DelegatedExecutionTests(unittest.TestCase):
         except TypeError as exc:
             self.fail(f"local execution authorizer injection is missing: {exc}")
 
-    def _call(self, service, name, arguments):
+    def _call(self, service, name, arguments, *, context=None):
+        from tests.context_helpers import authenticated_context
+
+        active_context = context or authenticated_context(
+            binding_id="profile",
+            credential_fingerprint=self._profile_fingerprint(),
+        )
         return service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": name,
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
-            }
+            },
+            context=active_context,
         )["result"]["structuredContent"]
+
+    def test_delegated_credential_uses_action_specific_host_capability(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.tools.trade import _resolve_delegated_credential
+
+        calls = []
+
+        class Adapter:
+            def resolve_credential(self, *, context, required_capabilities):
+                calls.append(required_capabilities)
+                return ResolvedWeexCredential(
+                    key_id="key",
+                    api_key="AK",
+                    api_secret="SK",
+                    api_passphrase="PP",
+                    permissions=required_capabilities,
+                    fingerprint=context.credential_binding.credential_fingerprint,
+                    valid_until=context.credential_binding.valid_until,
+                )
+
+        result = _resolve_delegated_credential(
+            {"market": "futures", "credential": self._arguments()["credential"]},
+            action="update_leverage",
+            context=authenticated_context(),
+            adapter=Adapter(),
+        )
+
+        self.assertNotIsInstance(result, dict)
+        self.assertEqual(
+            calls,
+            [
+                frozenset(
+                    {
+                        "trade.futures.update_leverage",
+                        "futuresTrading",
+                        "accountDetails",
+                    }
+                )
+            ],
+        )
+
+    def test_trade_adapter_resolved_credential_must_match_active_binding(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.tools.trade import _resolve_delegated_credential
+
+        context = authenticated_context(valid_until=3_000_000_000_000)
+        cases = (
+            ("fp_wrong", 3_000_000_000_000, "SK"),
+            (
+                context.credential_binding.credential_fingerprint,
+                3_100_000_000_000,
+                "SK",
+            ),
+            (context.credential_binding.credential_fingerprint, 1, "SK"),
+            (
+                context.credential_binding.credential_fingerprint,
+                3_000_000_000_000,
+                "",
+            ),
+        )
+        for fingerprint, valid_until, api_secret in cases:
+            with self.subTest(
+                fingerprint=fingerprint,
+                valid_until=valid_until,
+                api_secret=api_secret,
+            ):
+
+                class Adapter:
+                    def resolve_credential(
+                        self,
+                        *,
+                        context,
+                        required_capabilities,
+                        _fingerprint=fingerprint,
+                        _valid_until=valid_until,
+                        _api_secret=api_secret,
+                    ):
+                        del context, required_capabilities
+                        return ResolvedWeexCredential(
+                            key_id="key",
+                            api_key="AK",
+                            api_secret=_api_secret,
+                            api_passphrase="PP",
+                            permissions=frozenset({"futuresTrading"}),
+                            fingerprint=_fingerprint,
+                            valid_until=_valid_until,
+                        )
+
+                result = _resolve_delegated_credential(
+                    {"market": "futures", "credential": self._arguments()["credential"]},
+                    action="order",
+                    context=context,
+                    adapter=Adapter(),
+                )
+                self.assertIsInstance(result, dict)
+                self.assertEqual(result["error"]["code"], "credential_invalid")
 
     def test_delegated_authorizer_runs_after_recheck_and_before_confirm(self):
         provider, events, adapter = self._components()
@@ -282,6 +403,8 @@ class DelegatedExecutionTests(unittest.TestCase):
         self.assertEqual(adapter.execute_calls, 0)
 
     def test_action_or_credential_mismatch_fails_before_authorizer_and_network_recheck(self):
+        from tests.context_helpers import authenticated_context
+
         provider, events, adapter = self._components()
         authorizer = RecordingAuthorizer(events)
         service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
@@ -298,6 +421,7 @@ class DelegatedExecutionTests(unittest.TestCase):
                     "order_id": "123",
                     "credential": arguments["credential"],
                 },
+                None,
             ),
             (
                 "credential",
@@ -310,9 +434,13 @@ class DelegatedExecutionTests(unittest.TestCase):
                         "ref": "other-profile",
                     }
                 },
+                authenticated_context(
+                    binding_id="other-profile",
+                    credential_fingerprint=self._profile_fingerprint(other=True),
+                ),
             ),
         )
-        for label, tool_name, current_arguments in cases:
+        for label, tool_name, current_arguments, current_context in cases:
             with self.subTest(label=label):
                 events.clear()
                 authorizer.calls.clear()
@@ -325,6 +453,7 @@ class DelegatedExecutionTests(unittest.TestCase):
                         "preview_id": preview["preview_id"],
                         "delegated_authorization": {"ref": "opaque-authorization-ref"},
                     },
+                    context=current_context,
                 )
 
                 self.assertFalse(result["ok"])
@@ -335,16 +464,23 @@ class DelegatedExecutionTests(unittest.TestCase):
                 self.assertEqual(adapter.execute_calls, 0)
 
     def test_malformed_signed_execution_claims_fail_before_authorizer_and_network_recheck(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
         provider, events, adapter = self._components()
         authorizer = RecordingAuthorizer(events)
         service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
         arguments = self._arguments()
         resolved = provider.resolve(
-            credential_argument=arguments["credential"],
-            context=TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request"),
-            required_permission="TRADE",
+            invocation_context=authenticated_context(
+                tenant_id="mcp",
+                user_id="anonymous",
+                session_id="request",
+                binding_id="profile",
+                credential_fingerprint=self._profile_fingerprint(),
+            ),
+            required_capabilities=frozenset(
+                {"trade.spot.place_order", "spotTrading"}
+            ),
         )
         malformed_token = service.approval_codec.issue(
             action="order",
@@ -371,9 +507,10 @@ class DelegatedExecutionTests(unittest.TestCase):
         self.assertEqual(adapter.execute_calls, 0)
 
     def test_runtime_rejects_interactive_and_delegated_authorization_together(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.approval_token import ApprovalTokenCodec
         from weex_mcp.execution_authorization import FailClosedExecutionAuthorizer
-        from weex_mcp.tenant_context import TenantContext
         from weex_mcp.tools.trade import confirm_order
 
         provider, events, adapter = self._components()
@@ -385,7 +522,7 @@ class DelegatedExecutionTests(unittest.TestCase):
         try:
             result = confirm_order(
                 arguments,
-                context=TenantContext(tenant_id="local", user_id="user", session_id="session"),
+                context=authenticated_context(tenant_id="local", user_id="user", session_id="session"),
                 trade_enabled=True,
                 approval_codec=ApprovalTokenCodec(secret="s" * 32),
                 adapter=adapter,

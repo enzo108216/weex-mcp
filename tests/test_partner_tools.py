@@ -60,9 +60,9 @@ class PartnerToolTests(unittest.TestCase):
         return {"type": "credential_ref", "key_id": "partner-key", "ref": "partner-ref"}
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant", user_id="user", session_id="session")
+        return authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
 
     def test_seven_partner_tools_dispatch_with_standard_envelope_and_audit(self):
         from weex_mcp.audit import MemoryAuditSink
@@ -142,7 +142,9 @@ class PartnerToolTests(unittest.TestCase):
         self.assertEqual(len(sink.events), 7)
         self.assertTrue(all(event["module"] == "partner" for event in sink.events))
         self.assertTrue(all(event["permission"] == "USER_DATA" for event in sink.events))
-        self.assertTrue(all(event["credential_type"] == "credential_ref" for event in sink.events))
+        self.assertTrue(
+            all(event["credential_binding_id"] == "credref_a" for event in sink.events)
+        )
         serialized = json.dumps(sink.events, sort_keys=True)
         self.assertNotIn("partner-ref", serialized)
 

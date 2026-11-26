@@ -208,20 +208,15 @@ class CompatibilityManifestTests(unittest.TestCase):
 
         for trade_enabled, service in broker_services.items():
             manifest = _discover(service)[1]
-            manifests[("broker_server", trade_enabled)] = manifest
-            self.assertEqual(manifest["runtime_profile"], "broker_server")
-            self.assertEqual(manifest["trade_enabled"], trade_enabled)
-            self.assertEqual(len(manifest["tools"]), 52 if trade_enabled else 26)
-            self.assertEqual(
-                manifest["modules"],
-                ["account", "broker", "market", "trade"]
-                if trade_enabled
-                else ["account", "broker", "market"],
-            )
-            self.assertEqual(manifest["credential_modes"], ["plaintext"])
+            manifests[("cloud_public", trade_enabled)] = manifest
+            self.assertEqual(manifest["runtime_profile"], "default")
+            self.assertFalse(manifest["trade_enabled"])
+            self.assertEqual(len(manifest["tools"]), 13)
+            self.assertEqual(manifest["modules"], ["market"])
+            self.assertEqual(manifest["credential_modes"], [])
             self.assertFalse(manifest["delegated_authorization"])
 
-        self.assertEqual(len({item["manifest_digest"] for item in manifests.values()}), 4)
+        self.assertEqual(len({item["manifest_digest"] for item in manifests.values()}), 3)
         serialized = json.dumps(list(manifests.values()), sort_keys=True)
         for secret in ("S" * 48, "T" * 48, "api-spot.weex.com", "credential-ref-value"):
             self.assertNotIn(secret, serialized)
@@ -233,12 +228,9 @@ class CompatibilityManifestTests(unittest.TestCase):
         modern, modern_manifest = _discover(service)
         self.assertEqual(modern_manifest["runtime_profile"], "default")
         self.assertFalse(modern_manifest["trade_enabled"])
-        self.assertEqual(len(modern_manifest["tools"]), 26)
-        self.assertEqual(
-            modern_manifest["credential_modes"],
-            ["credential_ref", "encrypted_envelope", "plaintext"],
-        )
-        self.assertEqual(modern_manifest["modules"], ["account", "broker", "market"])
+        self.assertEqual(len(modern_manifest["tools"]), 13)
+        self.assertEqual(modern_manifest["credential_modes"], [])
+        self.assertEqual(modern_manifest["modules"], ["market"])
         self.assertFalse(modern_manifest["delegated_authorization"])
         self.assertIn("resultType", modern["result"])
 

@@ -4,65 +4,60 @@ from typing import Any
 
 from ..adapters.account import AccountAdapter
 from ..adapters.rest_errors import WeexRestBusinessError
-from ..credential_context import CredentialContext, CredentialError
+from ..invocation_context import AuthenticatedInvocationContext
 from ..response import error_response, ok_response
 from ..secret_provider import SecretProviderError
-from ..tenant_context import TenantContext
 
 
-def get_balance(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_balance(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_balance(
+        call=lambda: adapter.get_balance(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
 
 
-def get_positions(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_positions(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_positions(
+        call=lambda: adapter.get_positions(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
-            credential_argument=credential_argument,
             context=context,
             symbol=arguments.get("symbol"),
         ),
     )
 
 
-def get_position(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_position(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode", "symbol"),
-        call=lambda credential_argument: adapter.get_position(
+        call=lambda: adapter.get_position(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
             symbol=str(arguments["symbol"]),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
 
 
-def get_orders(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_orders(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode", "status"),
-        call=lambda credential_argument: adapter.get_orders(
+        call=lambda: adapter.get_orders(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
-            credential_argument=credential_argument,
             context=context,
             status=str(arguments["status"]),
             symbol=arguments.get("symbol"),
@@ -76,15 +71,14 @@ def get_orders(arguments: dict[str, Any], context: TenantContext, *, adapter: Ac
     )
 
 
-def get_trades(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_trades(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_trades(
+        call=lambda: adapter.get_trades(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
-            credential_argument=credential_argument,
             context=context,
             symbol=arguments.get("symbol"),
             order_id=arguments.get("order_id"),
@@ -95,15 +89,14 @@ def get_trades(arguments: dict[str, Any], context: TenantContext, *, adapter: Ac
     )
 
 
-def get_bills(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_bills(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_bills(
+        call=lambda: adapter.get_bills(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
-            credential_argument=credential_argument,
             context=context,
             bill_type=arguments.get("bill_type"),
             coin_id=arguments.get("coin_id"),
@@ -122,56 +115,53 @@ def get_bills(arguments: dict[str, Any], context: TenantContext, *, adapter: Acc
     )
 
 
-def get_config(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_config(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_config(
+        call=lambda: adapter.get_config(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
 
 
-def get_commission_rate(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_commission_rate(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode", "symbol"),
-        call=lambda credential_argument: adapter.get_commission_rate(
+        call=lambda: adapter.get_commission_rate(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
             symbol=str(arguments["symbol"]),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
 
 
-def get_symbol_config(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_symbol_config(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_symbol_config(
+        call=lambda: adapter.get_symbol_config(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
             symbol=arguments.get("symbol"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
 
 
-def get_conditional_orders(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_conditional_orders(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode", "status"),
-        call=lambda credential_argument: adapter.get_conditional_orders(
+        call=lambda: adapter.get_conditional_orders(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
             status=str(arguments["status"]),
@@ -180,18 +170,17 @@ def get_conditional_orders(arguments: dict[str, Any], context: TenantContext, *,
             end_time=arguments.get("end_time"),
             page=arguments.get("page"),
             limit=arguments.get("limit"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
 
 
-def get_transfer_records(arguments: dict[str, Any], context: TenantContext, *, adapter: AccountAdapter) -> dict[str, Any]:
+def get_transfer_records(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,
         context,
         required_fields=("market", "trading_mode"),
-        call=lambda credential_argument: adapter.get_transfer_records(
+        call=lambda: adapter.get_transfer_records(
             market=str(arguments["market"]),
             trading_mode=str(arguments["trading_mode"]),
             coin_id=arguments.get("coin_id"),
@@ -199,7 +188,6 @@ def get_transfer_records(arguments: dict[str, Any], context: TenantContext, *, a
             after=arguments.get("after"),
             before=arguments.get("before"),
             limit=arguments.get("limit"),
-            credential_argument=credential_argument,
             context=context,
         ),
     )
@@ -207,23 +195,17 @@ def get_transfer_records(arguments: dict[str, Any], context: TenantContext, *, a
 
 def _call_account_adapter(
     arguments: dict[str, Any],
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     *,
     required_fields: tuple[str, ...],
     call: Any,
 ) -> dict[str, Any]:
-    try:
-        credential = CredentialContext.from_argument(arguments.get("credential"))
-        credential.require_permission_if_declared("USER_DATA")
-    except CredentialError as exc:
-        return error_response(exc.code, exc.message, audit=context.audit_dict())
-
-    audit = context.audit_dict() | credential.safe_audit_dict()
+    audit = context.audit_dict()
     missing = [field for field in required_fields if not arguments.get(field)]
     if missing:
         return error_response("missing_fields", "Account query is missing required fields.", details={"fields": missing}, audit=audit)
     try:
-        data = call(dict(arguments["credential"]))
+        data = call()
     except SecretProviderError as exc:
         return error_response(exc.code, exc.safe_message(), audit=audit)
     except ValueError as exc:

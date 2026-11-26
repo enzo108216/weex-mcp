@@ -8,7 +8,6 @@ from .protocol import validate_modern_request_metadata
 from .response import jsonrpc_error
 from .service import LEGACY_PROTOCOL_VERSIONS, McpService, build_default_service
 from .settings import Settings
-from .tenant_context import TenantContext
 
 
 def run_stdio_server(
@@ -23,7 +22,6 @@ def run_stdio_server(
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
     protocol_version: str | None = None
-    context = TenantContext(tenant_id="mcp", user_id="anonymous", session_id="stdio")
 
     for raw_line in input_stream:
         if not raw_line.strip():
@@ -44,7 +42,6 @@ def run_stdio_server(
             else:
                 response = active_service.handle_jsonrpc(
                     request,
-                    context=context,
                     protocol_version=protocol_version,
                 )
             negotiated = _negotiated_protocol_version(request, response)

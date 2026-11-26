@@ -16,27 +16,27 @@ class FakeMarketAdapter:
 
 
 class FakeAccountAdapter:
-    def get_balance(self, *, market, trading_mode, credential_argument, context):
+    def get_balance(self, *, market, trading_mode, context):
         return {"market": market, "trading_mode": trading_mode, "balances": []}
 
-    def get_positions(self, *, market, trading_mode, credential_argument, context, symbol=None):
+    def get_positions(self, *, market, trading_mode, context, symbol=None):
         return {"market": market, "trading_mode": trading_mode, "positions": [], "symbol": symbol}
 
-    def get_orders(self, *, market, trading_mode, credential_argument, context, status, **filters):
+    def get_orders(self, *, market, trading_mode, context, status, **filters):
         return {"market": market, "trading_mode": trading_mode, "orders": [], "status": status, "filters": filters}
 
-    def get_trades(self, *, market, trading_mode, credential_argument, context, **filters):
+    def get_trades(self, *, market, trading_mode, context, **filters):
         return {"market": market, "trading_mode": trading_mode, "trades": [], "filters": filters}
 
-    def get_bills(self, *, market, trading_mode, credential_argument, context, **filters):
+    def get_bills(self, *, market, trading_mode, context, **filters):
         return {"market": market, "trading_mode": trading_mode, "bills": [], "filters": filters}
 
 
 class ExtendedToolTests(unittest.TestCase):
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
+        return authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
 
     def _user_data_credential(self):
         return {
@@ -255,9 +255,16 @@ class ExtendedToolTests(unittest.TestCase):
             self.assertEqual(bills["result"]["data"]["filters"][field], value)
 
     def test_trade_cancel_preview_with_credential_ref_requires_provider(self):
+        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
         from weex_mcp.service import build_default_service
 
-        service = build_default_service(trade_enabled=True)
+        service = build_default_service(
+            trade_enabled=True,
+            trade_adapter=WeexTradeRestAdapter(
+                secret_provider=UnconfiguredSecretProvider()
+            ),
+        )
         preview = service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
@@ -284,7 +291,7 @@ class ExtendedToolTests(unittest.TestCase):
         from weex_mcp.service import build_default_service
 
         class LeveragePreviewAdapter:
-            def resolve_credential(self, *, credential_argument, context):
+            def resolve_credential(self, *, context, required_capabilities):
                 from weex_mcp.secret_provider import ResolvedWeexCredential
 
                 return ResolvedWeexCredential(
@@ -292,11 +299,12 @@ class ExtendedToolTests(unittest.TestCase):
                     api_key="AK_FAKE",
                     api_secret="SK_FAKE",
                     api_passphrase="PP_FAKE",
-                    permissions=frozenset(["TRADE"]),
-                    fingerprint="leverage-fp",
+                    permissions=required_capabilities,
+                    fingerprint=context.credential_binding.credential_fingerprint,
+                    valid_until=context.credential_binding.valid_until,
                 )
 
-            def preview_leverage(self, *, arguments, credential, credential_argument, context):
+            def preview_leverage(self, *, arguments, credential, context):
                 return {
                     "risk_signature": "leverage-risk",
                     "summary": {
@@ -309,7 +317,7 @@ class ExtendedToolTests(unittest.TestCase):
                     "risk": {"status": "review_required", "alerts": []},
                 }
 
-            def preview_order(self, *, arguments, credential, credential_argument, context):
+            def preview_order(self, *, arguments, credential, context):
                 return {
                     "risk_signature": "order-risk",
                     "summary": {

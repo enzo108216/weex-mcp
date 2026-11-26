@@ -71,13 +71,16 @@ class RecordingAccountAdapter:
 
 class OmittedReadCapabilityTests(unittest.TestCase):
     def _call(self, service, name, arguments):
+        from tests.context_helpers import authenticated_context
+
         return service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": name,
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
-            }
+            },
+            context=authenticated_context(),
         )["result"]
 
     def test_all_new_market_tools_dispatch_without_credentials(self):
@@ -108,7 +111,7 @@ class OmittedReadCapabilityTests(unittest.TestCase):
 
         self.assertEqual([method for method, _ in adapter.calls], [name.removeprefix("market_") for name in cases])
 
-    def test_all_new_account_tools_dispatch_request_scoped_credential(self):
+    def test_all_new_account_tools_dispatch_trusted_context(self):
         from weex_mcp.service import build_default_service
 
         adapter = RecordingAccountAdapter()
@@ -150,7 +153,11 @@ class OmittedReadCapabilityTests(unittest.TestCase):
 
         self.assertEqual([method for method, _ in adapter.calls], [name.removeprefix("account_") for name in cases])
         for _, kwargs in adapter.calls:
-            self.assertEqual(kwargs["credential_argument"]["api_secret"], "SK_READ")
+            self.assertNotIn("credential_argument", kwargs)
+            self.assertEqual(
+                kwargs["context"].credential_binding.binding_id,
+                "credref_a",
+            )
 
     def test_account_new_tools_never_dispatch_trade_like_arbitrary_method(self):
         from weex_mcp.service import build_default_service

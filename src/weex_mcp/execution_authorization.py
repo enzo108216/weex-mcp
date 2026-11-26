@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from .audit import redact_secrets
-from .tenant_context import TenantContext
+from .invocation_context import AuthenticatedInvocationContext
 from .trade_execution import TradeExecution
 
 
@@ -55,7 +55,7 @@ class ExecutionAuthorizer(Protocol):
     def authorize(
         self,
         *,
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         credential_fingerprint: str,
         execution: TradeExecution,
         delegated_ref: dict[str, Any],
@@ -67,7 +67,7 @@ class FailClosedExecutionAuthorizer:
     def authorize(
         self,
         *,
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         credential_fingerprint: str,
         execution: TradeExecution,
         delegated_ref: dict[str, Any],

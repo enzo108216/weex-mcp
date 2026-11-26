@@ -55,7 +55,7 @@ class CloudRuntimeTests(unittest.TestCase):
 
             Settings.from_environment({"WEEX_APPROVAL_TOKEN_SECRET": "S" * 48}, require_cloud=True)
 
-    def test_cloud_app_builds_broker_catalog_with_plaintext_credentials(self):
+    def test_cloud_app_is_public_only_without_broker_host(self):
         from weex_mcp.cloud import build_cloud_app
 
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
@@ -65,17 +65,13 @@ class CloudRuntimeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "broker-list", "method": "tools/list", "params": {}}
         )
         tools = {tool["name"]: tool for tool in listed["result"]["tools"]}
-        self.assertEqual(len(tools), 26)
-        self.assertIn("broker_oauth_generate_authorization_url", tools)
-        self.assertIn("broker_oauth_exchange_code_for_api_key", tools)
-        credential = tools["account_get_balance"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual([variant["properties"]["type"]["const"] for variant in credential["oneOf"]], ["plaintext"])
-        self.assertNotIn("ref", credential["properties"])
+        self.assertEqual(len(tools), 13)
+        self.assertTrue(all(name.startswith("market_") for name in tools))
         discovered = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "broker-discover", "method": "server/discover", "params": {}}
         )
         self.assertTrue(discovered["result"]["instructions"].startswith("WEEX MCP tools"))
-        self.assertIn("Broker OAuth", discovered["result"]["instructions"])
+        self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
         self.assertNotIn("preview/confirm trading", discovered["result"]["instructions"])
 
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
@@ -83,16 +79,14 @@ class CloudRuntimeTests(unittest.TestCase):
         trade_listed = trade_service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "broker-trade-list", "method": "tools/list", "params": {}}
         )
-        self.assertEqual(len(trade_listed["result"]["tools"]), 52)
-        trade_tools = {tool["name"]: tool for tool in trade_listed["result"]["tools"]}
-        self.assertNotIn(
-            "delegated_authorization",
-            trade_tools["trade_confirm_order"]["inputSchema"]["properties"],
+        self.assertEqual(len(trade_listed["result"]["tools"]), 13)
+        self.assertTrue(
+            all(tool["name"].startswith("market_") for tool in trade_listed["result"]["tools"])
         )
         trade_discovered = trade_service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "broker-trade-discover", "method": "server/discover", "params": {}}
         )
-        self.assertIn("preview/confirm trading", trade_discovered["result"]["instructions"])
+        self.assertNotIn("preview/confirm trading", trade_discovered["result"]["instructions"])
 
     def test_cloud_broker_rejects_credential_ref_before_account_adapter(self):
         from weex_mcp.cloud import build_cloud_app
@@ -131,10 +125,11 @@ class CloudRuntimeTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(response["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
+        self.assertNotIn("result", response)
+        self.assertEqual(response["error"]["code"], -32602)
         self.assertEqual(adapter.calls, 0)
 
-    def test_cloud_approval_binding_identifies_broker_without_raw_origins(self):
+    def test_cloud_public_only_service_has_no_broker_approval_binding(self):
         from weex_mcp.cloud import build_cloud_app
 
         environment = self._cloud_env() | {
@@ -151,10 +146,9 @@ class CloudRuntimeTests(unittest.TestCase):
             risk_signature="risk-1",
         )
 
-        binding = service.approval_codec.verify(token)["binding"]
-        self.assertEqual(binding.get("host_kind"), "broker_server")
-        self.assertTrue(str(binding.get("route_fingerprint") or "").startswith("fp_"))
-        serialized = json.dumps(binding, sort_keys=True)
+        claims = service.approval_codec.verify(token)
+        self.assertNotIn("binding", claims)
+        serialized = json.dumps(claims, sort_keys=True)
         self.assertNotIn("stg-spot.weex.tech", serialized)
         self.assertNotIn("stg-futures.weex.tech", serialized)
 

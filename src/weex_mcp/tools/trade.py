@@ -11,15 +11,21 @@ from ..adapters.trade_guard import (
     safe_outcome_identity,
 )
 from ..approval_token import ApprovalTokenCodec, ApprovalTokenError
-from ..credential_context import CredentialContext, CredentialError
 from ..execution_authorization import (
     ExecutionAuthorizationError,
     ExecutionAuthorizer,
     VerifiedExecutionAuthorization,
 )
+from ..invocation_context import (
+    AuthenticatedInvocationContext,
+    CredentialBinding,
+)
 from ..response import error_response, ok_response
-from ..secret_provider import ResolvedWeexCredential, SecretProviderError
-from ..tenant_context import TenantContext
+from ..secret_provider import (
+    ResolvedWeexCredential,
+    SecretProviderError,
+    validate_resolved_credential,
+)
 from ..trade_execution import TradeExecution
 
 _ORDER_REQUIRED_FIELDS = (
@@ -84,6 +90,35 @@ _CONFIRM_TOOL_ACTIONS = {
     "trade_confirm_margin_mode": "change_margin_mode",
     **{f"trade_confirm_{action}": action for action in _GENERIC_MUTATION_ACTIONS},
 }
+_ACTION_CAPABILITIES = {
+    "order": "place_order",
+    "cancel_order": "cancel_order",
+    "update_leverage": "update_leverage",
+    "change_margin_mode": "set_margin_mode",
+    "batch_order": "place_batch_orders",
+    "batch_cancel": "cancel_batch_orders",
+    "cancel_scope": "cancel_open_orders",
+    "conditional_order": "place_conditional_order",
+    "conditional_cancel": "cancel_conditional_order",
+    "close_positions": "close_positions",
+    "position_margin": "adjust_position_margin",
+    "auto_append_margin": "set_auto_append_margin",
+}
+_ACCOUNT_DETAILS_ACTIONS = frozenset(
+    {
+        "cancel_order",
+        "update_leverage",
+        "set_margin_mode",
+        "cancel_batch_orders",
+        "cancel_open_orders",
+        "cancel_conditional_order",
+        "place_tp_sl",
+        "modify_tp_sl",
+        "close_positions",
+        "adjust_position_margin",
+        "set_auto_append_margin",
+    }
+)
 
 
 def confirm_action_for_tool(name: str) -> str | None:
@@ -113,7 +148,7 @@ def not_sent_outcome_for_confirm(
 def preview_order(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -133,7 +168,7 @@ def preview_order(
 def preview_cancel_order(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -162,7 +197,7 @@ def preview_cancel_order(
 def preview_leverage(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -182,7 +217,7 @@ def preview_leverage(
 def preview_margin_mode(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -202,7 +237,7 @@ def preview_margin_mode(
 def confirm_order(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -226,7 +261,7 @@ def confirm_order(
 def confirm_cancel_order(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -258,7 +293,7 @@ def confirm_cancel_order(
 def confirm_leverage(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -282,7 +317,7 @@ def confirm_leverage(
 def confirm_margin_mode(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -307,7 +342,7 @@ def preview_mutation(
     arguments: dict[str, Any],
     *,
     action: str,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -330,7 +365,7 @@ def confirm_mutation(
     arguments: dict[str, Any],
     *,
     action: str,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -357,7 +392,7 @@ def confirm_mutation(
 def _preview_trade_action(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -390,7 +425,7 @@ def _preview_trade_action(
     except ApprovalTokenError as exc:
         return error_response(exc.code, exc.message, audit=context.audit_dict())
     return ok_response(
-        request_id=context.request_id,
+        request_id=context.correlation.request_id,
         preview_id=token,
         expires_at=claims["expires_at"],
         summary=execution.summary,
@@ -508,7 +543,7 @@ def _batch_outcome_items(
 def _confirm_trade_action(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     trade_enabled: bool,
     approval_codec: ApprovalTokenCodec,
     adapter: TradeGuardAdapter,
@@ -562,6 +597,7 @@ def _confirm_trade_action(
     if has_delegated_authorization:
         delegated_credential = _resolve_delegated_credential(
             arguments,
+            action=action,
             context=context,
             adapter=adapter,
         )
@@ -613,7 +649,6 @@ def _confirm_trade_action(
         result = getattr(adapter, confirm_method)(
             execution=execution,
             credential=resolved,
-            credential_argument=dict(arguments["credential"]),
             context=context,
         )
     except TradeMutationError as exc:
@@ -842,20 +877,23 @@ def _safe_identity(value: Any) -> str | None:
 def _resolve_delegated_credential(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    action: str,
+    context: AuthenticatedInvocationContext,
     adapter: TradeGuardAdapter,
-) -> tuple[ResolvedWeexCredential, CredentialContext] | dict[str, Any]:
-    try:
-        credential = CredentialContext.from_argument(arguments.get("credential"))
-        credential.require_permission_if_declared("TRADE")
-    except CredentialError as exc:
-        return error_response(exc.code, exc.message, audit=context.audit_dict())
+) -> tuple[ResolvedWeexCredential, CredentialBinding] | dict[str, Any]:
+    credential = context.credential_binding
+    if credential is None:
+        return error_response(
+            "credential_missing",
+            "Authenticated invocation context has no credential binding.",
+            audit=context.audit_dict(),
+        )
     audit = context.audit_dict() | credential.safe_audit_dict()
     try:
         resolved = _resolve_adapter_credential(
             adapter,
-            credential=credential,
-            credential_argument=dict(arguments["credential"]),
+            arguments=arguments,
+            action=action,
             context=context,
         )
     except TradeAdapterError as exc:
@@ -930,7 +968,7 @@ def _execution_from_signed_claims(
 def _authorize_delegated_execution(
     *,
     authorizer: ExecutionAuthorizer,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     credential_fingerprint: str,
     execution: TradeExecution,
     delegated_ref: dict[str, Any],
@@ -964,17 +1002,19 @@ def _authorize_delegated_execution(
 def _prepare_execution(
     arguments: dict[str, Any],
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext,
     adapter: TradeGuardAdapter,
     action: str,
     required_fields: tuple[str, ...],
     preview_method: str,
-) -> tuple[TradeExecution, ResolvedWeexCredential, CredentialContext] | dict[str, Any]:
-    try:
-        credential = CredentialContext.from_argument(arguments.get("credential"))
-        credential.require_permission_if_declared("TRADE")
-    except CredentialError as exc:
-        return error_response(exc.code, exc.message, audit=context.audit_dict())
+) -> tuple[TradeExecution, ResolvedWeexCredential, CredentialBinding] | dict[str, Any]:
+    credential = context.credential_binding
+    if credential is None:
+        return error_response(
+            "credential_missing",
+            "Authenticated invocation context has no credential binding.",
+            audit=context.audit_dict(),
+        )
     audit = context.audit_dict() | credential.safe_audit_dict()
     missing = [field for field in required_fields if _is_missing(arguments, field)]
     if action == "order":
@@ -1029,15 +1069,14 @@ def _prepare_execution(
     try:
         resolved = _resolve_adapter_credential(
             adapter,
-            credential=credential,
-            credential_argument=dict(arguments["credential"]),
+            arguments=arguments,
+            action=action,
             context=context,
         )
         preview_call = getattr(adapter, preview_method)
         preview_kwargs = {
             "arguments": arguments,
             "credential": resolved,
-            "credential_argument": dict(arguments["credential"]),
             "context": context,
         }
         if preview_method == "preview_mutation":
@@ -1057,6 +1096,7 @@ def _prepare_execution(
             adapter,
             resolved=resolved,
             arguments=arguments,
+            action=action,
             context=context,
         )
         return execution, resolved, credential
@@ -1136,15 +1176,21 @@ def _validate_confirmation(raw: Any) -> str | None:
 def _resolve_adapter_credential(
     adapter: TradeGuardAdapter,
     *,
-    credential: CredentialContext,
-    credential_argument: dict[str, Any],
-    context: TenantContext,
+    arguments: dict[str, Any],
+    action: str,
+    context: AuthenticatedInvocationContext,
 ) -> ResolvedWeexCredential:
     resolver = getattr(adapter, "resolve_credential", None)
     if not callable(resolver):
         raise TradeAdapterError("adapter_not_configured", "Trade adapter must resolve request credentials.")
     try:
-        resolved = resolver(credential_argument=credential_argument, context=context)
+        resolved = resolver(
+            context=context,
+            required_capabilities=_required_trade_capabilities(
+                action=action,
+                arguments=arguments,
+            ),
+        )
     except (TradeAdapterError, SecretProviderError, ValueError):
         raise
     except Exception as exc:
@@ -1154,7 +1200,31 @@ def _resolve_adapter_credential(
         ) from exc
     if not isinstance(resolved, ResolvedWeexCredential) or not resolved.fingerprint:
         raise TradeAdapterError("credential_resolution_failed", "Trade adapter returned an invalid resolved credential.")
+    validate_resolved_credential(context, resolved)
     return resolved
+
+
+def _required_trade_capabilities(
+    *,
+    action: str,
+    arguments: dict[str, Any],
+) -> frozenset[str]:
+    market = str(arguments.get("market") or "").strip().lower()
+    if market == "contract":
+        market = "futures"
+    if market not in {"spot", "futures"}:
+        raise ValueError("market must be spot or futures.")
+    direct_action = _ACTION_CAPABILITIES.get(action)
+    if action == "tp_sl":
+        operation = str(arguments.get("operation") or "").strip().lower()
+        direct_action = "modify_tp_sl" if operation == "modify" else "place_tp_sl"
+    if direct_action is None:
+        raise ValueError("Trade action has no Host capability mapping.")
+    upstream = "spotTrading" if market == "spot" else "futuresTrading"
+    capabilities = {f"trade.{market}.{direct_action}", upstream}
+    if direct_action in _ACCOUNT_DETAILS_ACTIONS:
+        capabilities.add("accountDetails")
+    return frozenset(capabilities)
 
 
 def _validate_adapter_access(
@@ -1162,15 +1232,20 @@ def _validate_adapter_access(
     *,
     resolved: ResolvedWeexCredential,
     arguments: dict[str, Any],
-    context: TenantContext,
+    action: str,
+    context: AuthenticatedInvocationContext,
 ) -> ResolvedWeexCredential:
     access_validator = getattr(adapter, "validate_trade_access", None)
     if callable(access_validator):
-        resolved = access_validator(arguments=arguments, credential=resolved, context=context)
+        resolved = access_validator(
+            arguments=arguments,
+            action=action,
+            credential=resolved,
+            context=context,
+        )
         if not isinstance(resolved, ResolvedWeexCredential) or not resolved.fingerprint:
             raise TradeAdapterError("credential_resolution_failed", "Trade adapter returned an invalid verified credential.")
-    if "TRADE" not in resolved.permissions:
-        raise TradeAdapterError("permission_denied", "Resolved credential does not allow TRADE.")
+        validate_resolved_credential(context, resolved)
     return resolved
 
 

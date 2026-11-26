@@ -12,8 +12,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..secret_provider import SecretProvider
-from ..tenant_context import TenantContext
+from ..invocation_context import AuthenticatedInvocationContext
+from ..secret_provider import SecretProvider, resolve_bound_credential
 from .rest_errors import (
     WeexHttpResponse,
     WeexRestBusinessError,
@@ -82,8 +82,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -92,8 +91,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         ...
@@ -104,8 +102,7 @@ class AccountAdapter(Protocol):
         market: str,
         trading_mode: str,
         symbol: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -114,8 +111,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         status: str,
         **filters: Any,
     ) -> dict[str, Any]:
@@ -126,8 +122,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         ...
@@ -137,25 +132,24 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         ...
 
-    def get_config(self, *, market: str, trading_mode: str, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def get_config(self, *, market: str, trading_mode: str, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         ...
 
-    def get_commission_rate(self, *, market: str, trading_mode: str, symbol: str, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def get_commission_rate(self, *, market: str, trading_mode: str, symbol: str, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         ...
 
-    def get_symbol_config(self, *, market: str, trading_mode: str, symbol: str | None, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def get_symbol_config(self, *, market: str, trading_mode: str, symbol: str | None, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         ...
 
-    def get_conditional_orders(self, *, market: str, trading_mode: str, status: str, credential_argument: dict[str, Any], context: TenantContext, **filters: Any) -> dict[str, Any]:
+    def get_conditional_orders(self, *, market: str, trading_mode: str, status: str, context: AuthenticatedInvocationContext, **filters: Any) -> dict[str, Any]:
         ...
 
-    def get_transfer_records(self, *, market: str, trading_mode: str, credential_argument: dict[str, Any], context: TenantContext, **filters: Any) -> dict[str, Any]:
+    def get_transfer_records(self, *, market: str, trading_mode: str, context: AuthenticatedInvocationContext, **filters: Any) -> dict[str, Any]:
         ...
 
 
@@ -190,18 +184,17 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
         normalized_mode = _normalize_trading_mode(trading_mode)
         if normalized_market == "spot" and normalized_mode != "live":
             raise ValueError("Spot account balance only supports live trading_mode.")
 
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_balance",
         )
         path = _balance_path(market=normalized_market, trading_mode=normalized_mode)
         payload = self._signed_request(
@@ -219,18 +212,17 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
         normalized_mode = _normalize_trading_mode(trading_mode)
         if normalized_market == "spot":
             raise ValueError("Spot account does not expose positions.")
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_positions",
         )
         path = FUTURES_SIM_POSITIONS_PATH if normalized_mode == "demo" else FUTURES_POSITIONS_PATH
         normalized_symbol = _normalize_account_symbol(symbol, trading_mode=normalized_mode) if symbol else None
@@ -255,16 +247,15 @@ class WeexAccountRestAdapter:
         market: str,
         trading_mode: str,
         symbol: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
         normalized_symbol = _normalize_symbol(symbol)
         assert normalized_symbol is not None
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_position",
         )
         payload = self._signed_request(
             market=normalized_market,
@@ -299,8 +290,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         status: str,
         **filters: Any,
     ) -> dict[str, Any]:
@@ -312,10 +302,10 @@ class WeexAccountRestAdapter:
             raise ValueError("status must be one of open, history, single.")
         _validate_order_filters(market=normalized_market, status=normalized_status, filters=filters)
         _validate_order_numeric_filters(market=normalized_market, status=normalized_status, filters=filters)
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_orders",
         )
         path = _orders_path(market=normalized_market, trading_mode=normalized_mode, status=normalized_status)
         query = _build_orders_query(
@@ -352,8 +342,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
@@ -369,10 +358,10 @@ class WeexAccountRestAdapter:
             filters=filters,
             now_ms=int(self.time_func() * 1000),
         )
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_trades",
         )
         path = SPOT_MY_TRADES_PATH if normalized_market == "spot" else FUTURES_USER_TRADES_PATH
         query = _filter_query(filters)
@@ -384,8 +373,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
@@ -393,10 +381,10 @@ class WeexAccountRestAdapter:
         _reject_spot_demo(normalized_market, normalized_mode)
         if normalized_market == "futures" and normalized_mode == "demo":
             raise ValueError("Demo futures does not expose account bills in the local catalog.")
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_bills",
         )
         bill_type = str(filters.pop("bill_type", "") or ("account" if normalized_market == "spot" else "income")).strip().lower()
         _validate_bill_filters(market=normalized_market, bill_type=bill_type, filters=filters)
@@ -417,14 +405,13 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_account_mode(market, trading_mode)
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            action="get_config",
         )
         path = SPOT_BALANCE_PATH if normalized_market == "spot" else FUTURES_ACCOUNT_CONFIG_PATH
         payload = self._signed_request(
@@ -453,14 +440,15 @@ class WeexAccountRestAdapter:
         market: str,
         trading_mode: str,
         symbol: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
         normalized_symbol = _normalize_symbol(symbol)
         assert normalized_symbol is not None
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            action="get_commission_rate",
         )
         payload = self._signed_request(
             market=normalized_market,
@@ -489,14 +477,15 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
         normalized_symbol = _normalize_symbol(symbol) if symbol else None
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            action="get_symbol_config",
         )
         query: dict[str, Any] = {}
         _put_if_present(query, "symbol", normalized_symbol)
@@ -530,8 +519,7 @@ class WeexAccountRestAdapter:
         market: str,
         trading_mode: str,
         status: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
@@ -562,8 +550,10 @@ class WeexAccountRestAdapter:
             if source == "symbol" and value not in (None, ""):
                 value = _normalize_symbol(str(value))
             _put_if_present(query, target, value)
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            action="get_conditional_orders",
         )
         path = FUTURES_OPEN_ALGO_ORDERS_PATH if normalized_status == "open" else FUTURES_ALL_ALGO_ORDERS_PATH
         payload = self._signed_request(
@@ -599,8 +589,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_account_mode(market, trading_mode)
@@ -620,8 +609,10 @@ class WeexAccountRestAdapter:
         query: dict[str, Any] = {}
         for source, target in (("coin_id", "coinId"), ("from_type", "fromType"), ("limit", "limit"), ("after", "after"), ("before", "before")):
             _put_if_present(query, target, filters.get(source))
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            action="get_transfer_records",
         )
         payload = self._signed_request(
             market=normalized_market,
@@ -639,6 +630,21 @@ class WeexAccountRestAdapter:
             "source": "weex_private_rest",
             "raw": raw_rest_payload(payload),
         }, payload)
+
+    def _resolve_credential(
+        self,
+        *,
+        context: AuthenticatedInvocationContext,
+        market: str,
+        action: str,
+    ) -> Any:
+        return resolve_bound_credential(
+            self.secret_provider,
+            invocation_context=context,
+            required_capabilities=frozenset(
+                {f"account.{market}.{action}", "accountDetails"}
+            ),
+        )
 
     def _signed_request(
         self,

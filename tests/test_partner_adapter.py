@@ -15,25 +15,26 @@ class FakeSecretProvider:
     def __init__(self):
         self.calls = []
 
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
-        self.calls.append((credential_argument, context, required_permission))
+        self.calls.append((invocation_context, required_capabilities))
         return ResolvedWeexCredential(
-            key_id=credential_argument["key_id"],
+            key_id=invocation_context.credential_binding.binding_id,
             api_key="AK_PARTNER",
             api_secret="SK_PARTNER",
             api_passphrase="PP_PARTNER",
-            permissions=frozenset({"USER_DATA"}),
-            fingerprint="fp_partner",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
 class PartnerAdapterTests(unittest.TestCase):
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant", user_id="user", session_id="session")
+        return authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
 
     def _credential(self):
         return {"type": "credential_ref", "key_id": "partner-key", "ref": "partner-ref"}
@@ -57,7 +58,7 @@ class PartnerAdapterTests(unittest.TestCase):
             transport=transport,
             time_func=lambda: 1234.567,
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
         results = [
             adapter.get_affiliate_uids(
                 uid="1", start_time="1000", end_time="2000", page="1", page_size="100", **common
@@ -157,7 +158,15 @@ class PartnerAdapterTests(unittest.TestCase):
         )
         self.assertEqual(len(prepared_requests), 7)
         self.assertEqual(len(provider.calls), 7)
-        self.assertTrue(all(call[2] == "USER_DATA" for call in provider.calls))
+        self.assertTrue(
+            all("accountDetails" in call[1] for call in provider.calls)
+        )
+        self.assertTrue(
+            all(
+                any(capability.startswith("partner.read.") for capability in call[1])
+                for call in provider.calls
+            )
+        )
         for index, (method, path, query_string, body, weight) in enumerate(expected):
             with self.subTest(index=index):
                 prepared, timeout_seconds = prepared_requests[index]
@@ -208,8 +217,7 @@ class PartnerAdapterTests(unittest.TestCase):
             start_time=None,
             end_time=None,
             expected_environment="partner_test",
-            credential_argument=self._credential(),
-            context=self._context(),
+                        context=self._context(),
         )
         self.assertEqual(requests[0]["body"], {"startTime": None, "endTime": None, "productType": "SPOT"})
         self.assertEqual(result["environment"], "partner_test")
@@ -220,8 +228,7 @@ class PartnerAdapterTests(unittest.TestCase):
                 product_type="SPOT",
                 start_time=None,
                 end_time=None,
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
             lambda: WeexPartnerRestAdapter(
                 secret_provider=provider,
@@ -231,13 +238,11 @@ class PartnerAdapterTests(unittest.TestCase):
                 start_time=None,
                 end_time=None,
                 expected_environment="partner_test",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
             lambda: test_adapter.get_affiliate_uids(
                 expected_environment="partner_production",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
         )
         calls_before = len(provider.calls)
@@ -295,23 +300,20 @@ class PartnerAdapterTests(unittest.TestCase):
             lambda: adapter.verify_referrals(
                 user_ids=["1"],
                 expected_environment="partner_test",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
             lambda: adapter.get_referral_assets(
                 user_id="1",
                 start_time="2026-01-01",
                 end_time="2026-01-31",
                 expected_environment="partner_test",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
             lambda: adapter.get_referral_deal_data(
                 start_time="2026-01-01",
                 end_time="2026-01-31",
                 expected_environment="partner_test",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
         )
         for call in invalid_calls:
@@ -335,8 +337,7 @@ class PartnerAdapterTests(unittest.TestCase):
         with self.assertRaises(PartnerAdapterError) as ctx:
             adapter.verify_referrals(
                 user_ids=["1"],
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(attempts, [30.0])
         self.assertEqual(ctx.exception.code, "partner_transport_error")
@@ -382,8 +383,7 @@ class PartnerAdapterTests(unittest.TestCase):
                 with self.assertRaises(PartnerAdapterError) as error_ctx:
                     error_adapter.verify_referrals(
                         user_ids=["1"],
-                        credential_argument=self._credential(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
                 self.assertEqual(error_ctx.exception.code, expected_code)
                 safe = json.dumps(error_ctx.exception.safe_details(), sort_keys=True)
@@ -436,25 +436,24 @@ class PartnerAdapterTests(unittest.TestCase):
             transport=lambda prepared, timeout: requests.append(prepared) or (200, {}, b"{}"),
         )
         invalid_calls = (
-            lambda: adapter.get_affiliate_uids(uid="0", credential_argument=self._credential(), context=self._context()),
+            lambda: adapter.get_affiliate_uids(uid="0", context=self._context()),
             lambda: adapter.get_affiliate_uids(
-                start_time="1", credential_argument=self._credential(), context=self._context()
+                start_time="1", context=self._context()
             ),
             lambda: adapter.get_affiliate_uids(
-                page="0", credential_argument=self._credential(), context=self._context()
+                page="0", context=self._context()
             ),
             lambda: adapter.get_affiliate_commission(
-                coin="ETH", credential_argument=self._credential(), context=self._context()
+                coin="ETH", context=self._context()
             ),
             lambda: adapter.verify_referrals(
-                user_ids=["1", "1"], credential_argument=self._credential(), context=self._context()
+                user_ids=["1", "1"], context=self._context()
             ),
             lambda: adapter.get_referral_assets(
                 user_id="1",
                 start_time="2026-02-30",
                 end_time="2026-03-01",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             ),
         )
         for call in invalid_calls:
@@ -481,8 +480,7 @@ class PartnerAdapterTests(unittest.TestCase):
                 )
                 result = adapter.verify_referrals(
                     user_ids=["1"],
-                    credential_argument=self._credential(),
-                    context=self._context(),
+                                        context=self._context(),
                 )
                 serialized = json.dumps(result, sort_keys=True)
                 self.assertNotIn("private-partner.weex.tech", serialized)
@@ -498,8 +496,7 @@ class PartnerAdapterTests(unittest.TestCase):
             ),
         ).verify_referrals(
             user_ids=["1"],
-            credential_argument=self._credential(),
-            context=self._context(),
+                        context=self._context(),
         )
         self.assertEqual(production["data"]["data"]["url"], f"{production_origin}/public")
 
@@ -523,8 +520,7 @@ class PartnerAdapterTests(unittest.TestCase):
             with self.assertRaises(PartnerAdapterError) as ctx:
                 adapter.verify_referrals(
                     user_ids=["1"],
-                    credential_argument=self._credential(),
-                    context=self._context(),
+                                        context=self._context(),
                 )
         self.assertEqual(ctx.exception.code, "partner_output_redaction_failed")
 
@@ -548,8 +544,7 @@ class PartnerAdapterTests(unittest.TestCase):
         )
         result = adapter.verify_referrals(
             user_ids=["1"],
-            credential_argument=self._credential(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         serialized = json.dumps(result, sort_keys=True)
@@ -577,8 +572,7 @@ class PartnerAdapterTests(unittest.TestCase):
                 with self.assertRaises(PartnerAdapterError) as ctx:
                     adapter.verify_referrals(
                         user_ids=["1"],
-                        credential_argument=self._credential(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
                 self.assertEqual(ctx.exception.code, "partner_validation_error")
                 self.assertNotIn(hostname, json.dumps(ctx.exception.safe_details(), sort_keys=True))

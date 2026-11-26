@@ -10,18 +10,20 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .http_app import handle_mcp_post
+from .invocation_context import AuthenticatedInvocationContext
 from .protocol import validate_modern_request_metadata
 from .response import error_response, jsonrpc_error, ok_response
 from .service import LEGACY_PROTOCOL_VERSIONS, McpService, build_default_service
 from .settings import Settings
-from .tenant_context import TenantContext
 
 AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
 AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
-ContextFactory = Callable[[dict[str, Any]], TenantContext]
+ContextFactory = Callable[
+    [dict[str, Any]], AuthenticatedInvocationContext | None
+]
 
 
-class TenantContextError(ValueError):
+class InvocationContextError(ValueError):
     pass
 
 
@@ -78,7 +80,7 @@ def build_asgi_app(
 
         try:
             context = active_context_factory(scope)
-        except TenantContextError as exc:
+        except InvocationContextError as exc:
             await _send_json(send, 401, error_response("tenant_context_missing", str(exc)))
             return
 
@@ -251,20 +253,11 @@ def _origin_is_allowed(origin: str, configured_origins: tuple[str, ...]) -> bool
     return port is None or 1 <= port <= 65535
 
 
-def tenant_context_from_headers(scope: dict[str, Any]) -> TenantContext:
-    headers = _headers(scope)
-    tenant_id = headers.get("x-tenant-id")
-    user_id = headers.get("x-user-id")
-    session_id = headers.get("x-session-id")
-    if tenant_id is None and user_id is None and session_id is None:
-        return TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request")
-    missing = [name for name, value in (("x-tenant-id", tenant_id), ("x-user-id", user_id), ("x-session-id", session_id)) if not value]
-    if missing:
-        raise TenantContextError(f"Missing required context headers: {', '.join(missing)}.")
-    try:
-        return TenantContext(tenant_id=str(tenant_id), user_id=str(user_id), session_id=str(session_id))
-    except ValueError as exc:
-        raise TenantContextError("Tenant context headers are invalid.") from exc
+def tenant_context_from_headers(
+    scope: dict[str, Any],
+) -> AuthenticatedInvocationContext | None:
+    del scope
+    return None
 
 
 def _headers(scope: dict[str, Any]) -> dict[str, str]:

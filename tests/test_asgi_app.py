@@ -511,7 +511,7 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn('"tools"', body.decode())
 
-    def test_asgi_rejects_invalid_tenant_context_headers(self):
+    def test_asgi_ignores_caller_tenant_context_headers(self):
         from weex_mcp.asgi_app import build_asgi_app
 
         status, body, _sent = asyncio.run(
@@ -526,8 +526,57 @@ class AsgiAppTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(status, 401)
-        self.assertIn("tenant_context_missing", body.decode())
+        self.assertEqual(status, 200)
+        self.assertIn('"tools"', body.decode())
+
+    def test_asgi_tenant_headers_do_not_authorize_private_tools(self):
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.service import build_default_service
+        from weex_mcp.tool_registry import build_default_registry
+
+        calls = []
+
+        class AccountAdapter:
+            def get_balance(self, **kwargs):
+                calls.append(kwargs)
+                return {"market": "spot", "balances": []}
+
+        service = build_default_service(
+            registry=build_default_registry(
+                enabled_modules={"market", "account"},
+                credential_modes={"credential_ref"},
+            ),
+            account_adapter=AccountAdapter(),
+        )
+        body = self._modern_body(
+            request_id="private-headers",
+            method="tools/call",
+            params={
+                "name": "account_get_balance",
+                "arguments": {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "credential": {
+                        "type": "credential_ref",
+                        "key_id": "caller-key",
+                        "ref": "caller-ref",
+                    },
+                },
+            },
+        )
+        status, response_body, _sent = asyncio.run(
+            call_asgi(
+                build_asgi_app(service=service),
+                body=body,
+                headers=self._context_headers(),
+                modern=True,
+            )
+        )
+
+        payload = json.loads(response_body)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["error"]["code"], "unauthorized")
+        self.assertEqual(calls, [])
 
     def test_asgi_healthz_does_not_require_context(self):
         from weex_mcp.asgi_app import build_asgi_app

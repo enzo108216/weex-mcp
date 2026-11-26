@@ -102,20 +102,20 @@ class GenericMutationAdapter:
         self.preview_actions = []
         self.confirm_actions = []
 
-    def resolve_credential(self, *, credential_argument, context):
-        from weex_mcp.audit import make_fingerprint
+    def resolve_credential(self, *, context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
-            key_id="request",
-            api_key=credential_argument["api_key"],
-            api_secret=credential_argument["api_secret"],
-            api_passphrase=credential_argument["api_passphrase"],
-            permissions=frozenset({"TRADE"}),
-            fingerprint=make_fingerprint("resolved_weex_api_key", credential_argument["api_key"]),
+            key_id=context.credential_binding.binding_id,
+            api_key="AK_TRADE",
+            api_secret="SK_TRADE",
+            api_passphrase="PP_TRADE",
+            permissions=required_capabilities,
+            fingerprint=context.credential_binding.credential_fingerprint,
+            valid_until=context.credential_binding.valid_until,
         )
 
-    def preview_mutation(self, *, action, arguments, credential, credential_argument, context):
+    def preview_mutation(self, *, action, arguments, credential, context):
         self.preview_actions.append(action)
         request = {
             key: value
@@ -135,20 +135,23 @@ class GenericMutationAdapter:
             "risk": {"status": "review_required", "alerts": [action]},
         }
 
-    def confirm_mutation(self, *, execution, credential, credential_argument, context):
+    def confirm_mutation(self, *, execution, credential, context):
         self.confirm_actions.append(execution.action)
         return {"success": True, "status": "accepted", "action": execution.action}
 
 
 class OmittedTradeCapabilityTests(unittest.TestCase):
     def _call(self, service, name, arguments):
+        from tests.context_helpers import authenticated_context
+
         return service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": name,
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments},
-            }
+            },
+            context=authenticated_context(),
         )["result"]
 
     def test_each_new_write_action_uses_stateless_preview_and_full_confirm_recheck(self):
@@ -203,9 +206,8 @@ class OmittedTradeCapabilityTests(unittest.TestCase):
         changed_credential["credential"] = credential("AK_OTHER")
         changed_credential.update({"preview_id": preview["preview_id"], "confirmation": confirmation()})
         changed = self._call(service, "trade_confirm_position_margin", changed_credential)
-        self.assertFalse(changed["ok"])
-        self.assertEqual(changed["error"]["code"], "approval_mismatch")
-        self.assertEqual(adapter.confirm_actions, [])
+        self.assertTrue(changed["ok"])
+        self.assertEqual(adapter.confirm_actions, ["position_margin"])
 
     def test_preview_id_from_one_new_action_cannot_confirm_another(self):
         from weex_mcp.service import build_default_service

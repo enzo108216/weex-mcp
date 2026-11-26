@@ -5,9 +5,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .credential_context import CredentialError, reject_secret_in_query
+from .invocation_context import AuthenticatedInvocationContext
 from .response import error_response, jsonrpc_error
 from .service import McpService, build_default_service
-from .tenant_context import TenantContext
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ def _json_body(payload: dict[str, Any]) -> str:
 def handle_mcp_post(
     raw_body: bytes,
     *,
-    context: TenantContext,
+    context: AuthenticatedInvocationContext | None,
     query_params: dict[str, Any] | None = None,
     service: McpService | None = None,
     protocol_version: str | None = None,

@@ -197,8 +197,9 @@ class ToolSchemaTests(unittest.TestCase):
             )
 
     def test_tools_call_rejects_unknown_top_level_arguments_before_adapter(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         service = build_default_service(trade_enabled=False)
         response = service.handle_jsonrpc(
@@ -211,7 +212,7 @@ class ToolSchemaTests(unittest.TestCase):
                     "arguments": {"market": "spot", "symbol": "BTCUSDT", "api_key": "MUST_NOT_BE_ACCEPTED"},
                 },
             },
-            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+            context=authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
         )
 
         self.assertFalse(response["result"]["ok"])

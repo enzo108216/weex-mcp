@@ -147,7 +147,7 @@ class McpProtocolContractTests(unittest.TestCase):
                     protocol_version=version,
                 )
 
-                self.assertEqual(len(listed["result"]["tools"]), 26)
+                self.assertEqual(len(listed["result"]["tools"]), 13)
                 self.assertFalse(
                     any(tool["name"].startswith("trade_") for tool in listed["result"]["tools"])
                 )
@@ -158,8 +158,9 @@ class McpProtocolContractTests(unittest.TestCase):
                 self.assertNotIn("resultType", called["result"])
 
     def test_tools_call_returns_standard_mcp_content_with_structured_payload(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
 
         service = build_default_service(market_adapter=FakeMarketAdapter())
         response = service.handle_jsonrpc(
@@ -172,7 +173,7 @@ class McpProtocolContractTests(unittest.TestCase):
                     "arguments": {"market": "spot", "symbol": "BTCUSDT"},
                 },
             },
-            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+            context=authenticated_context(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
         )
 
         result = response["result"]
@@ -193,8 +194,18 @@ class McpProtocolContractTests(unittest.TestCase):
 
     def test_tools_list_wire_schema_preserves_sensitive_property_declarations(self):
         from weex_mcp.service import build_default_service
+        from weex_mcp.tool_registry import build_default_registry
 
-        response = build_default_service().handle_jsonrpc(
+        response = build_default_service(
+            registry=build_default_registry(
+                enabled_modules={"market", "account"},
+                credential_modes={
+                    "credential_ref",
+                    "encrypted_envelope",
+                    "plaintext",
+                },
+            )
+        ).handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "wire-schema", "method": "tools/list", "params": {}}
         )
         tools = {tool["name"]: tool for tool in response["result"]["tools"]}

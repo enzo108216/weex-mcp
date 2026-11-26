@@ -8,16 +8,17 @@ from urllib.error import HTTPError
 
 
 class _SecretProvider:
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
-            key_id=str(credential_argument["key_id"]),
+            key_id=invocation_context.credential_binding.binding_id,
             api_key="AK_TEST",
             api_secret="SK_TEST",
             api_passphrase="PP_TEST",
-            permissions=frozenset({required_permission}),
-            fingerprint="fp_test",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
@@ -100,12 +101,12 @@ class T5ReadCompatibilityTests(unittest.TestCase):
         self.assertEqual(json.loads(result.body), {"code": "redirected", "msg": "blocked"})
 
     def test_account_result_and_error_preserve_safe_transport_metadata(self):
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.account import WeexAccountRestAdapter
         from weex_mcp.adapters.rest_errors import WeexHttpResponse, WeexRestBusinessError
-        from weex_mcp.tenant_context import TenantContext
 
-        context = TenantContext(tenant_id="tenant", user_id="user", session_id="session")
-        credential = {"type": "credential_ref", "ref": "ref", "key_id": "key"}
+        context = authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
         success = WeexAccountRestAdapter(
             secret_provider=_SecretProvider(),
             transport=lambda _prepared, _timeout: WeexHttpResponse(
@@ -115,8 +116,7 @@ class T5ReadCompatibilityTests(unittest.TestCase):
         ).get_balance(
             market="futures",
             trading_mode="live",
-            credential_argument=credential,
-            context=context,
+                        context=context,
         )
         self.assertEqual(success["http_status"], 200)
         self.assertEqual(success["raw"], [{"asset": "USDT", "balance": "1"}])
@@ -132,8 +132,7 @@ class T5ReadCompatibilityTests(unittest.TestCase):
             adapter.get_balance(
                 market="futures",
                 trading_mode="live",
-                credential_argument=credential,
-                context=context,
+                                context=context,
             )
         self.assertEqual(
             raised.exception.safe_details(),
@@ -146,13 +145,18 @@ class T5ReadCompatibilityTests(unittest.TestCase):
 
         from weex_mcp.tools.account import get_balance
 
+        credential = {
+            "type": "credential_ref",
+            "ref": "caller-ignored",
+            "key_id": "caller-ignored",
+        }
         tool_result = get_balance(
             {
                 "market": "futures",
                 "trading_mode": "live",
                 "credential": credential,
             },
-            TenantContext(tenant_id="tenant", user_id="user", session_id="session"),
+            authenticated_context(tenant_id="tenant", user_id="user", session_id="session"),
             adapter=adapter,
         )
         self.assertFalse(tool_result["ok"])
