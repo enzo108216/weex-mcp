@@ -3,7 +3,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .execution_authorization import ExecutionGrant
 
 _MAX_IDENTITY_LENGTH = 256
 _TRUST_LEVELS = frozenset({"local_process", "authenticated_user", "service"})
@@ -126,7 +129,7 @@ class AuthenticatedInvocationContext:
     principal: VerifiedPrincipal
     account_binding: AccountBinding | None
     credential_binding: CredentialBinding | None
-    execution_grant: Any | None
+    execution_grant: ExecutionGrant | None
     correlation: CorrelationContext
 
     def __post_init__(self) -> None:

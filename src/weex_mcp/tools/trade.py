@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..adapters.rest_errors import WeexRestBusinessError
@@ -26,7 +27,15 @@ from ..secret_provider import (
     SecretProviderError,
     validate_resolved_credential,
 )
-from ..trade_execution import TradeExecution
+from ..trade_execution import (
+    DIRECT_PRECONDITION_POLICIES,
+    Precondition,
+    PreparedMutation,
+    PreparedMutationError,
+    TradeExecution,
+    build_prepared_mutation,
+    canonical_object_digest,
+)
 
 _ORDER_REQUIRED_FIELDS = (
     "market",
@@ -119,6 +128,654 @@ _ACCOUNT_DETAILS_ACTIONS = frozenset(
         "set_auto_append_margin",
     }
 )
+_DIRECT_PREPARE_SPECS = {
+    "trade_place_order": ("place_order", "order", _ORDER_REQUIRED_FIELDS, "preview_order"),
+    "trade_cancel_order": ("cancel_order", "cancel_order", _CANCEL_REQUIRED_FIELDS, "preview_cancel_order"),
+    "trade_update_leverage": ("update_leverage", "update_leverage", _LEVERAGE_BASE_REQUIRED_FIELDS, "preview_leverage"),
+    "trade_set_margin_mode": ("set_margin_mode", "change_margin_mode", _MARGIN_MODE_REQUIRED_FIELDS, "preview_margin_mode"),
+    "trade_place_batch_orders": ("place_batch_orders", "batch_order", _GENERIC_MUTATION_REQUIRED_FIELDS["batch_order"], "preview_mutation"),
+    "trade_cancel_batch_orders": ("cancel_batch_orders", "batch_cancel", _GENERIC_MUTATION_REQUIRED_FIELDS["batch_cancel"], "preview_mutation"),
+    "trade_cancel_open_orders": ("cancel_open_orders", "cancel_scope", _GENERIC_MUTATION_REQUIRED_FIELDS["cancel_scope"], "preview_mutation"),
+    "trade_place_conditional_order": ("place_conditional_order", "conditional_order", _GENERIC_MUTATION_REQUIRED_FIELDS["conditional_order"], "preview_mutation"),
+    "trade_cancel_conditional_order": ("cancel_conditional_order", "conditional_cancel", _GENERIC_MUTATION_REQUIRED_FIELDS["conditional_cancel"], "preview_mutation"),
+    "trade_place_tp_sl": ("place_tp_sl", "tp_sl", _GENERIC_MUTATION_REQUIRED_FIELDS["tp_sl"], "preview_mutation"),
+    "trade_modify_tp_sl": ("modify_tp_sl", "tp_sl", _GENERIC_MUTATION_REQUIRED_FIELDS["tp_sl"], "preview_mutation"),
+    "trade_close_positions": ("close_positions", "close_positions", _GENERIC_MUTATION_REQUIRED_FIELDS["close_positions"], "preview_mutation"),
+    "trade_adjust_position_margin": ("adjust_position_margin", "position_margin", _GENERIC_MUTATION_REQUIRED_FIELDS["position_margin"], "preview_mutation"),
+    "trade_set_auto_append_margin": ("set_auto_append_margin", "auto_append_margin", _GENERIC_MUTATION_REQUIRED_FIELDS["auto_append_margin"], "preview_mutation"),
+}
+_PREPARE_TTL_MS = 300_000
+_POSITIVE_DECIMAL_RE = re.compile(
+    r"^(?:0\.[0-9]*[1-9]|[1-9][0-9]*(?:\.[0-9]*[1-9])?)$"
+)
+_NONNEGATIVE_DECIMAL_RE = re.compile(
+    r"^(?:0|[1-9][0-9]*(?:\.[0-9]*[1-9])?|0\.[0-9]*[1-9])$"
+)
+_CANONICAL_ORDER_ID_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_DIRECT_REQUIRED_FIELDS = {
+    "trade_place_order": {
+        "market",
+        "trading_mode",
+        "symbol",
+        "side",
+        "order_type",
+        "quantity",
+        "client_order_id",
+    },
+    "trade_cancel_order": {"market", "trading_mode"},
+    "trade_update_leverage": {"market", "trading_mode", "symbol"},
+    "trade_set_margin_mode": {
+        "market",
+        "trading_mode",
+        "symbol",
+        "margin_mode",
+    },
+    "trade_place_batch_orders": {"market", "trading_mode", "orders"},
+    "trade_cancel_batch_orders": {"market", "trading_mode"},
+    "trade_cancel_open_orders": {
+        "market",
+        "trading_mode",
+        "order_kind",
+        "scope",
+    },
+    "trade_place_conditional_order": {
+        "market",
+        "trading_mode",
+        "symbol",
+        "side",
+        "position_side",
+        "conditional_type",
+        "quantity",
+        "trigger_price",
+        "client_algo_id",
+    },
+    "trade_cancel_conditional_order": {
+        "market",
+        "trading_mode",
+        "order_id",
+    },
+    "trade_place_tp_sl": {
+        "market",
+        "trading_mode",
+        "symbol",
+        "client_algo_id",
+        "plan_type",
+        "trigger_price",
+        "position_side",
+        "quantity_mode",
+    },
+    "trade_modify_tp_sl": {
+        "market",
+        "trading_mode",
+        "order_id",
+        "trigger_price",
+    },
+    "trade_close_positions": {"market", "trading_mode", "scope"},
+    "trade_adjust_position_margin": {
+        "market",
+        "trading_mode",
+        "isolated_position_id",
+        "amount",
+        "adjustment",
+    },
+    "trade_set_auto_append_margin": {
+        "market",
+        "trading_mode",
+        "position_id",
+        "enabled",
+    },
+}
+_DIRECT_OPTIONAL_FIELDS = {
+    "trade_place_order": {
+        "position_side",
+        "price",
+        "time_in_force",
+        "tp_trigger_price",
+        "sl_trigger_price",
+        "tp_working_type",
+        "sl_working_type",
+    },
+    "trade_cancel_order": {"order_id", "client_order_id"},
+    "trade_update_leverage": {
+        "margin_mode",
+        "position_side",
+        "leverage",
+        "cross_leverage",
+        "isolated_long_leverage",
+        "isolated_short_leverage",
+    },
+    "trade_set_margin_mode": {"separated_type"},
+    "trade_place_batch_orders": set(),
+    "trade_cancel_batch_orders": {"order_ids", "client_order_ids"},
+    "trade_cancel_open_orders": {"symbol"},
+    "trade_place_conditional_order": {
+        "price",
+        "preset_take_profit_price",
+        "preset_stop_loss_price",
+        "tp_working_type",
+        "sl_working_type",
+    },
+    "trade_cancel_conditional_order": set(),
+    "trade_place_tp_sl": {
+        "quantity",
+        "execute_price",
+        "trigger_price_type",
+    },
+    "trade_modify_tp_sl": {"execute_price", "trigger_price_type"},
+    "trade_close_positions": {"position_id", "symbol"},
+    "trade_adjust_position_margin": set(),
+    "trade_set_auto_append_margin": set(),
+}
+_PRECONDITION_FACT_FIELDS = {
+    "trade_place_order": ({"symbol", "trading_mode", "rules_version"}, set()),
+    "trade_cancel_order": ({"request_identity", "current_status", "observed_at"}, set()),
+    "trade_update_leverage": ({"symbol", "current_margin_mode", "current_leverage", "observed_at"}, set()),
+    "trade_set_margin_mode": ({"symbol", "current_margin_mode", "observed_at"}, set()),
+    "trade_place_batch_orders": ({"trading_mode", "rules_version"}, set()),
+    "trade_cancel_batch_orders": ({"items", "observed_at"}, set()),
+    "trade_cancel_open_orders": ({"observed_count", "observed_at", "selector_digest"}, set()),
+    "trade_place_conditional_order": ({"symbol", "rules_version"}, set()),
+    "trade_cancel_conditional_order": ({"request_identity", "current_status", "observed_at"}, set()),
+    "trade_place_tp_sl": ({"position_snapshot", "rules_version"}, set()),
+    "trade_modify_tp_sl": ({"request_identity", "current_status", "observed_at"}, set()),
+    "trade_close_positions": ({"observed_at", "selector_digest"}, {"position_snapshot", "observed_count"}),
+    "trade_adjust_position_margin": ({"position_snapshot", "current_margin", "observed_at"}, set()),
+    "trade_set_auto_append_margin": ({"position_snapshot", "current_enabled", "observed_at"}, set()),
+}
+_RISK_FACT_FIELDS = {
+    "trade_place_order": ({"market", "trading_mode", "symbol", "side", "order_type", "quantity"}, {"position_side", "price"}),
+    "trade_cancel_order": ({"request_identity"}, set()),
+    "trade_update_leverage": ({"symbol", "target"}, set()),
+    "trade_set_margin_mode": ({"symbol", "target"}, set()),
+    "trade_place_batch_orders": ({"market", "trading_mode", "items"}, set()),
+    "trade_cancel_batch_orders": ({"market", "items"}, set()),
+    "trade_cancel_open_orders": ({"scope", "order_kind", "observed_count", "observed_at", "dynamic_scope"}, {"symbol"}),
+    "trade_place_conditional_order": ({"symbol", "side", "position_side", "quantity", "trigger_price"}, {"price"}),
+    "trade_cancel_conditional_order": ({"request_identity"}, set()),
+    "trade_place_tp_sl": ({"symbol", "position_side", "trigger_price", "plan_type", "quantity_mode"}, {"quantity"}),
+    "trade_modify_tp_sl": ({"request_identity", "trigger_price"}, set()),
+    "trade_close_positions": ({"scope", "observed_at"}, {"symbol", "request_identity", "observed_count", "dynamic_scope"}),
+    "trade_adjust_position_margin": ({"request_identity", "adjustment", "amount"}, set()),
+    "trade_set_auto_append_margin": ({"request_identity", "target"}, set()),
+}
+
+
+def prepare_mutation(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    context: AuthenticatedInvocationContext,
+    adapter: TradeGuardAdapter,
+    now_ms: int,
+) -> PreparedMutation:
+    spec = _DIRECT_PREPARE_SPECS.get(tool_name)
+    if spec is None:
+        raise PreparedMutationError("unknown direct mutation tool")
+    _validate_direct_arguments(tool_name, arguments)
+    direct_action, legacy_action, required_fields, preview_method = spec
+    if tool_name == "trade_close_positions" and callable(
+        getattr(adapter, "_preview_direct_close_positions", None)
+    ):
+        preview_method = "_preview_direct_close_positions"
+    legacy_arguments = _legacy_prepare_arguments(
+        tool_name=tool_name,
+        arguments=arguments,
+    )
+    prepared = _prepare_execution(
+        legacy_arguments,
+        context=context,
+        adapter=adapter,
+        action=legacy_action,
+        required_fields=required_fields,
+        preview_method=preview_method,
+        allow_empty_close_positions=(
+            tool_name == "trade_close_positions"
+            and arguments.get("scope") == "all"
+        ),
+    )
+    if isinstance(prepared, dict):
+        error_value = prepared.get("error")
+        error: dict[str, Any] = error_value if isinstance(error_value, dict) else {}
+        raise PreparedMutationError(
+            str(error.get("code") or "prepare_failed")
+        )
+    execution, resolved, _binding = prepared
+    fact_builder = getattr(adapter, "prepare_direct_facts", None)
+    if not callable(fact_builder):
+        raise PreparedMutationError("trade adapter does not provide prepare facts")
+    details = fact_builder(
+        tool_name=tool_name,
+        arguments=dict(arguments),
+        legacy_arguments=legacy_arguments,
+        execution=execution,
+        credential=resolved,
+        context=context,
+        observed_at=now_ms,
+    )
+    if not isinstance(details, dict):
+        raise PreparedMutationError("trade adapter returned invalid prepare facts")
+    policy = str(details.get("policy") or "")
+    facts = details.get("precondition_facts")
+    risk_facts = details.get("risk_facts")
+    reconciliation = details.get("reconciliation_template")
+    digest_input = details.get("precondition_digest_input", facts)
+    if (
+        not isinstance(facts, dict)
+        or not isinstance(risk_facts, dict)
+        or not isinstance(reconciliation, dict)
+        or not isinstance(digest_input, dict)
+    ):
+        raise PreparedMutationError("trade adapter prepare facts are incomplete")
+    _validate_direct_prepare_details(
+        tool_name=tool_name,
+        arguments=arguments,
+        policy=policy,
+        facts=facts,
+        risk_facts=risk_facts,
+    )
+    if context.account_binding is None or context.credential_binding is None:
+        raise PreparedMutationError("complete invocation context is required")
+    precondition = Precondition(
+        policy=policy,
+        digest=canonical_object_digest(digest_input),
+        observed_at=now_ms,
+        expires_at=now_ms + _PREPARE_TTL_MS,
+        facts=facts,
+    )
+    return build_prepared_mutation(
+        tool_name=tool_name,
+        action=direct_action,
+        market=str(arguments.get("market") or "").strip().lower(),
+        trading_mode=str(arguments.get("trading_mode") or "").strip().lower(),
+        canonical_arguments=dict(arguments),
+        route_fingerprint=context.account_binding.route_fingerprint,
+        credential_fingerprint=context.credential_binding.credential_fingerprint,
+        precondition=precondition,
+        risk_facts=risk_facts,
+        reconciliation_template=reconciliation,
+        binding_valid_until=context.credential_binding.valid_until,
+        resolved_valid_until=resolved.valid_until,
+        prepare_expires_at=now_ms + _PREPARE_TTL_MS,
+    )
+
+
+def _validate_direct_arguments(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    if not isinstance(arguments, dict):
+        raise PreparedMutationError("direct mutation arguments must be an object")
+    required = _DIRECT_REQUIRED_FIELDS[tool_name]
+    allowed = required | _DIRECT_OPTIONAL_FIELDS[tool_name]
+    if not required.issubset(arguments) or not set(arguments).issubset(allowed):
+        raise PreparedMutationError("direct mutation arguments do not match the tool")
+
+    if tool_name == "trade_place_order":
+        allowed_markets = {"spot", "futures"}
+        allowed_modes = {"live", "demo"}
+    elif tool_name in {
+        "trade_cancel_order",
+        "trade_place_batch_orders",
+        "trade_cancel_batch_orders",
+        "trade_cancel_open_orders",
+    }:
+        allowed_markets = {"spot", "futures"}
+        allowed_modes = {"live"}
+    else:
+        allowed_markets = {"futures"}
+        allowed_modes = {"live"}
+    market = _require_direct_enum(arguments, "market", allowed_markets)
+    trading_mode = _require_direct_enum(arguments, "trading_mode", allowed_modes)
+    if market == "spot" and trading_mode != "live":
+        raise PreparedMutationError("Spot direct mutations only support live trading")
+
+    for field in ("symbol", "client_order_id", "client_algo_id"):
+        if field in arguments:
+            _require_direct_string(arguments, field)
+    for field in (
+        "order_id",
+        "position_id",
+        "isolated_position_id",
+    ):
+        if field in arguments:
+            _require_direct_pattern(arguments, field, _CANONICAL_ORDER_ID_RE)
+    for field in (
+        "quantity",
+        "price",
+        "tp_trigger_price",
+        "sl_trigger_price",
+        "leverage",
+        "cross_leverage",
+        "isolated_long_leverage",
+        "isolated_short_leverage",
+        "trigger_price",
+        "preset_take_profit_price",
+        "preset_stop_loss_price",
+        "amount",
+    ):
+        if field in arguments:
+            _require_direct_pattern(arguments, field, _POSITIVE_DECIMAL_RE)
+    if "execute_price" in arguments:
+        _require_direct_pattern(
+            arguments,
+            "execute_price",
+            _NONNEGATIVE_DECIMAL_RE,
+        )
+
+    for field, values in (
+        ("side", {"BUY", "SELL"}),
+        ("position_side", {"LONG", "SHORT"}),
+        ("margin_mode", {"CROSS", "ISOLATED"}),
+        ("separated_type", {"COMBINED", "SEPARATED"}),
+        ("order_kind", {"normal", "conditional"}),
+        (
+            "conditional_type",
+            {"STOP", "TAKE_PROFIT", "STOP_MARKET", "TAKE_PROFIT_MARKET"},
+        ),
+        ("plan_type", {"TAKE_PROFIT", "STOP_LOSS"}),
+        ("quantity_mode", {"exact", "full_position"}),
+        ("trigger_price_type", {"MARK_PRICE", "CONTRACT_PRICE"}),
+        ("tp_working_type", {"MARK_PRICE", "CONTRACT_PRICE"}),
+        ("sl_working_type", {"MARK_PRICE", "CONTRACT_PRICE"}),
+        ("adjustment", {"increase", "decrease"}),
+    ):
+        if field in arguments:
+            _require_direct_enum(arguments, field, values)
+
+    if tool_name == "trade_place_order":
+        _validate_direct_order(arguments, market=market, nested=False)
+    elif tool_name == "trade_cancel_order":
+        _require_exactly_one(arguments, "order_id", "client_order_id")
+    elif tool_name == "trade_update_leverage":
+        explicit = {
+            "cross_leverage",
+            "isolated_long_leverage",
+            "isolated_short_leverage",
+        }
+        explicit_present = bool(explicit & set(arguments))
+        cross = (
+            arguments.get("margin_mode") == "CROSS"
+            and "leverage" in arguments
+            and "position_side" not in arguments
+            and not explicit_present
+        )
+        isolated = (
+            arguments.get("margin_mode") == "ISOLATED"
+            and "position_side" in arguments
+            and "leverage" in arguments
+            and not explicit_present
+        )
+        explicit_mode = (
+            explicit_present
+            and "position_side" not in arguments
+            and "leverage" not in arguments
+        )
+        if sum((cross, isolated, explicit_mode)) != 1:
+            raise PreparedMutationError("leverage arguments do not match one variant")
+    elif tool_name == "trade_place_batch_orders":
+        orders = arguments.get("orders")
+        maximum = 10 if market == "spot" else 5
+        if not isinstance(orders, list) or not 1 <= len(orders) <= maximum:
+            raise PreparedMutationError("orders do not match the batch contract")
+        for order in orders:
+            if not isinstance(order, dict):
+                raise PreparedMutationError("batch order must be an object")
+            _validate_direct_order(order, market=market, nested=True)
+    elif tool_name == "trade_cancel_batch_orders":
+        _require_exactly_one(arguments, "order_ids", "client_order_ids")
+        field = "order_ids" if "order_ids" in arguments else "client_order_ids"
+        values = arguments[field]
+        if (
+            not isinstance(values, list)
+            or not 1 <= len(values) <= 10
+            or not all(isinstance(value, str) for value in values)
+            or len(values) != len(set(values))
+        ):
+            raise PreparedMutationError("batch cancellation identities are invalid")
+        for value in values:
+            candidate = {field[:-1]: value}
+            if field == "order_ids":
+                _require_direct_pattern(candidate, "order_id", _CANONICAL_ORDER_ID_RE)
+            else:
+                _require_direct_string(candidate, "client_order_id")
+    elif tool_name == "trade_cancel_open_orders":
+        scope = _require_direct_enum(arguments, "scope", {"symbol", "all"})
+        order_kind = str(arguments["order_kind"])
+        if market == "spot":
+            valid = (
+                order_kind == "normal"
+                and scope == "symbol"
+                and "symbol" in arguments
+            )
+        elif scope == "symbol":
+            valid = "symbol" in arguments
+        else:
+            valid = "symbol" not in arguments
+        if not valid:
+            raise PreparedMutationError("open-order scope does not match one variant")
+    elif tool_name == "trade_place_conditional_order":
+        conditional_type = str(arguments["conditional_type"])
+        has_price = "price" in arguments
+        if has_price != (conditional_type in {"STOP", "TAKE_PROFIT"}):
+            raise PreparedMutationError("conditional order price does not match its type")
+        _require_companion(arguments, "tp_working_type", "preset_take_profit_price")
+        _require_companion(arguments, "sl_working_type", "preset_stop_loss_price")
+    elif tool_name == "trade_place_tp_sl":
+        quantity_mode = str(arguments["quantity_mode"])
+        if (quantity_mode == "exact") != ("quantity" in arguments):
+            raise PreparedMutationError("TP/SL quantity does not match quantity_mode")
+        if (
+            quantity_mode == "full_position"
+            and "execute_price" in arguments
+            and arguments["execute_price"] != "0"
+        ):
+            raise PreparedMutationError("full-position TP/SL execute_price must be zero")
+    elif tool_name == "trade_close_positions":
+        scope = _require_direct_enum(
+            arguments,
+            "scope",
+            {"position", "symbol", "all"},
+        )
+        valid = (
+            scope == "position"
+            and "position_id" in arguments
+        ) or (
+            scope == "symbol"
+            and "symbol" in arguments
+            and "position_id" not in arguments
+        ) or (
+            scope == "all"
+            and "symbol" not in arguments
+            and "position_id" not in arguments
+        )
+        if not valid:
+            raise PreparedMutationError("position close scope does not match one variant")
+    elif tool_name == "trade_set_auto_append_margin" and not isinstance(
+        arguments["enabled"],
+        bool,
+    ):
+        raise PreparedMutationError("enabled must be a boolean")
+
+
+def _validate_direct_order(
+    order: dict[str, Any],
+    *,
+    market: str,
+    nested: bool,
+) -> None:
+    fields = {
+        "symbol",
+        "side",
+        "position_side",
+        "order_type",
+        "quantity",
+        "price",
+        "time_in_force",
+        "client_order_id",
+        "tp_trigger_price",
+        "sl_trigger_price",
+        "tp_working_type",
+        "sl_working_type",
+    }
+    required = {"symbol", "side", "order_type", "quantity", "client_order_id"}
+    if market == "futures":
+        required.add("position_side")
+    if not required.issubset(order) or (
+        nested and not set(order).issubset(fields)
+    ):
+        raise PreparedMutationError("batch order does not match the item contract")
+    for field in ("symbol", "client_order_id"):
+        _require_direct_string(order, field)
+    _require_direct_enum(order, "side", {"BUY", "SELL"})
+    order_type = _require_direct_enum(order, "order_type", {"MARKET", "LIMIT"})
+    if "position_side" in order:
+        _require_direct_enum(order, "position_side", {"LONG", "SHORT"})
+    for field in (
+        "quantity",
+        "price",
+        "tp_trigger_price",
+        "sl_trigger_price",
+    ):
+        if field in order:
+            _require_direct_pattern(order, field, _POSITIVE_DECIMAL_RE)
+    for field in ("tp_working_type", "sl_working_type"):
+        if field in order:
+            _require_direct_enum(order, field, {"MARK_PRICE", "CONTRACT_PRICE"})
+    if market == "spot" and any(
+        field in order
+        for field in (
+            "position_side",
+            "tp_trigger_price",
+            "sl_trigger_price",
+            "tp_working_type",
+            "sl_working_type",
+        )
+    ):
+        raise PreparedMutationError("Spot order contains futures-only fields")
+    if order_type == "MARKET":
+        if "price" in order or "time_in_force" in order:
+            raise PreparedMutationError("market order contains limit-only fields")
+    elif "price" not in order or "time_in_force" not in order:
+        raise PreparedMutationError("limit order requires price and time_in_force")
+    if "time_in_force" in order:
+        values = {"GTC", "IOC", "FOK"}
+        if market == "futures":
+            values.add("POST_ONLY")
+        _require_direct_enum(order, "time_in_force", values)
+    _require_companion(order, "tp_working_type", "tp_trigger_price")
+    _require_companion(order, "sl_working_type", "sl_trigger_price")
+
+
+def _require_direct_string(arguments: dict[str, Any], field: str) -> str:
+    value = arguments.get(field)
+    if not isinstance(value, str) or not value:
+        raise PreparedMutationError(f"{field} must be a non-empty string")
+    return value
+
+
+def _require_direct_enum(
+    arguments: dict[str, Any],
+    field: str,
+    allowed: set[str],
+) -> str:
+    value = _require_direct_string(arguments, field)
+    if value not in allowed:
+        raise PreparedMutationError(f"{field} is not an allowed value")
+    return value
+
+
+def _require_direct_pattern(
+    arguments: dict[str, Any],
+    field: str,
+    pattern: re.Pattern[str],
+) -> str:
+    value = _require_direct_string(arguments, field)
+    if pattern.fullmatch(value) is None:
+        raise PreparedMutationError(f"{field} is not canonical")
+    return value
+
+
+def _require_exactly_one(
+    arguments: dict[str, Any],
+    first: str,
+    second: str,
+) -> None:
+    if (first in arguments) == (second in arguments):
+        raise PreparedMutationError(f"exactly one of {first} and {second} is required")
+
+
+def _require_companion(
+    arguments: dict[str, Any],
+    field: str,
+    companion: str,
+) -> None:
+    if field in arguments and companion not in arguments:
+        raise PreparedMutationError(f"{field} requires {companion}")
+
+
+def _validate_direct_prepare_details(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    policy: str,
+    facts: dict[str, Any],
+    risk_facts: dict[str, Any],
+) -> None:
+    if policy not in DIRECT_PRECONDITION_POLICIES[tool_name]:
+        raise PreparedMutationError("prepare policy does not match direct tool")
+    pre_required, pre_optional = _PRECONDITION_FACT_FIELDS[tool_name]
+    risk_required, risk_optional = _RISK_FACT_FIELDS[tool_name]
+    if not pre_required.issubset(facts) or not set(facts).issubset(
+        pre_required | pre_optional
+    ):
+        raise PreparedMutationError("precondition facts do not match direct tool")
+    if not risk_required.issubset(risk_facts) or not set(risk_facts).issubset(
+        risk_required | risk_optional
+    ):
+        raise PreparedMutationError("risk facts do not match direct tool")
+    if tool_name == "trade_close_positions":
+        if policy == "POSITION_SNAPSHOT" and (
+            "position_snapshot" not in facts or "observed_count" in facts
+        ):
+            raise PreparedMutationError("exact close requires a position snapshot")
+        if policy == "DYNAMIC_EXECUTION_SET" and (
+            "observed_count" not in facts or "position_snapshot" in facts
+        ):
+            raise PreparedMutationError("dynamic close requires an observed count")
+    if tool_name == "trade_place_order":
+        if arguments.get("market") == "futures" and "position_side" not in risk_facts:
+            raise PreparedMutationError("futures order risk lacks position_side")
+        if arguments.get("order_type") == "LIMIT" and "price" not in risk_facts:
+            raise PreparedMutationError("limit order risk lacks price")
+    if tool_name == "trade_place_conditional_order":
+        conditional_type = str(arguments.get("conditional_type") or "").upper()
+        if conditional_type in {"STOP", "TAKE_PROFIT"} and "price" not in risk_facts:
+            raise PreparedMutationError("conditional order risk lacks price")
+    if tool_name == "trade_place_tp_sl":
+        if arguments.get("quantity_mode") == "exact" and "quantity" not in risk_facts:
+            raise PreparedMutationError("exact TP/SL risk lacks quantity")
+        if arguments.get("quantity_mode") == "full_position" and "quantity" in risk_facts:
+            raise PreparedMutationError("full-position TP/SL risk contains quantity")
+
+
+def _legacy_prepare_arguments(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    legacy = dict(arguments)
+    if tool_name == "trade_place_tp_sl":
+        legacy["operation"] = "place"
+        if legacy.get("quantity_mode") == "full_position":
+            legacy.pop("quantity", None)
+            legacy["acknowledge_full_position"] = True
+    elif tool_name == "trade_modify_tp_sl":
+        legacy["operation"] = "modify"
+    elif tool_name == "trade_cancel_open_orders" and legacy.get("scope") == "all":
+        legacy["acknowledge_all_symbols"] = True
+    elif tool_name == "trade_close_positions" and legacy.get("scope") == "all":
+        legacy["acknowledge_all_positions"] = True
+    return legacy
 
 
 def confirm_action_for_tool(name: str) -> str | None:
@@ -1007,6 +1664,7 @@ def _prepare_execution(
     action: str,
     required_fields: tuple[str, ...],
     preview_method: str,
+    allow_empty_close_positions: bool = False,
 ) -> tuple[TradeExecution, ResolvedWeexCredential, CredentialBinding] | dict[str, Any]:
     credential = context.credential_binding
     if credential is None:
@@ -1082,7 +1740,12 @@ def _prepare_execution(
         if preview_method == "preview_mutation":
             preview_kwargs["action"] = action
         preview_result = preview_call(**preview_kwargs)
-        summary = _validated_preview_summary(preview_result, action=action, arguments=arguments)
+        summary = _validated_preview_summary(
+            preview_result,
+            action=action,
+            arguments=arguments,
+            allow_empty_close_positions=allow_empty_close_positions,
+        )
         risk = _validated_preview_risk(preview_result)
         execution = TradeExecution(
             action=action,
@@ -1249,7 +1912,13 @@ def _validate_adapter_access(
     return resolved
 
 
-def _validated_preview_summary(preview_result: Any, *, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def _validated_preview_summary(
+    preview_result: Any,
+    *,
+    action: str,
+    arguments: dict[str, Any],
+    allow_empty_close_positions: bool = False,
+) -> dict[str, Any]:
     if not isinstance(preview_result, dict):
         raise WeexRestBusinessError(code="invalid_response", message="Trade adapter returned an invalid preview result.")
     risk_signature = preview_result.get("risk_signature")
@@ -1272,7 +1941,12 @@ def _validated_preview_summary(preview_result: Any, *, action: str, arguments: d
     query_actions = {"cancel_order", "cancel_scope", "conditional_cancel"}
     binding_field = "request_query" if action in query_actions else "request_body"
     binding = summary.get(binding_field)
-    if not isinstance(binding, dict) or (not binding and action != "cancel_scope"):
+    empty_binding_allowed = action == "cancel_scope" or (
+        allow_empty_close_positions
+        and action == "close_positions"
+        and str(arguments.get("scope") or "").strip().lower() == "all"
+    )
+    if not isinstance(binding, dict) or (not binding and not empty_binding_allowed):
         raise WeexRestBusinessError(
             code="invalid_response",
             message=f"Trade adapter preview did not contain the execution {binding_field}.",

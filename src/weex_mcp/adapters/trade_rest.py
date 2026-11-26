@@ -6,7 +6,7 @@ import hmac
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.error import HTTPError
@@ -21,7 +21,12 @@ from ..secret_provider import (
     resolve_bound_credential,
     validate_resolved_credential,
 )
-from ..trade_execution import TradeExecution, canonical_payload_hash
+from ..trade_execution import (
+    DIRECT_PRECONDITION_POLICIES,
+    TradeExecution,
+    canonical_object_digest,
+    canonical_payload_hash,
+)
 from .market import MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
 from .trade_guard import TradeMutationError, mutation_outcome
@@ -41,6 +46,8 @@ FUTURES_BATCH_ORDER_PATH = "/capi/v3/batchOrders"
 SPOT_CANCEL_SCOPE_PATH = "/api/v3/openOrders"
 FUTURES_CANCEL_SCOPE_PATH = "/capi/v3/allOpenOrders"
 FUTURES_ALGO_SCOPE_PATH = "/capi/v3/algoOpenOrders"
+FUTURES_OPEN_ORDERS_PATH = "/capi/v3/openOrders"
+FUTURES_OPEN_ALGO_ORDERS_PATH = "/capi/v3/openAlgoOrders"
 FUTURES_ALGO_ORDER_PATH = "/capi/v3/algoOrder"
 FUTURES_PLACE_TP_SL_PATH = "/capi/v3/placeTpSlOrder"
 FUTURES_MODIFY_TP_SL_PATH = "/capi/v3/modifyTpSlOrder"
@@ -54,6 +61,7 @@ _EXPLICIT_LEVERAGE_FIELD_MAP = (
     ("isolated_short_leverage", "isolatedShortLeverage"),
 )
 FUTURES_POSITIONS_PATH = "/capi/v3/account/position/allPosition"
+_FUTURES_OPEN_ORDER_PAGE_SIZE = 100
 SPOT_USDT_MIN_ORDER_VALUE = Decimal("5")
 FUTURES_HTTP_200_SUCCESS_PATHS = {
     FUTURES_MARGIN_MODE_PATH,
@@ -416,6 +424,47 @@ class WeexTradeRestAdapter:
             )
         return builder(**builder_arguments)
 
+    def _preview_direct_close_positions(
+        self,
+        *,
+        arguments: dict[str, Any],
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+    ) -> dict[str, Any]:
+        resolved = self._credential_for_request(credential, context)
+        market, trading_mode = _normalize_market_mode(arguments)
+        if market != "futures" or trading_mode != "live":
+            raise ValueError("Position close only supports live futures.")
+        binding = build_trade_request_binding("close_positions", arguments)
+        return self._preview_close_positions(
+            arguments=arguments,
+            binding=binding,
+            credential=resolved,
+            allow_empty_dynamic_scope=True,
+        )
+
+    def prepare_direct_facts(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        legacy_arguments: dict[str, Any],
+        execution: TradeExecution,
+        credential: ResolvedWeexCredential,
+        context: AuthenticatedInvocationContext,
+        observed_at: int,
+    ) -> dict[str, Any]:
+        validate_resolved_credential(context, credential)
+        return _build_direct_prepare_facts(
+            adapter=self,
+            tool_name=tool_name,
+            arguments=arguments,
+            legacy_arguments=legacy_arguments,
+            execution=execution,
+            credential=credential,
+            observed_at=observed_at,
+        )
+
     def confirm_mutation(
         self,
         *,
@@ -704,11 +753,23 @@ class WeexTradeRestAdapter:
             risk_alerts=["tp_sl_mutation_requires_confirmation", f"operation:{operation}"],
         )
 
-    def _preview_close_positions(self, *, arguments: dict[str, Any], binding: dict[str, Any], credential: Any) -> dict[str, Any]:
+    def _preview_close_positions(
+        self,
+        *,
+        arguments: dict[str, Any],
+        binding: dict[str, Any],
+        credential: Any,
+        allow_empty_dynamic_scope: bool = False,
+    ) -> dict[str, Any]:
         scope = str(arguments.get("scope") or "").strip().lower()
         body = dict(binding["body"])
         positions = self._load_positions(credential)
-        _validate_position_scope(positions, scope=scope, body=body)
+        _validate_position_scope(
+            positions,
+            scope=scope,
+            body=body,
+            allow_empty_dynamic_scope=allow_empty_dynamic_scope,
+        )
         return _preview(
             action="close_positions",
             market=str(binding["market"]),
@@ -972,6 +1033,975 @@ class WeexTradeRestAdapter:
                 details=_merge_safe_details(mutation_details, **exc.safe_details()),
             ) from exc
         return payload
+
+
+def _build_direct_prepare_facts(
+    *,
+    adapter: WeexTradeRestAdapter,
+    tool_name: str,
+    arguments: dict[str, Any],
+    legacy_arguments: dict[str, Any],
+    execution: TradeExecution,
+    credential: ResolvedWeexCredential,
+    observed_at: int,
+) -> dict[str, Any]:
+    policies = DIRECT_PRECONDITION_POLICIES.get(tool_name)
+    if policies is None:
+        raise ValueError("Unknown Direct mutation tool.")
+    market, trading_mode = _normalize_market_mode(legacy_arguments)
+    policy = next(iter(policies))
+    if tool_name == "trade_close_positions":
+        policy = (
+            "POSITION_SNAPSHOT"
+            if str(arguments.get("scope") or "").lower() == "position"
+            else "DYNAMIC_EXECUTION_SET"
+        )
+
+    facts: dict[str, Any]
+    risk: dict[str, Any]
+    reconciliation: dict[str, Any]
+    digest_input: dict[str, Any]
+
+    if tool_name == "trade_place_order":
+        symbol = _normalize_symbol(arguments.get("symbol"))
+        facts = {
+            "symbol": symbol,
+            "trading_mode": trading_mode,
+            "rules_version": _rule_version(
+                adapter,
+                market=market,
+                trading_mode=trading_mode,
+                symbol=symbol,
+            ),
+        }
+        risk = _select_fields(
+            arguments,
+            (
+                "market",
+                "trading_mode",
+                "symbol",
+                "side",
+                "position_side",
+                "order_type",
+                "quantity",
+                "price",
+            ),
+        )
+        identity = {"client_order_id": str(arguments["client_order_id"])}
+        reconciliation = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_orders",
+            arguments={
+                "market": market,
+                "trading_mode": trading_mode,
+                "symbol": symbol,
+                **identity,
+            },
+            expected={"symbol": symbol, **identity},
+            identity=identity,
+            completeness="deterministic",
+        )
+        digest_input = facts
+    elif tool_name == "trade_cancel_order":
+        identity = _order_identity(arguments)
+        status = _read_order_status(
+            adapter,
+            credential=credential,
+            market=market,
+            conditional=False,
+            identity=identity,
+        )
+        facts = {
+            "request_identity": identity,
+            "current_status": status,
+            "observed_at": observed_at,
+        }
+        risk = {"request_identity": identity}
+        reconciliation = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_orders",
+            arguments={"market": market, "trading_mode": trading_mode, **identity},
+            expected={**identity, "status": "CANCELED"},
+            identity=identity,
+            completeness="state_based",
+        )
+        digest_input = facts
+    elif tool_name in {"trade_update_leverage", "trade_set_margin_mode"}:
+        symbol = _normalize_symbol(arguments.get("symbol"))
+        config = _read_symbol_config(adapter, credential=credential, symbol=symbol)
+        current_margin_mode = _normalized_margin_mode_from_config(config)
+        if tool_name == "trade_update_leverage":
+            current_leverage: dict[str, str] = {}
+            for source, target_field in (
+                ("crossLeverage", "cross_leverage"),
+                ("isolatedLongLeverage", "isolated_long_leverage"),
+                ("isolatedShortLeverage", "isolated_short_leverage"),
+            ):
+                raw_value = config.get(source)
+                if raw_value in (None, ""):
+                    continue
+                try:
+                    value = Decimal(str(raw_value))
+                except (InvalidOperation, ValueError):
+                    value = Decimal("NaN")
+                if not value.is_finite() or value <= 0:
+                    raise WeexRestBusinessError(
+                        code="invalid_response",
+                        message="WEEX symbol configuration contained invalid leverage state.",
+                        payload=config,
+                    )
+                current_leverage[target_field] = _canonical_decimal_text(value)
+            if not current_leverage:
+                raise WeexRestBusinessError(
+                    code="invalid_response",
+                    message="WEEX symbol configuration lacked leverage state.",
+                    payload=config,
+                )
+            target = _select_fields(
+                arguments,
+                (
+                    "margin_mode",
+                    "position_side",
+                    "leverage",
+                    "cross_leverage",
+                    "isolated_long_leverage",
+                    "isolated_short_leverage",
+                ),
+            )
+            facts = {
+                "symbol": symbol,
+                "current_margin_mode": current_margin_mode,
+                "current_leverage": current_leverage,
+                "observed_at": observed_at,
+            }
+        else:
+            target = _select_fields(arguments, ("margin_mode", "separated_type"))
+            facts = {
+                "symbol": symbol,
+                "current_margin_mode": current_margin_mode,
+                "observed_at": observed_at,
+            }
+        risk = {"symbol": symbol, "target": target}
+        reconciliation = _query_reconciliation(
+            strategy="query_state",
+            read_tool="account_get_symbol_config",
+            arguments={"market": market, "trading_mode": trading_mode, "symbol": symbol},
+            expected={"target": target},
+            identity={"symbol": symbol},
+            completeness="partial",
+        )
+        digest_input = facts
+    elif tool_name == "trade_place_batch_orders":
+        items = []
+        rule_versions = []
+        reconciliation_items = []
+        for index, order in enumerate(arguments["orders"]):
+            symbol = _normalize_symbol(order.get("symbol"))
+            identity = {"client_order_id": str(order["client_order_id"])}
+            rule_versions.append(
+                _rule_version(
+                    adapter,
+                    market=market,
+                    trading_mode=trading_mode,
+                    symbol=symbol,
+                )
+            )
+            items.append(
+                {
+                    "request_identity": identity,
+                    **_select_fields(
+                        order,
+                        (
+                            "symbol",
+                            "side",
+                            "position_side",
+                            "order_type",
+                            "quantity",
+                            "price",
+                        ),
+                    ),
+                }
+            )
+            reconciliation_items.append(
+                {
+                    "index": index,
+                    "identity": identity,
+                    "reconciliation": _query_reconciliation(
+                        strategy="query_exact_identity",
+                        read_tool="account_get_orders",
+                        arguments={
+                            "market": market,
+                            "trading_mode": trading_mode,
+                            "symbol": symbol,
+                            **identity,
+                        },
+                        expected={"symbol": symbol, **identity},
+                        identity=identity,
+                        completeness="deterministic",
+                    ),
+                }
+            )
+        facts = {
+            "trading_mode": trading_mode,
+            "rules_version": canonical_object_digest({"rules": rule_versions}),
+        }
+        risk = {"market": market, "trading_mode": trading_mode, "items": items}
+        reconciliation = {
+            "strategy": "per_item",
+            "completeness": "partial",
+            "items": reconciliation_items,
+        }
+        digest_input = facts
+    elif tool_name == "trade_cancel_batch_orders":
+        identities = _batch_identities(arguments)
+        state_items = []
+        risk_items = []
+        reconciliation_items = []
+        for index, identity in enumerate(identities):
+            status = _read_order_status(
+                adapter,
+                credential=credential,
+                market=market,
+                conditional=False,
+                identity=identity,
+            )
+            state_items.append({"request_identity": identity, "status": status})
+            risk_items.append({"request_identity": identity, "status": status})
+            reconciliation_items.append(
+                {
+                    "index": index,
+                    "identity": identity,
+                    "reconciliation": _query_reconciliation(
+                        strategy="query_exact_identity",
+                        read_tool="account_get_orders",
+                        arguments={"market": market, "trading_mode": trading_mode, **identity},
+                        expected={**identity, "status": "CANCELED"},
+                        identity=identity,
+                        completeness="state_based",
+                    ),
+                }
+            )
+        facts = {"items": state_items, "observed_at": observed_at}
+        risk = {"market": market, "items": risk_items}
+        reconciliation = {
+            "strategy": "per_item",
+            "completeness": "partial",
+            "items": reconciliation_items,
+        }
+        digest_input = facts
+    elif tool_name == "trade_cancel_open_orders":
+        order_kind = str(arguments["order_kind"]).lower()
+        scope = str(arguments["scope"]).lower()
+        scope_symbol = arguments.get("symbol")
+        path = (
+            SPOT_CANCEL_SCOPE_PATH
+            if market == "spot"
+            else FUTURES_OPEN_ORDERS_PATH
+            if order_kind == "normal"
+            else FUTURES_OPEN_ALGO_ORDERS_PATH
+        )
+        query = {"symbol": _normalize_symbol(scope_symbol)} if scope_symbol else {}
+        if market == "spot":
+            payload = adapter._request(
+                market=market,
+                method="GET",
+                path=path,
+                query=query,
+                body={},
+                credential=credential,
+            )
+            observed_count = len(
+                _extract_list_payload(payload, keys=("orders", "data"))
+            )
+        else:
+            page_start = 0 if order_kind == "normal" else 1
+            observed_count = sum(
+                len(items)
+                for _payload, items in _iter_futures_open_order_pages(
+                    adapter,
+                    credential=credential,
+                    path=path,
+                    query=query,
+                    page_start=page_start,
+                )
+            )
+        selector = {
+            "market": market,
+            "scope": scope,
+            "order_kind": order_kind,
+            **({"symbol": _normalize_symbol(scope_symbol)} if scope_symbol else {}),
+        }
+        facts = {
+            "observed_count": observed_count,
+            "observed_at": observed_at,
+            "selector_digest": canonical_object_digest(selector),
+        }
+        risk = {
+            "scope": scope,
+            "order_kind": order_kind,
+            "observed_count": observed_count,
+            "observed_at": observed_at,
+            "dynamic_scope": True,
+            **({"symbol": _normalize_symbol(scope_symbol)} if scope_symbol else {}),
+        }
+        reconciliation = {
+            "strategy": "manual_review",
+            "reason": "dynamic_execution_set",
+            "selector": selector,
+            "identity": {
+                "scope": scope,
+                "order_kind": order_kind,
+            },
+            "completeness": "unprovable",
+        }
+        digest_input = selector
+    elif tool_name == "trade_place_conditional_order":
+        symbol = _normalize_symbol(arguments.get("symbol"))
+        facts = {
+            "symbol": symbol,
+            "rules_version": _rule_version(
+                adapter,
+                market="futures",
+                trading_mode=trading_mode,
+                symbol=symbol,
+            ),
+        }
+        risk = _select_fields(
+            arguments,
+            ("symbol", "side", "position_side", "quantity", "trigger_price", "price"),
+        )
+        identity = {"client_algo_id": str(arguments["client_algo_id"])}
+        reconciliation = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_conditional_orders",
+            arguments={
+                "market": market,
+                "trading_mode": trading_mode,
+                "symbol": symbol,
+                **identity,
+            },
+            expected={"symbol": symbol, **identity},
+            identity=identity,
+            completeness="deterministic",
+        )
+        digest_input = facts
+    elif tool_name in {"trade_cancel_conditional_order", "trade_modify_tp_sl"}:
+        identity = {"order_id": str(arguments["order_id"])}
+        status = _read_order_status(
+            adapter,
+            credential=credential,
+            market="futures",
+            conditional=True,
+            identity=identity,
+        )
+        facts = {
+            "request_identity": identity,
+            "current_status": status,
+            "observed_at": observed_at,
+        }
+        risk = {"request_identity": identity}
+        if tool_name == "trade_modify_tp_sl":
+            risk["trigger_price"] = str(arguments["trigger_price"])
+        reconciliation = _query_reconciliation(
+            strategy="query_state"
+            if tool_name == "trade_modify_tp_sl"
+            else "query_exact_identity",
+            read_tool="account_get_conditional_orders",
+            arguments={"market": "futures", "trading_mode": trading_mode, **identity},
+            expected={
+                **identity,
+                **(
+                    {"trigger_price": str(arguments["trigger_price"])}
+                    if tool_name == "trade_modify_tp_sl"
+                    else {"status": "CANCELED"}
+                ),
+            },
+            identity=identity,
+            completeness="state_based",
+        )
+        digest_input = facts
+    elif tool_name == "trade_place_tp_sl":
+        positions = adapter._load_positions(credential)
+        snapshot = _matching_position_snapshot(
+            positions,
+            symbol=_normalize_symbol(arguments.get("symbol")),
+            position_side=str(arguments.get("position_side") or "").upper(),
+            observed_at=observed_at,
+        )
+        facts = {
+            "position_snapshot": snapshot,
+            "rules_version": _rule_version(
+                adapter,
+                market="futures",
+                trading_mode=trading_mode,
+                symbol=snapshot["symbol"],
+            ),
+        }
+        risk = _select_fields(
+            arguments,
+            (
+                "symbol",
+                "position_side",
+                "trigger_price",
+                "plan_type",
+                "quantity_mode",
+                "quantity",
+            ),
+        )
+        identity = {"client_algo_id": str(arguments["client_algo_id"])}
+        query = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_conditional_orders",
+            arguments={
+                "market": "futures",
+                "trading_mode": trading_mode,
+                "symbol": snapshot["symbol"],
+                **identity,
+            },
+            expected={"symbol": snapshot["symbol"], **identity},
+            identity=identity,
+            completeness="deterministic",
+        )
+        reconciliation = {
+            "strategy": "per_item",
+            "completeness": "partial",
+            "items": [{"index": 0, "identity": identity, "reconciliation": query}],
+        }
+        digest_input = facts
+    elif tool_name == "trade_close_positions":
+        positions = adapter._load_positions(credential)
+        scope = str(arguments["scope"]).lower()
+        selector = {
+            "market": "futures",
+            "scope": scope,
+            **({"symbol": _normalize_symbol(arguments["symbol"])} if arguments.get("symbol") else {}),
+        }
+        if scope == "position":
+            position = _require_position(positions, str(arguments["position_id"]))
+            snapshot = _position_snapshot(position, observed_at=observed_at)
+            facts = {
+                "observed_at": observed_at,
+                "selector_digest": canonical_object_digest(selector),
+                "position_snapshot": snapshot,
+            }
+            risk = {
+                "scope": scope,
+                "observed_at": observed_at,
+                "request_identity": {"position_id": snapshot["position_id"]},
+            }
+            reconciliation = _query_reconciliation(
+                strategy="query_state",
+                read_tool="account_get_positions",
+                arguments={
+                    "market": "futures",
+                    "trading_mode": trading_mode,
+                    "scope": scope,
+                    "position_id": snapshot["position_id"],
+                    **({"symbol": snapshot["symbol"]} if arguments.get("symbol") else {}),
+                },
+                expected={"position_id": snapshot["position_id"], "status": "closed"},
+                identity={"position_id": snapshot["position_id"]},
+                completeness="partial",
+            )
+            digest_input = facts
+        else:
+            open_positions = [position for position in positions if _position_is_open(position)]
+            if scope == "symbol":
+                open_positions = [
+                    position
+                    for position in open_positions
+                    if _position_symbol(position) == selector["symbol"]
+                ]
+            facts = {
+                "observed_at": observed_at,
+                "observed_count": len(open_positions),
+                "selector_digest": canonical_object_digest(selector),
+            }
+            risk = {
+                "scope": scope,
+                "observed_at": observed_at,
+                "observed_count": len(open_positions),
+                "dynamic_scope": True,
+                **({"symbol": selector["symbol"]} if scope == "symbol" else {}),
+            }
+            reconciliation = {
+                "strategy": "manual_review",
+                "reason": "dynamic_execution_set",
+                "selector": selector,
+                "identity": {
+                    "scope": scope,
+                    **({"symbol": selector["symbol"]} if scope == "symbol" else {}),
+                },
+                "completeness": "unprovable",
+            }
+            digest_input = selector
+    elif tool_name in {"trade_adjust_position_margin", "trade_set_auto_append_margin"}:
+        position_id = str(
+            arguments.get("isolated_position_id")
+            or arguments.get("position_id")
+            or ""
+        )
+        position = _require_position(adapter._load_positions(credential), position_id)
+        snapshot = _position_snapshot(position, observed_at=observed_at)
+        if tool_name == "trade_adjust_position_margin":
+            current_margin = _canonical_decimal_text(
+                _required_position_decimal(position, "isolatedMargin")
+            )
+            facts = {
+                "position_snapshot": snapshot,
+                "current_margin": current_margin,
+                "observed_at": observed_at,
+            }
+            risk = {
+                "request_identity": {"position_id": position_id},
+                "adjustment": str(arguments["adjustment"]).lower(),
+                "amount": str(arguments["amount"]),
+            }
+            reconciliation = {
+                "strategy": "manual_review",
+                "reason": "concurrent_delta_causality",
+                "selector": {
+                    "market": "futures",
+                    "position_id": position_id,
+                    "adjustment": str(arguments["adjustment"]).lower(),
+                    "amount": str(arguments["amount"]),
+                },
+                "identity": {"position_id": position_id},
+                "completeness": "unprovable",
+            }
+        else:
+            current_enabled = position.get("isAutoAppendIsolatedMargin")
+            if not isinstance(current_enabled, bool):
+                raise WeexRestBusinessError(
+                    code="invalid_response",
+                    message="WEEX position lacked auto-append state.",
+                    payload=position,
+                )
+            facts = {
+                "position_snapshot": snapshot,
+                "current_enabled": current_enabled,
+                "observed_at": observed_at,
+            }
+            risk = {
+                "request_identity": {"position_id": position_id},
+                "target": {"enabled": bool(arguments["enabled"])},
+            }
+            reconciliation = _query_reconciliation(
+                strategy="query_state",
+                read_tool="account_get_position",
+                arguments={
+                    "market": "futures",
+                    "trading_mode": trading_mode,
+                    "position_id": position_id,
+                },
+                expected={"position_id": position_id, "enabled": bool(arguments["enabled"])},
+                identity={"position_id": position_id},
+                completeness="partial",
+            )
+        digest_input = facts
+    else:
+        raise ValueError("Direct mutation prepare facts are not implemented.")
+
+    return {
+        "policy": policy,
+        "precondition_facts": facts,
+        "risk_facts": risk,
+        "reconciliation_template": reconciliation,
+        "precondition_digest_input": _without_observed_at(digest_input),
+    }
+
+
+def _select_fields(arguments: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        field: arguments[field]
+        for field in fields
+        if field in arguments and arguments[field] is not None
+    }
+
+
+def _without_observed_at(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_observed_at(item)
+            for key, item in value.items()
+            if key != "observed_at"
+        }
+    if isinstance(value, list):
+        return [_without_observed_at(item) for item in value]
+    return value
+
+
+def _query_reconciliation(
+    *,
+    strategy: str,
+    read_tool: str,
+    arguments: dict[str, Any],
+    expected: dict[str, Any],
+    identity: dict[str, Any],
+    completeness: str,
+) -> dict[str, Any]:
+    return {
+        "strategy": strategy,
+        "read_tool": read_tool,
+        "arguments": arguments,
+        "expected": expected,
+        "identity": identity,
+        "completeness": completeness,
+    }
+
+
+def _rule_version(
+    adapter: WeexTradeRestAdapter,
+    *,
+    market: str,
+    trading_mode: str,
+    symbol: str,
+) -> str:
+    catalog_symbol = _normalize_catalog_symbol(
+        symbol,
+        market=market,
+        trading_mode=trading_mode,
+    )
+    rule = _find_symbol_rule(
+        adapter.market_adapter.get_exchange_info(
+            market=market,
+            symbol=catalog_symbol,
+        ),
+        symbol=catalog_symbol,
+        market=market,
+    )
+    return f"sha256:{canonical_payload_hash(rule)}"
+
+
+def _order_identity(arguments: dict[str, Any]) -> dict[str, str]:
+    if arguments.get("order_id") not in (None, ""):
+        return {"order_id": str(arguments["order_id"])}
+    if arguments.get("client_order_id") not in (None, ""):
+        return {"client_order_id": str(arguments["client_order_id"])}
+    raise ValueError("order_id or client_order_id is required.")
+
+
+def _batch_identities(arguments: dict[str, Any]) -> list[dict[str, str]]:
+    if arguments.get("order_ids"):
+        return [{"order_id": str(value)} for value in arguments["order_ids"]]
+    if arguments.get("client_order_ids"):
+        return [
+            {"client_order_id": str(value)}
+            for value in arguments["client_order_ids"]
+        ]
+    raise ValueError("order_ids or client_order_ids is required.")
+
+
+def _read_order_status(
+    adapter: WeexTradeRestAdapter,
+    *,
+    credential: ResolvedWeexCredential,
+    market: str,
+    conditional: bool,
+    identity: dict[str, str],
+) -> str:
+    paginated_list = conditional or (
+        market == "futures" and "client_order_id" in identity
+    )
+    if paginated_list:
+        path = (
+            FUTURES_OPEN_ALGO_ORDERS_PATH
+            if conditional
+            else FUTURES_OPEN_ORDERS_PATH
+        )
+        page_start = 1 if conditional else 0
+        matches: list[dict[str, Any]] = []
+        last_payload: Any = None
+        for page_payload, items in _iter_futures_open_order_pages(
+            adapter,
+            credential=credential,
+            path=path,
+            query={},
+            page_start=page_start,
+        ):
+            last_payload = page_payload
+            if conditional:
+                page_matches = [
+                    item
+                    for item in items
+                    if str(item.get("algoId") or item.get("orderId") or "")
+                    == identity["order_id"]
+                ]
+            else:
+                page_matches = [
+                    item
+                    for item in items
+                    if str(
+                        item.get("clientOrderId")
+                        or item.get("origClientOrderId")
+                        or ""
+                    )
+                    == identity["client_order_id"]
+                ]
+            matches.extend(page_matches)
+            if matches:
+                break
+        if len(matches) != 1:
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX open order state identity was invalid.",
+                payload=last_payload,
+            )
+        data = matches[0]
+        payload = last_payload
+    else:
+        path = SPOT_ORDER_PATH if market == "spot" else FUTURES_ORDER_PATH
+        query = {
+            "orderId" if "order_id" in identity else "origClientOrderId": next(
+                iter(identity.values())
+            )
+        }
+        payload = adapter._request(
+            market=market,
+            method="GET",
+            path=path,
+            query=query,
+            body={},
+            credential=credential,
+        )
+        data = _extract_mapping_payload(payload)
+        if "order_id" in identity:
+            observed_identity = data.get("orderId")
+            expected_identity = identity["order_id"]
+        else:
+            observed_identity = data.get("clientOrderId") or data.get(
+                "origClientOrderId"
+            )
+            expected_identity = identity["client_order_id"]
+        if (
+            observed_identity in (None, "")
+            or str(observed_identity) != expected_identity
+        ):
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX order state identity did not match the request.",
+                payload=payload,
+            )
+    status = str(
+        data.get("status")
+        or data.get("orderStatus")
+        or data.get("algoStatus")
+        or ""
+    ).strip().upper()
+    mutable_statuses = (
+        {"NEW", "PENDING", "UNTRIGGERED"}
+        if conditional
+        else {"NEW", "OPEN", "PENDING", "PARTIALLY_FILLED"}
+    )
+    if status not in mutable_statuses:
+        raise WeexRestBusinessError(
+            code="stale_precondition",
+            message="WEEX order is not in a mutable open state.",
+            payload=payload,
+        )
+    return status
+
+
+def _iter_futures_open_order_pages(
+    adapter: WeexTradeRestAdapter,
+    *,
+    credential: ResolvedWeexCredential,
+    path: str,
+    query: dict[str, Any],
+    page_start: int,
+) -> Iterator[tuple[Any, list[dict[str, Any]]]]:
+    page = page_start
+    while True:
+        page_query: dict[str, Any] = dict(query)
+        page_query.update(
+            {
+                "page": page,
+                "limit": _FUTURES_OPEN_ORDER_PAGE_SIZE,
+            }
+        )
+        payload = adapter._request(
+            market="futures",
+            method="GET",
+            path=path,
+            query=page_query,
+            body={},
+            credential=credential,
+        )
+        items = _extract_list_payload(payload, keys=("orders", "data"))
+        if len(items) > _FUTURES_OPEN_ORDER_PAGE_SIZE:
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX open-order page exceeded the requested limit.",
+                payload=payload,
+            )
+        yield payload, items
+        if len(items) < _FUTURES_OPEN_ORDER_PAGE_SIZE:
+            return
+        page += 1
+
+
+def _read_symbol_config(
+    adapter: WeexTradeRestAdapter,
+    *,
+    credential: ResolvedWeexCredential,
+    symbol: str,
+) -> dict[str, Any]:
+    payload = adapter._request(
+        market="futures",
+        method="GET",
+        path=FUTURES_SYMBOL_CONFIG_PATH,
+        query={"symbol": symbol},
+        body={},
+        credential=credential,
+    )
+    data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+    items = data if isinstance(data, list) else [data]
+    config = next(
+        (
+            item
+            for item in items
+            if isinstance(item, dict)
+            and str(item.get("symbol") or "").upper() == symbol.upper()
+        ),
+        None,
+    )
+    if config is None:
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX symbol configuration did not contain the requested symbol.",
+            payload=payload,
+        )
+    return dict(config)
+
+
+def _normalized_margin_mode_from_config(config: dict[str, Any]) -> str:
+    value = str(config.get("marginType") or config.get("marginMode") or "").upper()
+    if value in {"CROSS", "CROSSED"}:
+        return "CROSS"
+    if value == "ISOLATED":
+        return "ISOLATED"
+    raise WeexRestBusinessError(
+        code="invalid_response",
+        message="WEEX symbol configuration lacked margin mode.",
+        payload=config,
+    )
+
+
+def _extract_list_payload(payload: Any, *, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+    if isinstance(data, dict):
+        for key in keys:
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX list response was invalid.",
+            payload=payload,
+        )
+    return [dict(item) for item in data]
+
+
+def _require_position(
+    positions: list[dict[str, Any]],
+    position_id: str,
+) -> dict[str, Any]:
+    for position in positions:
+        if _position_id(position) == position_id and _position_is_open(position):
+            return position
+    raise ValueError("position_id does not identify an open position.")
+
+
+def _matching_position_snapshot(
+    positions: list[dict[str, Any]],
+    *,
+    symbol: str,
+    position_side: str,
+    observed_at: int,
+) -> dict[str, Any]:
+    matches = [
+        position
+        for position in positions
+        if _position_is_open(position)
+        and _position_symbol(position) == symbol
+        and _position_side(position) == position_side
+    ]
+    if len(matches) != 1:
+        raise ValueError("Position snapshot is ambiguous or missing.")
+    return _position_snapshot(matches[0], observed_at=observed_at)
+
+
+def _position_snapshot(
+    position: dict[str, Any],
+    *,
+    observed_at: int,
+) -> dict[str, Any]:
+    position_id = _position_id(position)
+    symbol = _position_symbol(position)
+    position_side = _position_side(position)
+    size = _position_size(position)
+    if not position_id or not symbol or not position_side or size is None:
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX position snapshot was incomplete.",
+            payload=position,
+        )
+    snapshot: dict[str, Any] = {
+        "position_id": position_id,
+        "symbol": symbol,
+        "position_side": position_side,
+        "size": size,
+        "observed_at": observed_at,
+    }
+    if position.get("isolatedMargin") not in (None, ""):
+        snapshot["margin"] = _canonical_decimal_text(
+            _required_position_decimal(position, "isolatedMargin")
+        )
+    margin_mode = str(
+        position.get("marginType") or position.get("marginMode") or ""
+    ).upper()
+    if margin_mode in {"CROSS", "CROSSED"}:
+        snapshot["margin_mode"] = "CROSS"
+    elif margin_mode == "ISOLATED":
+        snapshot["margin_mode"] = "ISOLATED"
+    if isinstance(position.get("isAutoAppendIsolatedMargin"), bool):
+        snapshot["enabled"] = position["isAutoAppendIsolatedMargin"]
+    return snapshot
+
+
+def _position_side(position: dict[str, Any]) -> str | None:
+    value = str(
+        position.get("positionSide")
+        or position.get("holdSide")
+        or position.get("side")
+        or ""
+    ).upper()
+    if value in {"LONG", "BUY"}:
+        return "LONG"
+    if value in {"SHORT", "SELL"}:
+        return "SHORT"
+    return None
+
+
+def _position_size(position: dict[str, Any]) -> str | None:
+    for field in ("positionAmt", "quantity", "size", "availableQty", "holdVol"):
+        if position.get(field) in (None, ""):
+            continue
+        try:
+            value = Decimal(str(position[field]))
+        except (InvalidOperation, ValueError):
+            return None
+        if value.is_finite() and value != 0:
+            return _canonical_decimal_text(value.copy_abs())
+    return None
+
+
+def _canonical_decimal_text(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in {"", "-0"} else text
 
 
 class WeexFuturesTradeRestAdapter(WeexTradeRestAdapter):
@@ -1776,7 +2806,13 @@ def _position_is_open(item: dict[str, Any]) -> bool:
     return False
 
 
-def _validate_position_scope(positions: list[dict[str, Any]], *, scope: str, body: dict[str, Any]) -> None:
+def _validate_position_scope(
+    positions: list[dict[str, Any]],
+    *,
+    scope: str,
+    body: dict[str, Any],
+    allow_empty_dynamic_scope: bool = False,
+) -> None:
     open_positions = [item for item in positions if _position_is_open(item)]
     if scope == "position":
         target_id = str(body["positionId"])
@@ -1786,9 +2822,11 @@ def _validate_position_scope(positions: list[dict[str, Any]], *, scope: str, bod
         if "symbol" in body and any(_position_symbol(item) != body["symbol"] for item in matches):
             raise ValueError("position_id does not belong to the supplied symbol.")
     elif scope == "symbol":
-        if not any(_position_symbol(item) == body["symbol"] for item in open_positions):
+        if not allow_empty_dynamic_scope and not any(
+            _position_symbol(item) == body["symbol"] for item in open_positions
+        ):
             raise ValueError("No open position matches the supplied symbol.")
-    elif not open_positions:
+    elif not allow_empty_dynamic_scope and not open_positions:
         raise ValueError("The account has no open positions to close.")
 
 

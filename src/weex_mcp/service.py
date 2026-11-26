@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 import secrets
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -16,7 +17,12 @@ from .adapters.trade_rest import WeexTradeRestAdapter
 from .approval_token import ApprovalTokenCodec
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink, make_fingerprint
 from .compatibility import build_compatibility_manifest
-from .execution_authorization import ExecutionAuthorizer, FailClosedExecutionAuthorizer
+from .execution_authorization import (
+    ExecutionAuthorizer,
+    FailClosedExecutionAuthorizer,
+    FailClosedGrantConsumer,
+    GrantConsumer,
+)
 from .invocation_context import AuthenticatedInvocationContext
 from .response import error_response, jsonrpc_error, jsonrpc_result, mcp_call_tool_result
 from .schema_validation import SchemaValidationError, validate_tool_arguments
@@ -74,6 +80,13 @@ from .tools.trade import (
     preview_mutation,
     preview_order,
 )
+from .tools.trade import (
+    prepare_mutation as prepare_direct_mutation,
+)
+from .trade_execution import (
+    PreparedMutation,
+    execute_granted_mutation,
+)
 
 LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 
@@ -103,6 +116,7 @@ class McpService:
         partner_adapter: PartnerAdapter | None,
         trade_adapter: TradeGuardAdapter,
         execution_authorizer: ExecutionAuthorizer,
+        grant_consumer: GrantConsumer,
         audit_sink: AuditSink,
     ):
         self.settings = settings
@@ -115,11 +129,56 @@ class McpService:
         self.partner_adapter = partner_adapter
         self.trade_adapter = trade_adapter
         self.execution_authorizer = execution_authorizer
+        self.grant_consumer = grant_consumer
         self.audit_sink = audit_sink
         self.compatibility_manifest = build_compatibility_manifest(
             package_version=__version__,
             runtime_profile=runtime_profile,
             tools=self._effective_tools(),
+        )
+
+    def prepare_mutation(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        invocation_context: AuthenticatedInvocationContext,
+        now_ms: int | None = None,
+    ) -> PreparedMutation:
+        if not self.settings.trade_enabled:
+            raise ValueError("Trade module is disabled.")
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        return prepare_direct_mutation(
+            tool_name=tool_name,
+            arguments=arguments,
+            context=invocation_context,
+            adapter=self.trade_adapter,
+            now_ms=active_now,
+        )
+
+    def execute_mutation(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        invocation_context: AuthenticatedInvocationContext,
+        write: Callable[[PreparedMutation], dict[str, Any]],
+        now: Callable[[], int] | None = None,
+    ) -> dict[str, Any]:
+        active_now = now if now is not None else (lambda: int(time.time() * 1000))
+        return execute_granted_mutation(
+            tool_name=tool_name,
+            arguments=arguments,
+            invocation_context=invocation_context,
+            grant_consumer=self.grant_consumer,
+            final_prepare=lambda: self.prepare_mutation(
+                tool_name=tool_name,
+                arguments=arguments,
+                invocation_context=invocation_context,
+                now_ms=active_now(),
+            ),
+            write=write,
+            now=active_now,
         )
 
     def _effective_tools(self) -> list[dict[str, Any]]:
@@ -567,6 +626,7 @@ def build_default_service(
     secret_provider: SecretProvider | None = None,
     trade_adapter: TradeGuardAdapter | None = None,
     execution_authorizer: ExecutionAuthorizer | None = None,
+    grant_consumer: GrantConsumer | None = None,
     audit_sink: AuditSink | None = None,
 ) -> McpService:
     if trade_enabled is not None and not isinstance(trade_enabled, bool):
@@ -662,5 +722,6 @@ def build_default_service(
         partner_adapter=active_partner_adapter,
         trade_adapter=active_trade_adapter,
         execution_authorizer=execution_authorizer or FailClosedExecutionAuthorizer(),
+        grant_consumer=grant_consumer or FailClosedGrantConsumer(),
         audit_sink=active_audit_sink,
     )

@@ -70,6 +70,7 @@ def authenticated_context(
     host_policy_capabilities: frozenset[str] = _HOST_CAPABILITIES,
     upstream_permission_evidence: dict[str, str] | None = None,
     valid_until: int | None = 4_000_000_000_000,
+    execution_grant=None,
 ) -> AuthenticatedInvocationContext:
     return AuthenticatedInvocationContext(
         principal=VerifiedPrincipal(
@@ -97,7 +98,7 @@ def authenticated_context(
             },
             valid_until=valid_until,
         ),
-        execution_grant=None,
+        execution_grant=execution_grant,
         correlation=CorrelationContext(
             request_id=request_id,
             session_id=session_id,

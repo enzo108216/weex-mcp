@@ -5,7 +5,7 @@ from .adapters.market import MarketPriceAdapter
 from .adapters.partner import PartnerAdapter
 from .adapters.trade_guard import TradeGuardAdapter
 from .audit import AuditSink
-from .execution_authorization import ExecutionAuthorizer
+from .execution_authorization import ExecutionAuthorizer, GrantConsumer
 from .request_description import RequestDescriptionError, describe_request
 from .secret_provider import SecretProvider
 from .service import McpService, _route_approval_binding, build_default_service
@@ -22,6 +22,7 @@ def build_local_user_service(
     partner_adapter: PartnerAdapter | None = None,
     trade_adapter: TradeGuardAdapter | None = None,
     execution_authorizer: ExecutionAuthorizer | None = None,
+    grant_consumer: GrantConsumer | None = None,
     audit_sink: AuditSink | None = None,
 ) -> McpService:
     """Build the profile-bound Local User service without Broker-only tools."""
@@ -42,6 +43,7 @@ def build_local_user_service(
         secret_provider=secret_provider,
         trade_adapter=trade_adapter,
         execution_authorizer=execution_authorizer,
+        grant_consumer=grant_consumer,
         audit_sink=audit_sink,
     )
 
