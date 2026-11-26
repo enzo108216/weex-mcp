@@ -8,12 +8,12 @@ from urllib.error import HTTPError
 
 
 class T6TradeCompatibilityTests(unittest.TestCase):
-    def test_futures_batch_schema_accepts_attached_tp_sl_but_spot_rejects_it(self) -> None:
-        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+    def test_direct_batch_schema_accepts_futures_tp_sl_but_spot_rejects_it(self) -> None:
+        from jsonschema import Draft202012Validator, ValidationError
+
         from weex_mcp.tool_registry import build_default_registry
 
         tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
-        credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
         item = {
             "symbol": "BTCUSDT",
             "side": "BUY",
@@ -28,36 +28,23 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             "tp_working_type": "MARK_PRICE",
             "sl_working_type": "CONTRACT_PRICE",
         }
-        preview = {
+        arguments = {
             "market": "futures",
             "trading_mode": "live",
             "orders": [item],
-            "credential": credential,
         }
-        validate_tool_arguments(
-            preview,
-            tools["trade_preview_batch_order"]["inputSchema"],
-        )
-        validate_tool_arguments(
-            preview
-            | {
-                "preview_id": "preview",
-                "confirmation": {"accepted": True},
-            },
-            tools["trade_confirm_batch_order"]["inputSchema"],
-        )
+        schema = tools["trade_place_batch_orders"]["inputSchema"]
+        Draft202012Validator(schema).validate(arguments)
 
         spot_item = dict(item)
         spot_item.pop("position_side")
-        with self.assertRaises(SchemaValidationError):
-            validate_tool_arguments(
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(schema).validate(
                 {
                     "market": "spot",
                     "trading_mode": "live",
                     "orders": [spot_item],
-                    "credential": credential,
                 },
-                tools["trade_preview_batch_order"]["inputSchema"],
             )
 
     def test_futures_batch_preview_and_confirm_preserve_attached_tp_sl_body(self) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from .audit import redact_secrets
@@ -8,7 +9,7 @@ from .audit import redact_secrets
 
 def ok_response(**fields: Any) -> dict[str, Any]:
     result: dict[str, Any] = {"ok": True}
-    result.update(fields)
+    result.update(_remove_raw_fields(fields))
     return redact_secrets(result)
 
 
@@ -59,11 +60,550 @@ def jsonrpc_error(request_id: Any, code: int, message: str, *, data: Any | None 
     return {"jsonrpc": "2.0", "id": request_id, "error": error}
 
 
-def mcp_call_tool_result(payload: dict[str, Any], *, redact: bool = True) -> dict[str, Any]:
-    safe_payload = redact_secrets(payload) if redact else payload
+def mcp_call_tool_result(
+    payload: dict[str, Any],
+    *,
+    redact: bool = True,
+    transport_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    business_payload = _without_transport_fields(payload) if transport_meta else payload
+    safe_payload = redact_secrets(business_payload) if redact else business_payload
     result = dict(safe_payload)
     result["structuredContent"] = safe_payload
     result["content"] = [{"type": "text", "text": json.dumps(safe_payload, ensure_ascii=False, sort_keys=True)}]
     result["isError"] = not bool(safe_payload.get("ok"))
     result["resultType"] = "complete"
+    if transport_meta is not None:
+        result["_meta"] = {"com.weex/transport": transport_meta}
     return result
+
+
+def build_transport_meta(
+    *,
+    request_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("transport request_id must be a non-empty string")
+    meta: dict[str, Any] = {
+        "version": 1,
+        "request_id": request_id,
+        "attempt_count": 1,
+    }
+    data = payload.get("data")
+    if isinstance(data, dict):
+        http_status = data.get("http_status")
+        if (
+            isinstance(http_status, int)
+            and not isinstance(http_status, bool)
+            and 100 <= http_status <= 599
+        ):
+            meta["http_status"] = http_status
+        rate_limit = data.get("rate_limit")
+        safe_rate_limit = _safe_rate_limit(rate_limit)
+        if safe_rate_limit is not None:
+            meta["rate_limit"] = safe_rate_limit
+    return meta
+
+
+def _safe_rate_limit(value: Any) -> dict[str, dict[str, int | float]] | None:
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, dict[str, int | float]] = {}
+    for field in ("used", "remaining"):
+        raw = value.get(field)
+        if not isinstance(raw, dict):
+            continue
+        projected: dict[str, int | float] = {}
+        for key, amount in raw.items():
+            if (
+                isinstance(key, str)
+                and key
+                and isinstance(amount, (int, float))
+                and not isinstance(amount, bool)
+                and math.isfinite(amount)
+                and amount >= 0
+            ):
+                projected[key] = amount
+        result[field] = projected
+    return result or None
+
+
+def _remove_raw_fields(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_remove_raw_fields(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _remove_raw_fields(item)
+            for key, item in value.items()
+            if key != "raw"
+        }
+    return value
+
+
+def _without_transport_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    projected = dict(payload)
+    data = projected.get("data")
+    if isinstance(data, dict):
+        projected_data = dict(data)
+        projected_data.pop("http_status", None)
+        projected_data.pop("rate_limit", None)
+        projected["data"] = projected_data
+    return projected
+
+
+def direct_tool_response(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    outcome: dict[str, Any],
+    reconciliation_template: dict[str, Any] | None,
+    adapter_result: dict[str, Any] | None,
+    adapter_outcome: dict[str, Any] | None,
+) -> dict[str, Any]:
+    action = tool_name.removeprefix("trade_")
+    outcome_class = str(outcome.get("class") or "unknown")
+    response: dict[str, Any] = {
+        "ok": outcome_class == "accepted",
+        "action": action,
+        "outcome": dict(outcome),
+    }
+    if outcome_class == "accepted":
+        try:
+            response["result"] = _direct_result(
+                tool_name=tool_name,
+                arguments=arguments,
+                outcome_class=outcome_class,
+                adapter_result=adapter_result,
+                adapter_outcome=adapter_outcome,
+                include_status=True,
+            )
+        except (KeyError, TypeError, ValueError):
+            response["result"] = _direct_result(
+                tool_name=tool_name,
+                arguments=arguments,
+                outcome_class=outcome_class,
+                adapter_result=None,
+                adapter_outcome=None,
+                include_status=True,
+            )
+            response["warning"] = {
+                "code": "internal_projection_error",
+                "message": "Accepted, but the full result projection was unavailable.",
+            }
+        return response
+
+    response["error"] = _direct_error(outcome_class)
+    if outcome_class == "definitive_rejection" and tool_name in {
+        "trade_place_batch_orders",
+        "trade_cancel_batch_orders",
+        "trade_place_tp_sl",
+    }:
+        response["result"] = _direct_result(
+            tool_name=tool_name,
+            arguments=arguments,
+            outcome_class=outcome_class,
+            adapter_result=adapter_result,
+            adapter_outcome=adapter_outcome,
+            include_status=False,
+        )
+    elif outcome_class == "partial":
+        response["result"] = _direct_result(
+            tool_name=tool_name,
+            arguments=arguments,
+            outcome_class=outcome_class,
+            adapter_result=adapter_result,
+            adapter_outcome=adapter_outcome,
+            include_status=False,
+        )
+    if outcome_class in {"unknown", "partial"}:
+        if not isinstance(reconciliation_template, dict):
+            raise ValueError("review-required outcome lacks reconciliation")
+        response["reconciliation"] = reconciliation_template
+    return response
+
+
+def _direct_error(outcome_class: str) -> dict[str, Any]:
+    values = {
+        "invocation_rejected": (
+            "execution_not_authorized",
+            "authorization",
+            "A matching host execution grant is required.",
+        ),
+        "not_sent": (
+            "stale_precondition",
+            "stale_precondition",
+            "The authorized mutation was not sent because its precondition changed.",
+        ),
+        "definitive_rejection": (
+            "upstream_rejection",
+            "upstream_rejection",
+            "WEEX explicitly rejected the mutation.",
+        ),
+        "unknown": (
+            "write_outcome_unknown",
+            "transport",
+            "The mutation outcome is unknown and requires review.",
+        ),
+        "partial": (
+            "partial_write",
+            "transport",
+            "The mutation was only partially resolved and requires review.",
+        ),
+    }
+    code, category, message = values.get(outcome_class, values["unknown"])
+    return {
+        "code": code,
+        "message": message,
+        "category": category,
+        "retryable": False,
+    }
+
+
+def _direct_result(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    outcome_class: str,
+    adapter_result: dict[str, Any] | None,
+    adapter_outcome: dict[str, Any] | None,
+    include_status: bool,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if include_status:
+        result["status"] = _direct_status(
+            tool_name=tool_name,
+            adapter_result=adapter_result,
+        )
+    if tool_name == "trade_place_order":
+        result.update(
+            {
+                "request_identity": {
+                    "client_order_id": arguments["client_order_id"]
+                },
+                "symbol": arguments["symbol"],
+                "market": arguments["market"],
+            }
+        )
+    elif tool_name == "trade_cancel_order":
+        result.update(
+            {
+                "request_identity": _order_identity(arguments),
+                "market": arguments["market"],
+            }
+        )
+    elif tool_name == "trade_update_leverage":
+        result.update(
+            {
+                "symbol": arguments["symbol"],
+                "target": _selected(
+                    arguments,
+                    (
+                        "margin_mode",
+                        "position_side",
+                        "leverage",
+                        "cross_leverage",
+                        "isolated_long_leverage",
+                        "isolated_short_leverage",
+                    ),
+                ),
+            }
+        )
+    elif tool_name == "trade_set_margin_mode":
+        result.update(
+            {
+                "symbol": arguments["symbol"],
+                "target": _selected(arguments, ("margin_mode", "separated_type")),
+            }
+        )
+    elif tool_name in {
+        "trade_place_batch_orders",
+        "trade_cancel_batch_orders",
+        "trade_place_tp_sl",
+    }:
+        items = _direct_items(
+            tool_name=tool_name,
+            arguments=arguments,
+            outcome_class=outcome_class,
+            adapter_outcome=adapter_outcome,
+        )
+        result["items"] = items
+        result["counts"] = _item_counts(items)
+        if tool_name == "trade_place_tp_sl":
+            result.update(
+                {
+                    "request_identity": {
+                        "client_algo_id": arguments["client_algo_id"]
+                    },
+                    "symbol": arguments["symbol"],
+                    "plan_type": arguments["plan_type"],
+                    "quantity_mode": arguments["quantity_mode"],
+                }
+            )
+            if "quantity" in arguments:
+                result["quantity"] = arguments["quantity"]
+    elif tool_name == "trade_cancel_open_orders":
+        identity = {
+            "scope": arguments["scope"],
+            "order_kind": arguments["order_kind"],
+        }
+        if "symbol" in arguments:
+            identity["symbol"] = arguments["symbol"]
+            result["symbol"] = arguments["symbol"]
+        result.update(
+            {
+                "request_identity": identity,
+                "scope": arguments["scope"],
+                "order_kind": arguments["order_kind"],
+                "noop": result.get("status") == "accepted_noop",
+            }
+        )
+        scope_items = _scope_items(
+            tool_name=tool_name,
+            arguments=arguments,
+            adapter_result=adapter_result,
+            adapter_outcome=adapter_outcome,
+        )
+        if scope_items:
+            result["items"] = scope_items
+            result["affected_count"] = sum(
+                item["status"] == "accepted" for item in scope_items
+            )
+        if result["noop"]:
+            result["affected_count"] = 0
+    elif tool_name == "trade_place_conditional_order":
+        result.update(
+            {
+                "request_identity": {
+                    "client_algo_id": arguments["client_algo_id"]
+                },
+                "symbol": arguments["symbol"],
+            }
+        )
+    elif tool_name == "trade_cancel_conditional_order":
+        result["request_identity"] = {"order_id": arguments["order_id"]}
+    elif tool_name == "trade_modify_tp_sl":
+        result.update(
+            {
+                "request_identity": {"order_id": arguments["order_id"]},
+                "trigger_price": arguments["trigger_price"],
+            }
+        )
+        for field in ("execute_price", "trigger_price_type"):
+            if field in arguments:
+                result[field] = arguments[field]
+    elif tool_name == "trade_close_positions":
+        identity = {"scope": arguments["scope"]}
+        for field in ("position_id", "symbol"):
+            if field in arguments:
+                identity[field] = arguments[field]
+        result.update(
+            {
+                "request_identity": identity,
+                "scope": arguments["scope"],
+                "noop": result.get("status") == "accepted_noop",
+            }
+        )
+        scope_items = _scope_items(
+            tool_name=tool_name,
+            arguments=arguments,
+            adapter_result=adapter_result,
+            adapter_outcome=adapter_outcome,
+        )
+        if scope_items:
+            result["items"] = scope_items
+            result["affected_count"] = sum(
+                item["status"] == "accepted" for item in scope_items
+            )
+        if "symbol" in arguments:
+            result["symbol"] = arguments["symbol"]
+        if result["noop"]:
+            result["affected_count"] = 0
+    elif tool_name == "trade_adjust_position_margin":
+        result.update(
+            {
+                "request_identity": {
+                    "position_id": arguments["isolated_position_id"]
+                },
+                "adjustment": arguments["adjustment"],
+                "amount": arguments["amount"],
+            }
+        )
+    elif tool_name == "trade_set_auto_append_margin":
+        result.update(
+            {
+                "request_identity": {"position_id": arguments["position_id"]},
+                "enabled": arguments["enabled"],
+            }
+        )
+    else:
+        raise ValueError("unknown direct tool")
+    return result
+
+
+def _direct_status(
+    *,
+    tool_name: str,
+    adapter_result: dict[str, Any] | None,
+) -> str:
+    if tool_name not in {"trade_cancel_open_orders", "trade_close_positions"}:
+        return "accepted"
+    items = adapter_result.get("items") if isinstance(adapter_result, dict) else None
+    return "accepted_noop" if isinstance(items, list) and not items else "accepted"
+
+
+def _direct_items(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    outcome_class: str,
+    adapter_outcome: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    identities: list[dict[str, Any]]
+    if tool_name == "trade_place_batch_orders":
+        identities = [
+            {"client_order_id": order["client_order_id"]}
+            for order in arguments["orders"]
+        ]
+    elif tool_name == "trade_cancel_batch_orders":
+        field = "order_ids" if "order_ids" in arguments else "client_order_ids"
+        identity_field = "order_id" if field == "order_ids" else "client_order_id"
+        identities = [{identity_field: value} for value in arguments[field]]
+    else:
+        identities = [{"client_algo_id": arguments["client_algo_id"]}]
+    adapter_items_value = (
+        adapter_outcome.get("items") if isinstance(adapter_outcome, dict) else None
+    )
+    adapter_items: list[Any] = (
+        adapter_items_value if isinstance(adapter_items_value, list) else []
+    )
+    items = []
+    for index, identity in enumerate(identities):
+        item_class = outcome_class
+        if index < len(adapter_items) and isinstance(adapter_items[index], dict):
+            candidate = adapter_items[index].get("class")
+            if candidate in {"accepted", "definitive_rejection", "unknown"}:
+                item_class = candidate
+        if item_class not in {"accepted", "definitive_rejection", "unknown"}:
+            item_class = "unknown"
+        item: dict[str, Any] = {
+            "index": index,
+            "request_identity": identity,
+            "outcome": {"class": item_class, "write_attempted": True},
+            "status": item_class,
+        }
+        if item_class != "accepted":
+            item["error"] = _direct_error(
+                "definitive_rejection"
+                if item_class == "definitive_rejection"
+                else "unknown"
+            )
+        if item_class == "unknown":
+            item["reconciliation"] = {
+                "strategy": "manual_review",
+                "reason": "partial_unknown_items",
+                "selector": dict(identity),
+                "identity": dict(identity),
+                "completeness": "unprovable",
+            }
+        items.append(item)
+    return items
+
+
+def _item_counts(items: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "accepted": sum(item["status"] == "accepted" for item in items),
+        "rejected": sum(
+            item["status"] == "definitive_rejection" for item in items
+        ),
+        "unknown": sum(item["status"] == "unknown" for item in items),
+    }
+
+
+def _scope_items(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    adapter_result: dict[str, Any] | None,
+    adapter_outcome: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    raw_items = (
+        adapter_outcome.get("items") if isinstance(adapter_outcome, dict) else None
+    )
+    if not isinstance(raw_items, list):
+        return []
+    result_items = (
+        adapter_result.get("items") if isinstance(adapter_result, dict) else None
+    )
+    if not isinstance(result_items, list):
+        result_items = []
+    items = []
+    for index, raw_item in enumerate(raw_items):
+        if not isinstance(raw_item, dict):
+            continue
+        item_class = raw_item.get("class")
+        if item_class not in {"accepted", "definitive_rejection", "unknown"}:
+            item_class = "unknown"
+        result_item = result_items[index] if index < len(result_items) else None
+        identity: dict[str, Any] = {"scope": arguments["scope"]}
+        if isinstance(raw_item.get("client_order_id"), str):
+            identity["client_order_id"] = raw_item["client_order_id"]
+        elif tool_name == "trade_close_positions":
+            position_id = (
+                result_item.get("position_id")
+                if isinstance(result_item, dict)
+                else None
+            )
+            if isinstance(position_id, str) and position_id:
+                identity["position_id"] = position_id
+            elif arguments.get("scope") == "position":
+                identity["position_id"] = arguments["position_id"]
+        elif isinstance(raw_item.get("operation_reference"), str):
+            identity["order_id"] = raw_item["operation_reference"]
+        elif "symbol" in arguments:
+            identity["symbol"] = arguments["symbol"]
+        item: dict[str, Any] = {
+            "index": index,
+            "request_identity": identity,
+            "outcome": {"class": item_class, "write_attempted": True},
+            "status": item_class,
+        }
+        if tool_name == "trade_close_positions":
+            upstream_order_id = (
+                result_item.get("order_id")
+                if isinstance(result_item, dict)
+                else None
+            )
+        else:
+            upstream_order_id = raw_item.get("operation_reference")
+        if isinstance(upstream_order_id, str) and upstream_order_id:
+            item["upstream_order_id"] = upstream_order_id
+        if item_class != "accepted":
+            item["error"] = _direct_error(
+                "definitive_rejection"
+                if item_class == "definitive_rejection"
+                else "unknown"
+            )
+        if item_class == "unknown":
+            item["reconciliation"] = {
+                "strategy": "manual_review",
+                "reason": "partial_unknown_items",
+                "selector": dict(identity),
+                "identity": dict(identity),
+                "completeness": "unprovable",
+            }
+        items.append(item)
+    return items
+
+
+def _order_identity(arguments: dict[str, Any]) -> dict[str, Any]:
+    if "order_id" in arguments:
+        return {"order_id": arguments["order_id"]}
+    return {"client_order_id": arguments["client_order_id"]}
+
+
+def _selected(
+    arguments: dict[str, Any],
+    fields: tuple[str, ...],
+) -> dict[str, Any]:
+    return {field: arguments[field] for field in fields if field in arguments}

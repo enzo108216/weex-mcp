@@ -46,7 +46,6 @@ def get_affiliate_uids(
             end_time=arguments.get("end_time"),
             page=arguments.get("page"),
             page_size=arguments.get("page_size"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )
@@ -68,7 +67,6 @@ def get_channel_user_trade_and_asset(
             end_time=arguments.get("end_time"),
             page=arguments.get("page"),
             page_size=arguments.get("page_size"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )
@@ -92,7 +90,6 @@ def get_affiliate_commission(
             product_type=arguments.get("product_type"),
             page=arguments.get("page"),
             page_size=arguments.get("page_size"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )
@@ -115,7 +112,6 @@ def query_sub_channel_transactions(
             product_type=_required_text(arguments, "product_type"),
             page_num=arguments.get("page_num"),
             page_size=arguments.get("page_size"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )
@@ -133,7 +129,6 @@ def verify_referrals(
         required_fields=("user_ids",),
         call=lambda: adapter.verify_referrals(
             user_ids=_required_text_list(arguments, "user_ids"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )
@@ -153,7 +148,6 @@ def get_referral_assets(
             user_id=_required_text(arguments, "user_id"),
             start_time=_required_text(arguments, "start_time"),
             end_time=_required_text(arguments, "end_time"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )
@@ -173,7 +167,6 @@ def get_referral_deal_data(
             user_ids=arguments.get("user_ids"),
             start_time=_required_text(arguments, "start_time"),
             end_time=_required_text(arguments, "end_time"),
-            expected_environment=arguments.get("expected_environment"),
             context=context,
         ),
     )

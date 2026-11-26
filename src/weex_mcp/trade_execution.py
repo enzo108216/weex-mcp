@@ -275,6 +275,7 @@ def execute_granted_mutation(
     final_prepare: Callable[[], PreparedMutation],
     write: Callable[[PreparedMutation], dict[str, Any]],
     now: Callable[[], int],
+    on_load: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     from .execution_authorization import (
         ExecutionGrant,
@@ -307,6 +308,8 @@ def execute_granted_mutation(
         if not isinstance(issued, IssuedGrant):
             raise PreparedMutationError("grant consumer returned an invalid issued grant")
         verify_prepared_mutation(issued.prepared_mutation)
+        if on_load is not None:
+            on_load(issued)
         _verify_static_grant_binding(
             issued=issued,
             active_grant=active_grant,

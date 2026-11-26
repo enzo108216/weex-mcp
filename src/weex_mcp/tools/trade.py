@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from ..adapters.rest_errors import WeexRestBusinessError
@@ -15,13 +16,14 @@ from ..approval_token import ApprovalTokenCodec, ApprovalTokenError
 from ..execution_authorization import (
     ExecutionAuthorizationError,
     ExecutionAuthorizer,
+    GrantConsumer,
     VerifiedExecutionAuthorization,
 )
 from ..invocation_context import (
     AuthenticatedInvocationContext,
     CredentialBinding,
 )
-from ..response import error_response, ok_response
+from ..response import direct_tool_response, error_response, ok_response
 from ..secret_provider import (
     ResolvedWeexCredential,
     SecretProviderError,
@@ -35,6 +37,7 @@ from ..trade_execution import (
     TradeExecution,
     build_prepared_mutation,
     canonical_object_digest,
+    execute_granted_mutation,
 )
 
 _ORDER_REQUIRED_FIELDS = (
@@ -92,6 +95,7 @@ _GENERIC_MUTATION_REQUIRED_FIELDS = {
     ),
     "auto_append_margin": ("market", "trading_mode", "position_id", "enabled"),
 }
+# T7 migration fixture: retained internally until T9 removes approval-token runtime.
 _CONFIRM_TOOL_ACTIONS = {
     "trade_confirm_order": "order",
     "trade_confirm_cancel_order": "cancel_order",
@@ -143,6 +147,22 @@ _DIRECT_PREPARE_SPECS = {
     "trade_close_positions": ("close_positions", "close_positions", _GENERIC_MUTATION_REQUIRED_FIELDS["close_positions"], "preview_mutation"),
     "trade_adjust_position_margin": ("adjust_position_margin", "position_margin", _GENERIC_MUTATION_REQUIRED_FIELDS["position_margin"], "preview_mutation"),
     "trade_set_auto_append_margin": ("set_auto_append_margin", "auto_append_margin", _GENERIC_MUTATION_REQUIRED_FIELDS["auto_append_margin"], "preview_mutation"),
+}
+_DIRECT_CONFIRM_METHODS = {
+    "trade_place_order": "confirm_order",
+    "trade_cancel_order": "confirm_cancel_order",
+    "trade_update_leverage": "confirm_leverage",
+    "trade_set_margin_mode": "confirm_margin_mode",
+    "trade_place_batch_orders": "confirm_mutation",
+    "trade_cancel_batch_orders": "confirm_mutation",
+    "trade_cancel_open_orders": "confirm_mutation",
+    "trade_place_conditional_order": "confirm_mutation",
+    "trade_cancel_conditional_order": "confirm_mutation",
+    "trade_place_tp_sl": "confirm_mutation",
+    "trade_modify_tp_sl": "confirm_mutation",
+    "trade_close_positions": "confirm_mutation",
+    "trade_adjust_position_margin": "confirm_mutation",
+    "trade_set_auto_append_margin": "confirm_mutation",
 }
 _PREPARE_TTL_MS = 300_000
 _POSITIVE_DECIMAL_RE = re.compile(
@@ -308,6 +328,23 @@ def prepare_mutation(
     adapter: TradeGuardAdapter,
     now_ms: int,
 ) -> PreparedMutation:
+    return _prepare_direct_execution(
+        tool_name=tool_name,
+        arguments=arguments,
+        context=context,
+        adapter=adapter,
+        now_ms=now_ms,
+    )[0]
+
+
+def _prepare_direct_execution(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    context: AuthenticatedInvocationContext,
+    adapter: TradeGuardAdapter,
+    now_ms: int,
+) -> tuple[PreparedMutation, TradeExecution, ResolvedWeexCredential]:
     spec = _DIRECT_PREPARE_SPECS.get(tool_name)
     if spec is None:
         raise PreparedMutationError("unknown direct mutation tool")
@@ -382,7 +419,7 @@ def prepare_mutation(
         expires_at=now_ms + _PREPARE_TTL_MS,
         facts=facts,
     )
-    return build_prepared_mutation(
+    mutation = build_prepared_mutation(
         tool_name=tool_name,
         action=direct_action,
         market=str(arguments.get("market") or "").strip().lower(),
@@ -397,6 +434,178 @@ def prepare_mutation(
         resolved_valid_until=resolved.valid_until,
         prepare_expires_at=now_ms + _PREPARE_TTL_MS,
     )
+    return mutation, execution, resolved
+
+
+def _execute_direct_mutation(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    context: AuthenticatedInvocationContext,
+    adapter: TradeGuardAdapter,
+    grant_consumer: GrantConsumer,
+    now: Callable[[], int],
+) -> dict[str, Any]:
+    prepared_state: dict[str, Any] = {}
+    adapter_state: dict[str, Any] = {}
+
+    def capture_issued(issued: Any) -> None:
+        mutation = getattr(issued, "prepared_mutation", None)
+        if isinstance(mutation, PreparedMutation):
+            prepared_state["original_mutation"] = mutation
+
+    def final_prepare() -> PreparedMutation:
+        mutation, execution, credential = _prepare_direct_execution(
+            tool_name=tool_name,
+            arguments=arguments,
+            context=context,
+            adapter=adapter,
+            now_ms=now(),
+        )
+        prepared_state["execution"] = execution
+        prepared_state["credential"] = credential
+        prepared_state["mutation"] = mutation
+        return mutation
+
+    def write(_mutation: PreparedMutation) -> dict[str, Any]:
+        execution = prepared_state.get("execution")
+        credential = prepared_state.get("credential")
+        if not isinstance(execution, TradeExecution) or not isinstance(
+            credential,
+            ResolvedWeexCredential,
+        ):
+            return _direct_execution_outcome("unknown", True)
+        confirm_method = _DIRECT_CONFIRM_METHODS[tool_name]
+        direct_confirm = getattr(adapter, "_confirm_direct_mutation", None)
+        if confirm_method == "confirm_mutation" and callable(direct_confirm):
+            confirm = direct_confirm
+        else:
+            confirm = getattr(adapter, confirm_method)
+        result = confirm(
+            execution=execution,
+            credential=credential,
+            context=context,
+        )
+        if not isinstance(result, dict):
+            return _direct_execution_outcome("unknown", True)
+        adapter_outcome = _validated_direct_adapter_outcome(
+            action=execution.action,
+            execution=execution,
+            result=result,
+        )
+        adapter_state["result"] = result
+        adapter_state["outcome"] = adapter_outcome
+        return _project_adapter_outcome(
+            adapter_outcome,
+            expected_action=execution.action,
+        )
+
+    outcome = execute_granted_mutation(
+        tool_name=tool_name,
+        arguments=arguments,
+        invocation_context=context,
+        grant_consumer=grant_consumer,
+        final_prepare=final_prepare,
+        write=write,
+        now=now,
+        on_load=capture_issued,
+    )
+    mutation = prepared_state.get("mutation") or prepared_state.get(
+        "original_mutation"
+    )
+    reconciliation_template = (
+        mutation.reconciliation_template
+        if isinstance(mutation, PreparedMutation)
+        else None
+    )
+    return direct_tool_response(
+        tool_name=tool_name,
+        arguments=arguments,
+        outcome=outcome,
+        reconciliation_template=reconciliation_template,
+        adapter_result=(
+            adapter_state.get("result")
+            if isinstance(adapter_state.get("result"), dict)
+            else None
+        ),
+        adapter_outcome=(
+            adapter_state.get("outcome")
+            if isinstance(adapter_state.get("outcome"), dict)
+            else None
+        ),
+    )
+
+
+def _validated_direct_adapter_outcome(
+    *,
+    action: str,
+    execution: TradeExecution,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    adapter_outcome = result.get("_outcome")
+    if isinstance(adapter_outcome, dict):
+        if (
+            not {"class", "write_attempted", "action"}.issubset(adapter_outcome)
+            or adapter_outcome.get("action") != action
+        ):
+            return mutation_outcome(
+                outcome_class="unknown",
+                write_attempted=True,
+                action=action,
+            )
+    elif not isinstance(result.get("items"), list) and not _has_confirm_success_evidence(
+        result
+    ):
+        return mutation_outcome(
+            outcome_class="unknown",
+            write_attempted=True,
+            action=action,
+        )
+    return _confirmed_result_outcome(
+        action=action,
+        execution=execution,
+        result=result,
+        adapter_outcome=adapter_outcome,
+    )
+
+
+def _project_adapter_outcome(
+    value: Any,
+    *,
+    expected_action: str,
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return _direct_execution_outcome("unknown", True)
+    outcome_class = value.get("class")
+    write_attempted = value.get("write_attempted")
+    if (
+        not isinstance(outcome_class, str)
+        or outcome_class
+        not in {"not_sent", "definitive_rejection", "accepted", "unknown", "partial"}
+        or not isinstance(write_attempted, bool)
+        or value.get("action") != expected_action
+    ):
+        return _direct_execution_outcome("unknown", True)
+    return _direct_execution_outcome(outcome_class, write_attempted)
+
+
+def _direct_execution_outcome(
+    outcome_class: str,
+    write_attempted: bool,
+) -> dict[str, Any]:
+    disposition = {
+        "invocation_rejected": "unchanged",
+        "not_sent": "not_sent_terminal",
+        "definitive_rejection": "definitive_rejection",
+        "accepted": "accepted",
+        "unknown": "review_required",
+        "partial": "review_required",
+    }[outcome_class]
+    return {
+        "class": outcome_class,
+        "write_attempted": write_attempted,
+        "grant_disposition": disposition,
+    }
 
 
 def _validate_direct_arguments(

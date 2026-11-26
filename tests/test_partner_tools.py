@@ -56,9 +56,6 @@ class RecordingPartnerAdapter:
 
 
 class PartnerToolTests(unittest.TestCase):
-    def _credential(self):
-        return {"type": "credential_ref", "key_id": "partner-key", "ref": "partner-ref"}
-
     def _context(self):
         from tests.context_helpers import authenticated_context
 
@@ -80,39 +77,30 @@ class PartnerToolTests(unittest.TestCase):
             partner_adapter=adapter,
             audit_sink=sink,
         )
-        credential = self._credential()
         calls = {
-            "partner_get_affiliate_uids": {"credential": credential},
-            "partner_get_channel_user_trade_and_asset": {"credential": credential},
+            "partner_get_affiliate_uids": {},
+            "partner_get_channel_user_trade_and_asset": {},
             "partner_get_affiliate_commission": {
-                "credential": credential,
                 "coin": "USDT",
                 "product_type": "SPOT",
             },
             "partner_query_sub_channel_transactions": {
-                "credential": credential,
                 "product_type": "FUTURES",
                 "start_time": "1000",
                 "end_time": "2000",
             },
             "partner_verify_referrals": {
-                "credential": credential,
                 "user_ids": ["1", "2"],
-                "expected_environment": "partner_test",
             },
             "partner_get_referral_assets": {
-                "credential": credential,
                 "user_id": "1",
                 "start_time": "2026-01-01",
                 "end_time": "2026-01-31",
-                "expected_environment": "partner_test",
             },
             "partner_get_referral_deal_data": {
-                "credential": credential,
                 "start_time": "2026-02-01",
                 "end_time": "2026-02-28",
                 "user_ids": ["1", "2"],
-                "expected_environment": "partner_test",
             },
         }
         for index, (name, arguments) in enumerate(calls.items()):
@@ -134,10 +122,7 @@ class PartnerToolTests(unittest.TestCase):
 
         self.assertEqual(len(adapter.calls), 7)
         self.assertTrue(
-            all(
-                kwargs.get("expected_environment") == "partner_test"
-                for name, kwargs in adapter.calls[-3:]
-            )
+            all("expected_environment" not in kwargs for _name, kwargs in adapter.calls)
         )
         self.assertEqual(len(sink.events), 7)
         self.assertTrue(all(event["module"] == "partner" for event in sink.events))
@@ -175,7 +160,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -215,7 +200,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -257,7 +242,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -298,7 +283,7 @@ class PartnerToolTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "partner_verify_referrals",
-                            "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                            "arguments": {"user_ids": ["1"]},
                         },
                     },
                     context=self._context(),
@@ -350,7 +335,7 @@ class PartnerToolTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "partner_verify_referrals",
-                            "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                            "arguments": {"user_ids": ["1"]},
                         },
                     },
                     context=self._context(),
@@ -398,7 +383,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -443,7 +428,7 @@ class PartnerToolTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "partner_verify_referrals",
-                            "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                            "arguments": {"user_ids": ["1"]},
                         },
                     },
                     context=self._context(),

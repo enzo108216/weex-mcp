@@ -472,6 +472,35 @@ class WeexTradeRestAdapter:
         credential: Any,
         context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
+        return self._confirm_extended_mutation(
+            execution=execution,
+            credential=credential,
+            context=context,
+            allow_empty_dynamic_scope=False,
+        )
+
+    def _confirm_direct_mutation(
+        self,
+        *,
+        execution: TradeExecution,
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+    ) -> dict[str, Any]:
+        return self._confirm_extended_mutation(
+            execution=execution,
+            credential=credential,
+            context=context,
+            allow_empty_dynamic_scope=True,
+        )
+
+    def _confirm_extended_mutation(
+        self,
+        *,
+        execution: TradeExecution,
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+        allow_empty_dynamic_scope: bool,
+    ) -> dict[str, Any]:
         action = execution.action
         endpoint = str(execution.summary.get("endpoint") or "")
         binding = execution.summary.get("request_body")
@@ -530,6 +559,16 @@ class WeexTradeRestAdapter:
                 endpoint=endpoint,
                 request_binding=binding,
                 payload=payload,
+                allow_empty_dynamic_scope=(
+                    allow_empty_dynamic_scope
+                    and (
+                        action == "cancel_scope"
+                        or (
+                            action == "close_positions"
+                            and "positionId" not in binding
+                        )
+                    )
+                ),
             )
             if action == "position_margin":
                 assert margin_before is not None
@@ -571,11 +610,22 @@ class WeexTradeRestAdapter:
                 message="WEEX mutation result is unknown after submission.",
                 details=_merge_safe_details(mutation_details, **safe_details),
             ) from exc
-        result["_outcome"] = _accepted_mutation_outcome(
-            action=action,
-            result=result,
-            request_binding=binding,
-        )
+        if (
+            allow_empty_dynamic_scope
+            and action in {"cancel_scope", "close_positions"}
+            and result.get("items") == []
+        ):
+            result["_outcome"] = mutation_outcome(
+                outcome_class="accepted",
+                write_attempted=True,
+                action=action,
+            )
+        else:
+            result["_outcome"] = _accepted_mutation_outcome(
+                action=action,
+                result=result,
+                request_binding=binding,
+            )
         return result
 
     def _preview_batch_order(
@@ -2038,7 +2088,13 @@ class WeexFuturesTradeRestAdapter(WeexTradeRestAdapter):
     def preview_mutation(self, **_: Any) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
 
+    def _preview_direct_close_positions(self, **_: Any) -> dict[str, Any]:
+        raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
+
     def confirm_mutation(self, **_: Any) -> dict[str, Any]:
+        raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
+
+    def _confirm_direct_mutation(self, **_: Any) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
 
 
@@ -3243,6 +3299,7 @@ def _normalize_mutation_result(
     endpoint: str,
     request_binding: dict[str, Any],
     payload: Any,
+    allow_empty_dynamic_scope: bool = False,
 ) -> dict[str, Any]:
     if action in {"batch_order", "batch_cancel"}:
         container = "orderList" if market == "spot" else None
@@ -3309,6 +3366,13 @@ def _normalize_mutation_result(
 
     if action == "cancel_scope":
         raw_items = _extract_result_items(payload)
+        if not raw_items and allow_empty_dynamic_scope:
+            return _aggregate_items(
+                action=action,
+                endpoint=endpoint,
+                items=[],
+                raw=payload,
+            )
         normalized = []
         for item in raw_items:
             success = item.get("success") is True if market == "futures" else (
@@ -3355,6 +3419,13 @@ def _normalize_mutation_result(
 
     if action == "close_positions":
         raw_items = _extract_result_items(payload)
+        if not raw_items and allow_empty_dynamic_scope:
+            return _aggregate_items(
+                action=action,
+                endpoint=endpoint,
+                items=[],
+                raw=payload,
+            )
         if not raw_items:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX closePositions returned no result.", payload=payload)
         requested_position_id = _optional_str(request_binding.get("positionId"))

@@ -49,8 +49,10 @@ class LocalRuntimeTests(unittest.TestCase):
             7,
         )
 
-        credential = tools["account_get_balance"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual([variant["properties"]["type"]["const"] for variant in credential["oneOf"]], ["credential_ref"])
+        self.assertNotIn(
+            "credential",
+            tools["account_get_balance"]["inputSchema"]["properties"],
+        )
 
         discovered = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "local-discover", "method": "server/discover", "params": {}}
@@ -64,10 +66,13 @@ class LocalRuntimeTests(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": "local-disabled-trade",
                 "method": "tools/call",
-                "params": {"name": "trade_preview_order", "arguments": {}},
+                "params": {"name": "trade_place_order", "arguments": {}},
             }
         )
-        self.assertEqual(disabled_trade["result"]["structuredContent"]["error"]["code"], "unauthorized")
+        self.assertEqual(
+            disabled_trade["result"]["structuredContent"]["error"]["code"],
+            "unauthorized",
+        )
 
         for name in (
             "broker_oauth_generate_authorization_url",
@@ -129,15 +134,15 @@ class LocalRuntimeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "local-trade-list", "method": "tools/list", "params": {}}
         )
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        self.assertEqual(len(names), 57)
-        self.assertEqual(sum(name.startswith("trade_") for name in names), 26)
+        self.assertEqual(len(names), 45)
+        self.assertEqual(sum(name.startswith("trade_") for name in names), 14)
         self.assertFalse(any(name.startswith("broker_oauth_") for name in names))
         self.assertEqual(sum(name.startswith("partner_") for name in names), 7)
 
         discovered = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "local-trade-discover", "method": "server/discover", "params": {}}
         )
-        self.assertIn("preview/confirm trading", discovered["result"]["instructions"])
+        self.assertIn("grant-authorized direct trading", discovered["result"]["instructions"])
         self.assertIn("read-only Partner queries", discovered["result"]["instructions"])
         self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
 
@@ -168,10 +173,9 @@ class LocalRuntimeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "partner-list", "method": "tools/list", "params": {}}
         )
         tools = {tool["name"]: tool for tool in listed["result"]["tools"]}
-        credential = tools["partner_verify_referrals"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual(
-            [variant["properties"]["type"]["const"] for variant in credential["oneOf"]],
-            ["credential_ref"],
+        self.assertNotIn(
+            "credential",
+            tools["partner_verify_referrals"]["inputSchema"]["properties"],
         )
         response = service.handle_jsonrpc(
             {
@@ -181,7 +185,6 @@ class LocalRuntimeTests(unittest.TestCase):
                 "params": {
                     "name": "partner_verify_referrals",
                     "arguments": {
-                        "credential": {"type": "credential_ref", "key_id": "key", "ref": "ref"},
                         "user_ids": ["1"],
                     },
                 },

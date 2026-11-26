@@ -300,7 +300,7 @@ class PreparedMutationTests(unittest.TestCase):
                     )
                 self.assertEqual(adapter.calls, [])
 
-    def test_service_prepare_is_python_only_and_not_registered_as_tool(self) -> None:
+    def test_service_prepare_remains_host_private_when_direct_tool_is_registered(self) -> None:
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.secret_provider import ResolvedWeexCredential
@@ -408,7 +408,8 @@ class PreparedMutationTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "list", "method": "tools/list", "params": {}}
         )
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        self.assertNotIn("trade_place_order", names)
+        self.assertIn("trade_place_order", names)
+        self.assertNotIn("prepare_mutation", names)
 
 
 class RealAdapterPrepareTests(unittest.TestCase):

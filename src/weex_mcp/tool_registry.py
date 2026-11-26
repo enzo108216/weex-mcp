@@ -133,32 +133,20 @@ _TOOL_TITLES = {
     "partner_verify_referrals": "Verify referrals",
     "partner_get_referral_assets": "Get referral assets",
     "partner_get_referral_deal_data": "Get referral deal data",
-    "trade_preview_order": "Preview order",
-    "trade_confirm_order": "Confirm order",
-    "trade_preview_cancel_order": "Preview order cancellation",
-    "trade_confirm_cancel_order": "Confirm order cancellation",
-    "trade_preview_leverage": "Preview leverage update",
-    "trade_confirm_leverage": "Confirm leverage update",
-    "trade_preview_margin_mode": "Preview margin mode update",
-    "trade_confirm_margin_mode": "Confirm margin mode update",
-    "trade_preview_batch_order": "Preview batch order",
-    "trade_confirm_batch_order": "Confirm batch order",
-    "trade_preview_batch_cancel": "Preview batch cancellation",
-    "trade_confirm_batch_cancel": "Confirm batch cancellation",
-    "trade_preview_cancel_scope": "Preview scoped cancellation",
-    "trade_confirm_cancel_scope": "Confirm scoped cancellation",
-    "trade_preview_conditional_order": "Preview conditional order",
-    "trade_confirm_conditional_order": "Confirm conditional order",
-    "trade_preview_conditional_cancel": "Preview conditional cancellation",
-    "trade_confirm_conditional_cancel": "Confirm conditional cancellation",
-    "trade_preview_tp_sl": "Preview standalone TP/SL mutation",
-    "trade_confirm_tp_sl": "Confirm standalone TP/SL mutation",
-    "trade_preview_close_positions": "Preview position close",
-    "trade_confirm_close_positions": "Confirm position close",
-    "trade_preview_position_margin": "Preview position margin adjustment",
-    "trade_confirm_position_margin": "Confirm position margin adjustment",
-    "trade_preview_auto_append_margin": "Preview auto-append margin update",
-    "trade_confirm_auto_append_margin": "Confirm auto-append margin update",
+    "trade_place_order": "Place order",
+    "trade_cancel_order": "Cancel order",
+    "trade_update_leverage": "Update leverage",
+    "trade_set_margin_mode": "Set margin mode",
+    "trade_place_batch_orders": "Place batch orders",
+    "trade_cancel_batch_orders": "Cancel batch orders",
+    "trade_cancel_open_orders": "Cancel open orders",
+    "trade_place_conditional_order": "Place conditional order",
+    "trade_cancel_conditional_order": "Cancel conditional order",
+    "trade_place_tp_sl": "Place take-profit or stop-loss",
+    "trade_modify_tp_sl": "Modify take-profit or stop-loss",
+    "trade_close_positions": "Close positions",
+    "trade_adjust_position_margin": "Adjust position margin",
+    "trade_set_auto_append_margin": "Set auto-append margin",
 }
 
 
@@ -206,6 +194,7 @@ _FIELD_DESCRIPTIONS = {
     "side": "Order side: BUY or SELL.",
     "order_type": "Order type: MARKET or LIMIT.",
     "quantity": "Positive order quantity as a decimal string.",
+    "quantity_mode": "Quantity selection mode: exact or full_position.",
     "price": "Positive limit price as a decimal string.",
     "position_side": "Futures position side: LONG or SHORT; maps to WEEX positionSide.",
     "time_in_force": "Limit order execution policy supported by the selected market.",
@@ -271,11 +260,11 @@ def _add_field_descriptions(schema: dict[str, Any]) -> None:
 
 
 def _default_annotations(*, module: str, name: str) -> dict[str, bool]:
-    is_confirmation = name.startswith("trade_confirm_")
+    del module, name
     return {
-        "readOnlyHint": not is_confirmation,
-        "destructiveHint": is_confirmation,
-        "idempotentHint": not is_confirmation,
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
         "openWorldHint": True,
     }
 
@@ -366,6 +355,364 @@ def _projection_values(
     if unknown:
         raise ValueError(f"{field} contains unsupported values: {', '.join(unknown)}.")
     return selected
+
+
+def _direct_object_schema(properties: dict[str, Any], *, required: list[str] | None=None, **keywords: Any) -> dict[str, Any]:
+    schema: dict[str, Any] = {'type': 'object', 'additionalProperties': False, 'properties': properties}
+    if required:
+        schema['required'] = required
+    schema.update(keywords)
+    return schema
+
+def _direct_canonical_id_schema() -> dict[str, Any]:
+    return {'type': 'string', 'pattern': '^(0|[1-9][0-9]*)$'}
+
+def _direct_nonempty_string_schema() -> dict[str, Any]:
+    return {'type': 'string', 'minLength': 1}
+
+def _direct_decimal_schema(*, positive: bool=False) -> dict[str, Any]:
+    pattern = '^(?:0\\.[0-9]*[1-9]|[1-9][0-9]*(?:\\.[0-9]*[1-9])?)$' if positive else '^(?:0|[1-9][0-9]*(?:\\.[0-9]*[1-9])?|0\\.[0-9]*[1-9])$'
+    return {'type': 'string', 'pattern': pattern}
+
+def _direct_compatibility_schema() -> dict[str, Any]:
+    return _direct_object_schema({'exchange_code': {'type': 'string', 'maxLength': 256}, 'exchange_message': {'type': 'string', 'maxLength': 1024}, 'request_time': {'type': 'integer', 'minimum': 0}, 'transact_time': {'type': 'integer', 'minimum': 0}, 'upstream_error_code': {'type': 'string', 'maxLength': 256}, 'upstream_error_message': {'type': 'string', 'maxLength': 1024}})
+
+def _direct_error_schema() -> dict[str, Any]:
+    return _direct_object_schema({'code': {'type': 'string', 'minLength': 1, 'maxLength': 256}, 'message': {'type': 'string', 'minLength': 1, 'maxLength': 1024}, 'category': {'type': 'string', 'enum': ['validation', 'authorization', 'stale_precondition', 'upstream_rejection', 'transport', 'schema', 'internal']}, 'retryable': {'type': 'boolean'}}, required=['code', 'message', 'category', 'retryable'])
+
+def _direct_warning_schema() -> dict[str, Any]:
+    return _direct_object_schema({'code': {'const': 'internal_projection_error'}, 'message': {'const': 'Accepted, but the full result projection was unavailable.'}}, required=['code', 'message'])
+
+def _direct_request_identity_schema(*, required: list[str] | None=None) -> dict[str, Any]:
+    return _direct_object_schema({'client_order_id': _direct_nonempty_string_schema(), 'order_id': _direct_canonical_id_schema(), 'client_algo_id': _direct_nonempty_string_schema(), 'position_id': _direct_canonical_id_schema(), 'symbol': _direct_nonempty_string_schema(), 'scope': {'type': 'string', 'enum': ['position', 'symbol', 'all']}, 'order_kind': {'type': 'string', 'enum': ['normal', 'conditional']}}, required=required)
+
+def _direct_outcome_schema() -> dict[str, Any]:
+    branches = [('invocation_rejected', False, 'unchanged'), ('not_sent', False, 'not_sent_terminal'), ('definitive_rejection', True, 'definitive_rejection'), ('accepted', True, 'accepted'), ('unknown', True, 'review_required'), ('partial', True, 'review_required')]
+    return {'oneOf': [_direct_object_schema({'class': {'const': outcome_class}, 'write_attempted': {'const': write_attempted}, 'grant_disposition': {'const': disposition}}, required=['class', 'write_attempted', 'grant_disposition']) for outcome_class, write_attempted, disposition in branches]}
+
+def _direct_reconciliation_schema() -> dict[str, Any]:
+    safe_state_properties = {'market': {'type': 'string', 'enum': ['spot', 'futures']}, 'trading_mode': {'type': 'string', 'enum': ['live', 'demo']}, 'symbol': _direct_nonempty_string_schema(), 'order_id': _direct_canonical_id_schema(), 'client_order_id': _direct_nonempty_string_schema(), 'client_algo_id': _direct_nonempty_string_schema(), 'position_id': _direct_canonical_id_schema(), 'scope': {'type': 'string', 'enum': ['position', 'symbol', 'all']}, 'order_kind': {'type': 'string', 'enum': ['normal', 'conditional']}, 'status': _direct_nonempty_string_schema(), 'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'plan_type': {'type': 'string', 'enum': ['TAKE_PROFIT', 'STOP_LOSS']}, 'quantity_mode': {'type': 'string', 'enum': ['exact', 'full_position']}, 'enabled': {'type': 'boolean'}, 'amount': _direct_decimal_schema(positive=True), 'trigger_price': _direct_decimal_schema(positive=True), 'target': _direct_object_schema({'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'separated_type': {'type': 'string', 'enum': ['COMBINED', 'SEPARATED']}, 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'leverage': _direct_decimal_schema(positive=True), 'cross_leverage': _direct_decimal_schema(positive=True), 'isolated_long_leverage': _direct_decimal_schema(positive=True), 'isolated_short_leverage': _direct_decimal_schema(positive=True), 'enabled': {'type': 'boolean'}})}
+    selector = _direct_object_schema({'market': {'type': 'string', 'enum': ['spot', 'futures']}, 'scope': {'type': 'string', 'enum': ['position', 'symbol', 'all']}, 'order_kind': {'type': 'string', 'enum': ['normal', 'conditional']}, 'symbol': _direct_nonempty_string_schema(), 'order_id': _direct_canonical_id_schema(), 'client_order_id': _direct_nonempty_string_schema(), 'client_algo_id': _direct_nonempty_string_schema(), 'position_id': _direct_canonical_id_schema(), 'adjustment': {'type': 'string', 'enum': ['increase', 'decrease']}, 'amount': _direct_decimal_schema(positive=True)})
+    query = _direct_object_schema({'strategy': {'type': 'string', 'enum': ['query_exact_identity', 'query_state']}, 'read_tool': _direct_nonempty_string_schema(), 'arguments': _direct_object_schema(dict(safe_state_properties)), 'expected': _direct_object_schema(dict(safe_state_properties)), 'identity': {'$ref': '#/schema_components/request_identity'}, 'completeness': {'type': 'string', 'enum': ['deterministic', 'state_based', 'partial']}}, required=['strategy', 'read_tool', 'arguments', 'expected', 'identity', 'completeness'])
+    manual = _direct_object_schema({'strategy': {'const': 'manual_review'}, 'reason': {'type': 'string', 'enum': ['dynamic_execution_set', 'concurrent_delta_causality', 'missing_unique_operation_identity', 'partial_unknown_items', 'post_send_state_ambiguous']}, 'selector': selector, 'identity': {'$ref': '#/schema_components/request_identity'}, 'completeness': {'const': 'unprovable'}}, required=['strategy', 'reason', 'selector', 'identity', 'completeness'])
+    per_item = _direct_object_schema({'strategy': {'const': 'per_item'}, 'completeness': {'const': 'partial'}, 'items': {'type': 'array', 'minItems': 1, 'items': _direct_object_schema({'index': {'type': 'integer', 'minimum': 0}, 'identity': {'$ref': '#/schema_components/request_identity'}, 'reconciliation': {'oneOf': [{'$ref': '#/schema_components/reconciliation/$defs/query'}, {'$ref': '#/schema_components/reconciliation/$defs/manual'}]}}, required=['index', 'identity', 'reconciliation'])}}, required=['strategy', 'completeness', 'items'])
+    return {'$defs': {'query': query, 'manual': manual, 'per_item': per_item}, 'oneOf': [{'$ref': '#/schema_components/reconciliation/$defs/query'}, {'$ref': '#/schema_components/reconciliation/$defs/manual'}, {'$ref': '#/schema_components/reconciliation/$defs/per_item'}]}
+
+def _direct_batch_item_schema() -> dict[str, Any]:
+    item_outcome = _direct_object_schema({'class': {'type': 'string', 'enum': ['accepted', 'definitive_rejection', 'unknown']}, 'write_attempted': {'const': True}}, required=['class', 'write_attempted'])
+    schema = _direct_object_schema({'index': {'type': 'integer', 'minimum': 0}, 'request_identity': {'$ref': '#/schema_components/request_identity'}, 'outcome': item_outcome, 'status': {'type': 'string', 'enum': ['accepted', 'accepted_noop', 'definitive_rejection', 'unknown']}, 'upstream_order_id': _direct_canonical_id_schema(), 'final_order_status': _direct_nonempty_string_schema(), 'error': _direct_error_schema(), 'reconciliation': {'$ref': '#/schema_components/reconciliation'}, 'compatibility': _direct_compatibility_schema()}, required=['index', 'request_identity', 'outcome', 'status'])
+    schema['oneOf'] = [{'properties': {'outcome': {'properties': {'class': {'const': 'accepted'}}}, 'status': {'enum': ['accepted', 'accepted_noop']}}, **_direct_forbidden_properties('error')}, {'properties': {'outcome': {'properties': {'class': {'const': 'definitive_rejection'}}}, 'status': {'const': 'definitive_rejection'}, 'error': {'properties': {'retryable': {'const': False}}, 'required': ['retryable']}}, 'required': ['error']}, {'properties': {'outcome': {'properties': {'class': {'const': 'unknown'}}}, 'status': {'const': 'unknown'}, 'error': {'properties': {'retryable': {'const': False}}, 'required': ['retryable']}}, 'required': ['error', 'reconciliation']}]
+    return schema
+
+def _direct_forbidden_properties(*names: str) -> dict[str, Any]:
+    return {'not': {'anyOf': [{'required': [name]} for name in names]}}
+
+def _direct_market_mode_properties(*, markets: list[str], modes: list[str]) -> dict[str, Any]:
+    return {'market': {'type': 'string', 'enum': markets}, 'trading_mode': {'type': 'string', 'enum': modes}}
+
+def _direct_place_order_fields(*, include_market_mode: bool) -> dict[str, Any]:
+    properties: dict[str, Any] = {'symbol': _direct_nonempty_string_schema(), 'side': {'type': 'string', 'enum': ['BUY', 'SELL']}, 'order_type': {'type': 'string', 'enum': ['MARKET', 'LIMIT']}, 'quantity': _direct_decimal_schema(positive=True), 'client_order_id': _direct_nonempty_string_schema(), 'price': _direct_decimal_schema(positive=True), 'time_in_force': {'type': 'string', 'enum': ['GTC', 'IOC', 'FOK', 'POST_ONLY']}, 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'tp_trigger_price': _direct_decimal_schema(positive=True), 'sl_trigger_price': _direct_decimal_schema(positive=True), 'tp_working_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}, 'sl_working_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}}
+    if include_market_mode:
+        properties = {**_direct_market_mode_properties(markets=['spot', 'futures'], modes=['live', 'demo']), **properties}
+    return properties
+
+def _direct_place_order_leg_schema(market: str) -> dict[str, Any]:
+    properties = _direct_place_order_fields(include_market_mode=False)
+    required = ['symbol', 'side', 'order_type', 'quantity', 'client_order_id']
+    market_rules: list[dict[str, Any]] = []
+    if market == 'spot':
+        properties['time_in_force'] = {'type': 'string', 'enum': ['GTC', 'IOC', 'FOK']}
+        market_rules.append(_direct_forbidden_properties('position_side', 'tp_trigger_price', 'sl_trigger_price', 'tp_working_type', 'sl_working_type'))
+    else:
+        required.append('position_side')
+    order_type_rule = {'oneOf': [{'properties': {'order_type': {'const': 'MARKET'}}, 'required': ['order_type'], **_direct_forbidden_properties('price', 'time_in_force')}, {'properties': {'order_type': {'const': 'LIMIT'}}, 'required': ['order_type', 'price', 'time_in_force']}]}
+    working_type_rules = [{'if': {'required': [working_type]}, 'then': {'required': [trigger]}} for working_type, trigger in (('tp_working_type', 'tp_trigger_price'), ('sl_working_type', 'sl_trigger_price'))]
+    return _direct_object_schema(properties, required=required, allOf=[*market_rules, order_type_rule, *working_type_rules])
+
+def _direct_input_schema(tool_name: str) -> dict[str, Any]:
+    if tool_name == 'trade_place_order':
+        properties = _direct_place_order_fields(include_market_mode=True)
+        return _direct_object_schema(properties, required=['market', 'trading_mode', 'symbol', 'side', 'order_type', 'quantity', 'client_order_id'], allOf=[{'if': {'properties': {'market': {'const': 'spot'}}, 'required': ['market']}, 'then': {'properties': {'trading_mode': {'const': 'live'}, 'time_in_force': {'type': 'string', 'enum': ['GTC', 'IOC', 'FOK']}}, **_direct_forbidden_properties('position_side', 'tp_trigger_price', 'sl_trigger_price', 'tp_working_type', 'sl_working_type')}}, {'if': {'properties': {'market': {'const': 'futures'}}, 'required': ['market']}, 'then': {'required': ['position_side']}}, {'oneOf': [{'properties': {'order_type': {'const': 'MARKET'}}, 'required': ['order_type'], **_direct_forbidden_properties('price', 'time_in_force')}, {'properties': {'order_type': {'const': 'LIMIT'}}, 'required': ['order_type', 'price', 'time_in_force']}]}, {'if': {'required': ['tp_working_type']}, 'then': {'required': ['tp_trigger_price']}}, {'if': {'required': ['sl_working_type']}, 'then': {'required': ['sl_trigger_price']}}])
+    if tool_name == 'trade_cancel_order':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['spot', 'futures'], modes=['live']), 'order_id': _direct_canonical_id_schema(), 'client_order_id': _direct_nonempty_string_schema()}, required=['market', 'trading_mode'], oneOf=[{'required': ['order_id'], **_direct_forbidden_properties('client_order_id')}, {'required': ['client_order_id'], **_direct_forbidden_properties('order_id')}])
+    if tool_name == 'trade_update_leverage':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'symbol': _direct_nonempty_string_schema(), 'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'leverage': _direct_decimal_schema(positive=True), 'cross_leverage': _direct_decimal_schema(positive=True), 'isolated_long_leverage': _direct_decimal_schema(positive=True), 'isolated_short_leverage': _direct_decimal_schema(positive=True)}, required=['market', 'trading_mode', 'symbol'], oneOf=[{'properties': {'margin_mode': {'const': 'CROSS'}}, 'required': ['margin_mode', 'leverage'], **_direct_forbidden_properties('position_side', 'cross_leverage', 'isolated_long_leverage', 'isolated_short_leverage')}, {'properties': {'margin_mode': {'const': 'ISOLATED'}}, 'required': ['margin_mode', 'position_side', 'leverage'], **_direct_forbidden_properties('cross_leverage', 'isolated_long_leverage', 'isolated_short_leverage')}, {'anyOf': [{'required': ['cross_leverage']}, {'required': ['isolated_long_leverage']}, {'required': ['isolated_short_leverage']}], **_direct_forbidden_properties('position_side', 'leverage')}])
+    if tool_name == 'trade_set_margin_mode':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'symbol': _direct_nonempty_string_schema(), 'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'separated_type': {'type': 'string', 'enum': ['COMBINED', 'SEPARATED']}}, required=['market', 'trading_mode', 'symbol', 'margin_mode'])
+    if tool_name == 'trade_place_batch_orders':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['spot', 'futures'], modes=['live']), 'orders': {'type': 'array', 'minItems': 1, 'items': {'type': 'object'}}}, required=['market', 'trading_mode', 'orders'], allOf=[{'if': {'properties': {'market': {'const': 'spot'}}, 'required': ['market']}, 'then': {'properties': {'orders': {'type': 'array', 'minItems': 1, 'maxItems': 10, 'items': _direct_place_order_leg_schema('spot')}}}}, {'if': {'properties': {'market': {'const': 'futures'}}, 'required': ['market']}, 'then': {'properties': {'orders': {'type': 'array', 'minItems': 1, 'maxItems': 5, 'items': _direct_place_order_leg_schema('futures')}}}}])
+    if tool_name == 'trade_cancel_batch_orders':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['spot', 'futures'], modes=['live']), 'order_ids': {'type': 'array', 'minItems': 1, 'maxItems': 10, 'uniqueItems': True, 'items': _direct_canonical_id_schema()}, 'client_order_ids': {'type': 'array', 'minItems': 1, 'maxItems': 10, 'uniqueItems': True, 'items': _direct_nonempty_string_schema()}}, required=['market', 'trading_mode'], oneOf=[{'required': ['order_ids'], **_direct_forbidden_properties('client_order_ids')}, {'required': ['client_order_ids'], **_direct_forbidden_properties('order_ids')}])
+    if tool_name == 'trade_cancel_open_orders':
+        properties = {**_direct_market_mode_properties(markets=['spot', 'futures'], modes=['live']), 'order_kind': {'type': 'string', 'enum': ['normal', 'conditional']}, 'scope': {'type': 'string', 'enum': ['symbol', 'all']}, 'symbol': _direct_nonempty_string_schema()}
+        return _direct_object_schema(properties, required=['market', 'trading_mode', 'order_kind', 'scope'], oneOf=[{'properties': {'market': {'const': 'spot'}, 'order_kind': {'const': 'normal'}, 'scope': {'const': 'symbol'}}, 'required': ['symbol']}, {'properties': {'market': {'const': 'futures'}, 'scope': {'const': 'symbol'}}, 'required': ['symbol']}, {'properties': {'market': {'const': 'futures'}, 'scope': {'const': 'all'}}, **_direct_forbidden_properties('symbol')}])
+    if tool_name == 'trade_place_conditional_order':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'symbol': _direct_nonempty_string_schema(), 'side': {'type': 'string', 'enum': ['BUY', 'SELL']}, 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'conditional_type': {'type': 'string', 'enum': ['STOP', 'TAKE_PROFIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET']}, 'quantity': _direct_decimal_schema(positive=True), 'trigger_price': _direct_decimal_schema(positive=True), 'client_algo_id': _direct_nonempty_string_schema(), 'price': _direct_decimal_schema(positive=True), 'preset_take_profit_price': _direct_decimal_schema(positive=True), 'preset_stop_loss_price': _direct_decimal_schema(positive=True), 'tp_working_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}, 'sl_working_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}}, required=['market', 'trading_mode', 'symbol', 'side', 'position_side', 'conditional_type', 'quantity', 'trigger_price', 'client_algo_id'], allOf=[{'if': {'properties': {'conditional_type': {'enum': ['STOP', 'TAKE_PROFIT']}}}, 'then': {'required': ['price']}, 'else': _direct_forbidden_properties('price')}, {'if': {'required': ['tp_working_type']}, 'then': {'required': ['preset_take_profit_price']}}, {'if': {'required': ['sl_working_type']}, 'then': {'required': ['preset_stop_loss_price']}}])
+    if tool_name == 'trade_cancel_conditional_order':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'order_id': _direct_canonical_id_schema()}, required=['market', 'trading_mode', 'order_id'])
+    if tool_name == 'trade_place_tp_sl':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'symbol': _direct_nonempty_string_schema(), 'client_algo_id': _direct_nonempty_string_schema(), 'plan_type': {'type': 'string', 'enum': ['TAKE_PROFIT', 'STOP_LOSS']}, 'trigger_price': _direct_decimal_schema(positive=True), 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'quantity_mode': {'type': 'string', 'enum': ['exact', 'full_position']}, 'quantity': _direct_decimal_schema(positive=True), 'execute_price': _direct_decimal_schema(), 'trigger_price_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}}, required=['market', 'trading_mode', 'symbol', 'client_algo_id', 'plan_type', 'trigger_price', 'position_side', 'quantity_mode'], oneOf=[{'properties': {'quantity_mode': {'const': 'exact'}}, 'required': ['quantity']}, {'properties': {'quantity_mode': {'const': 'full_position'}, 'execute_price': {'const': '0'}}, **_direct_forbidden_properties('quantity')}])
+    if tool_name == 'trade_modify_tp_sl':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'order_id': _direct_canonical_id_schema(), 'trigger_price': _direct_decimal_schema(positive=True), 'execute_price': _direct_decimal_schema(), 'trigger_price_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}}, required=['market', 'trading_mode', 'order_id', 'trigger_price'])
+    if tool_name == 'trade_close_positions':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'scope': {'type': 'string', 'enum': ['position', 'symbol', 'all']}, 'position_id': _direct_canonical_id_schema(), 'symbol': _direct_nonempty_string_schema()}, required=['market', 'trading_mode', 'scope'], oneOf=[{'properties': {'scope': {'const': 'position'}}, 'required': ['position_id']}, {'properties': {'scope': {'const': 'symbol'}}, 'required': ['symbol'], **_direct_forbidden_properties('position_id')}, {'properties': {'scope': {'const': 'all'}}, **_direct_forbidden_properties('position_id', 'symbol')}])
+    if tool_name == 'trade_adjust_position_margin':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'isolated_position_id': _direct_canonical_id_schema(), 'amount': _direct_decimal_schema(positive=True), 'adjustment': {'type': 'string', 'enum': ['increase', 'decrease']}}, required=['market', 'trading_mode', 'isolated_position_id', 'amount', 'adjustment'])
+    if tool_name == 'trade_set_auto_append_margin':
+        return _direct_object_schema({**_direct_market_mode_properties(markets=['futures'], modes=['live']), 'position_id': _direct_canonical_id_schema(), 'enabled': {'type': 'boolean'}}, required=['market', 'trading_mode', 'position_id', 'enabled'])
+    raise ValueError(f'unknown Direct tool: {tool_name}')
+
+def _direct_tool_reconciliation_schema(tool_name: str) -> dict[str, Any]:
+    fields = {'market': {'type': 'string', 'enum': ['spot', 'futures']}, 'trading_mode': {'type': 'string', 'enum': ['live', 'demo']}, 'symbol': _direct_nonempty_string_schema(), 'order_id': _direct_canonical_id_schema(), 'client_order_id': _direct_nonempty_string_schema(), 'client_algo_id': _direct_nonempty_string_schema(), 'position_id': _direct_canonical_id_schema(), 'scope': {'type': 'string', 'enum': ['position', 'symbol', 'all']}, 'order_kind': {'type': 'string', 'enum': ['normal', 'conditional']}, 'status': _direct_nonempty_string_schema(), 'trigger_price': _direct_decimal_schema(positive=True), 'enabled': {'type': 'boolean'}, 'adjustment': {'type': 'string', 'enum': ['increase', 'decrease']}, 'amount': _direct_decimal_schema(positive=True)}
+
+    def exact_id_schema() -> dict[str, Any]:
+        schema = _direct_object_schema({'order_id': fields['order_id'], 'client_order_id': fields['client_order_id']})
+        schema['oneOf'] = [{'required': ['order_id'], **_direct_forbidden_properties('client_order_id')}, {'required': ['client_order_id'], **_direct_forbidden_properties('order_id')}]
+        return schema
+
+    def closed(names: list[str], required: list[str]) -> dict[str, Any]:
+        return _direct_object_schema({name: fields[name] for name in names}, required=required)
+
+    def identity(*names: str) -> dict[str, Any]:
+        return _direct_object_schema({name: fields[name] for name in names}, required=list(names))
+
+    def query(strategy: str, read_tool: str, completeness: str, arguments: dict[str, Any], expected: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any]:
+        return {'allOf': [{'$ref': '#/schema_components/reconciliation/$defs/query'}, {'properties': {'strategy': {'const': strategy}, 'read_tool': {'const': read_tool}, 'completeness': {'const': completeness}, 'arguments': arguments, 'expected': expected, 'identity': identity}}]}
+
+    def manual(reasons: list[str], selector: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any]:
+        return {'allOf': [{'$ref': '#/schema_components/reconciliation/$defs/manual'}, {'properties': {'reason': {'enum': reasons}, 'selector': selector, 'identity': identity}}]}
+    place_query = query('query_exact_identity', 'account_get_orders', 'deterministic', closed(['market', 'trading_mode', 'symbol', 'client_order_id'], ['market', 'trading_mode', 'symbol', 'client_order_id']), closed(['symbol', 'client_order_id'], ['symbol', 'client_order_id']), identity('client_order_id'))
+    cancel_identity = exact_id_schema()
+    cancel_query = query('query_exact_identity', 'account_get_orders', 'state_based', _direct_object_schema({'market': fields['market'], 'trading_mode': fields['trading_mode'], 'order_id': fields['order_id'], 'client_order_id': fields['client_order_id']}, required=['market', 'trading_mode'], oneOf=cancel_identity['oneOf']), _direct_object_schema({'order_id': fields['order_id'], 'client_order_id': fields['client_order_id'], 'status': fields['status']}, required=['status'], oneOf=cancel_identity['oneOf']), cancel_identity)
+
+    def per_item(identity: dict[str, Any], reconciliation: dict[str, Any]) -> dict[str, Any]:
+        return {'allOf': [{'$ref': '#/schema_components/reconciliation/$defs/per_item'}, {'properties': {'items': {'items': {'properties': {'identity': identity, 'reconciliation': reconciliation}}}}}]}
+    schemas = {'trade_place_order': place_query, 'trade_cancel_order': cancel_query, 'trade_update_leverage': query('query_state', 'account_get_symbol_config', 'partial', closed(['market', 'trading_mode', 'symbol'], ['market', 'trading_mode', 'symbol']), _direct_object_schema({'target': _direct_leverage_target_schema()}, required=['target']), identity('symbol')), 'trade_set_margin_mode': query('query_state', 'account_get_symbol_config', 'partial', closed(['market', 'trading_mode', 'symbol'], ['market', 'trading_mode', 'symbol']), _direct_object_schema({'target': _direct_margin_mode_target_schema()}, required=['target']), identity('symbol')), 'trade_place_batch_orders': per_item(identity('client_order_id'), place_query), 'trade_cancel_batch_orders': per_item(cancel_identity, cancel_query), 'trade_cancel_open_orders': manual(['dynamic_execution_set', 'post_send_state_ambiguous'], closed(['market', 'scope', 'order_kind', 'symbol'], ['market', 'scope', 'order_kind']), identity('scope', 'order_kind')), 'trade_place_conditional_order': query('query_exact_identity', 'account_get_conditional_orders', 'deterministic', closed(['market', 'trading_mode', 'symbol', 'client_algo_id'], ['market', 'trading_mode', 'symbol', 'client_algo_id']), closed(['symbol', 'client_algo_id'], ['symbol', 'client_algo_id']), identity('client_algo_id')), 'trade_cancel_conditional_order': query('query_exact_identity', 'account_get_conditional_orders', 'state_based', closed(['market', 'trading_mode', 'order_id'], ['market', 'trading_mode', 'order_id']), closed(['order_id', 'status'], ['order_id', 'status']), identity('order_id')), 'trade_place_tp_sl': per_item(identity('client_algo_id'), query('query_exact_identity', 'account_get_conditional_orders', 'deterministic', closed(['market', 'trading_mode', 'symbol', 'client_algo_id'], ['market', 'trading_mode', 'symbol', 'client_algo_id']), closed(['symbol', 'client_algo_id'], ['symbol', 'client_algo_id']), identity('client_algo_id'))), 'trade_modify_tp_sl': query('query_state', 'account_get_conditional_orders', 'state_based', closed(['market', 'trading_mode', 'order_id'], ['market', 'trading_mode', 'order_id']), closed(['order_id', 'trigger_price'], ['order_id', 'trigger_price']), identity('order_id')), 'trade_close_positions': {'oneOf': [query('query_state', 'account_get_positions', 'partial', closed(['market', 'trading_mode', 'scope', 'position_id', 'symbol'], ['market', 'trading_mode', 'scope', 'position_id']), closed(['position_id', 'status'], ['position_id', 'status']), identity('position_id')), manual(['dynamic_execution_set', 'post_send_state_ambiguous'], closed(['market', 'scope', 'symbol'], ['market', 'scope']), _direct_object_schema({'scope': fields['scope'], 'symbol': fields['symbol']}, required=['scope']))]}, 'trade_adjust_position_margin': manual(['concurrent_delta_causality', 'post_send_state_ambiguous'], closed(['market', 'position_id', 'adjustment', 'amount'], ['market', 'position_id', 'adjustment', 'amount']), identity('position_id')), 'trade_set_auto_append_margin': query('query_state', 'account_get_position', 'partial', closed(['market', 'trading_mode', 'position_id'], ['market', 'trading_mode', 'position_id']), closed(['position_id', 'enabled'], ['position_id', 'enabled']), identity('position_id'))}
+    return schemas[tool_name]
+
+def _direct_counts_schema() -> dict[str, Any]:
+    return _direct_object_schema({'accepted': {'type': 'integer', 'minimum': 0}, 'rejected': {'type': 'integer', 'minimum': 0}, 'unknown': {'type': 'integer', 'minimum': 0}}, required=['accepted', 'rejected', 'unknown'], **{'x-invariant': 'accepted + rejected + unknown equals the number of result items.'})
+
+def _direct_leverage_target_schema(*, observed: bool=False) -> dict[str, Any]:
+    properties: dict[str, Any] = {'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'position_side': {'type': 'string', 'enum': ['LONG', 'SHORT']}, 'leverage': _direct_decimal_schema(positive=True), 'cross_leverage': _direct_decimal_schema(positive=True), 'isolated_long_leverage': _direct_decimal_schema(positive=True), 'isolated_short_leverage': _direct_decimal_schema(positive=True)}
+    if observed:
+        properties['observed_at'] = {'type': 'integer', 'minimum': 0}
+    schema = _direct_object_schema(properties, required=['observed_at'] if observed else None, anyOf=[{'required': ['leverage']}, {'required': ['cross_leverage']}, {'required': ['isolated_long_leverage']}, {'required': ['isolated_short_leverage']}])
+    return schema
+
+def _direct_margin_mode_target_schema(*, observed: bool=False) -> dict[str, Any]:
+    properties: dict[str, Any] = {'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'separated_type': {'type': 'string', 'enum': ['COMBINED', 'SEPARATED']}}
+    required = ['margin_mode']
+    if observed:
+        properties['observed_at'] = {'type': 'integer', 'minimum': 0}
+        required.append('observed_at')
+    return _direct_object_schema(properties, required=required)
+
+def _direct_specialized_batch_item_schema(tool_name: str) -> dict[str, Any]:
+    if tool_name == 'trade_place_batch_orders':
+        identity = _direct_request_identity_schema(required=['client_order_id'])
+    elif tool_name == 'trade_cancel_batch_orders':
+        identity = _direct_request_identity_schema()
+        identity['oneOf'] = [{'required': ['order_id'], **_direct_forbidden_properties('client_order_id')}, {'required': ['client_order_id'], **_direct_forbidden_properties('order_id')}]
+    elif tool_name == 'trade_place_tp_sl':
+        identity = _direct_request_identity_schema(required=['client_algo_id'])
+    else:
+        identity = _direct_request_identity_schema()
+    return {'allOf': [{'$ref': '#/schema_components/batch_item'}, {'properties': {'request_identity': identity}, 'required': ['request_identity']}]}
+
+def _direct_result_schema(tool_name: str) -> dict[str, Any]:
+    status_values = ['accepted', 'accepted_noop'] if tool_name in {'trade_cancel_open_orders', 'trade_close_positions'} else ['accepted']
+    common = {'status': {'type': 'string', 'enum': status_values}, 'compatibility': _direct_compatibility_schema()}
+    if tool_name == 'trade_place_order':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['client_order_id']), 'symbol': _direct_nonempty_string_schema(), 'market': {'type': 'string', 'enum': ['spot', 'futures']}, 'upstream_order_id': _direct_canonical_id_schema()}, required=['request_identity', 'symbol', 'market'])
+    if tool_name == 'trade_cancel_order':
+        identity = _direct_request_identity_schema()
+        identity['oneOf'] = [{'required': ['order_id'], **_direct_forbidden_properties('client_order_id')}, {'required': ['client_order_id'], **_direct_forbidden_properties('order_id')}]
+        return _direct_object_schema({**common, 'request_identity': identity, 'market': {'type': 'string', 'enum': ['spot', 'futures']}, 'upstream_order_id': _direct_canonical_id_schema(), 'final_order_status': _direct_nonempty_string_schema()}, required=['request_identity', 'market'])
+    if tool_name == 'trade_update_leverage':
+        return _direct_object_schema({**common, 'symbol': _direct_nonempty_string_schema(), 'target': _direct_leverage_target_schema(), 'observed_after': _direct_leverage_target_schema(observed=True)}, required=['symbol', 'target'])
+    if tool_name == 'trade_set_margin_mode':
+        return _direct_object_schema({**common, 'symbol': _direct_nonempty_string_schema(), 'target': _direct_margin_mode_target_schema(), 'observed_after': _direct_margin_mode_target_schema(observed=True)}, required=['symbol', 'target'])
+    if tool_name in {'trade_place_batch_orders', 'trade_cancel_batch_orders'}:
+        return _direct_object_schema({**common, 'items': {'type': 'array', 'minItems': 1, 'items': _direct_specialized_batch_item_schema(tool_name)}, 'counts': _direct_counts_schema()}, required=['items', 'counts'])
+    if tool_name == 'trade_cancel_open_orders':
+        identity = _direct_request_identity_schema(required=['scope', 'order_kind'])
+        return _direct_object_schema({**common, 'request_identity': identity, 'scope': {'type': 'string', 'enum': ['symbol', 'all']}, 'order_kind': {'type': 'string', 'enum': ['normal', 'conditional']}, 'symbol': _direct_nonempty_string_schema(), 'noop': {'type': 'boolean'}, 'affected_count': {'type': 'integer', 'minimum': 0}, 'items': {'type': 'array', 'items': {'$ref': '#/schema_components/batch_item'}}}, required=['request_identity', 'scope', 'order_kind', 'noop'], allOf=[{'if': {'properties': {'scope': {'const': 'symbol'}}}, 'then': {'properties': {'request_identity': {'required': ['symbol']}}, 'required': ['symbol']}}, {'if': {'properties': {'status': {'const': 'accepted_noop'}}, 'required': ['status']}, 'then': {'properties': {'noop': {'const': True}, 'affected_count': {'const': 0}}, 'required': ['affected_count']}}])
+    if tool_name == 'trade_place_conditional_order':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['client_algo_id']), 'symbol': _direct_nonempty_string_schema(), 'upstream_order_id': _direct_canonical_id_schema()}, required=['request_identity', 'symbol'])
+    if tool_name == 'trade_cancel_conditional_order':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['order_id']), 'final_order_status': _direct_nonempty_string_schema()}, required=['request_identity'])
+    if tool_name == 'trade_place_tp_sl':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['client_algo_id']), 'symbol': _direct_nonempty_string_schema(), 'plan_type': {'type': 'string', 'enum': ['TAKE_PROFIT', 'STOP_LOSS']}, 'quantity_mode': {'type': 'string', 'enum': ['exact', 'full_position']}, 'quantity': _direct_decimal_schema(positive=True), 'upstream_order_id': _direct_canonical_id_schema(), 'items': {'type': 'array', 'minItems': 1, 'items': _direct_specialized_batch_item_schema(tool_name)}, 'counts': _direct_counts_schema()}, required=['request_identity', 'symbol', 'plan_type', 'quantity_mode', 'items', 'counts'])
+    if tool_name == 'trade_modify_tp_sl':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['order_id']), 'trigger_price': _direct_decimal_schema(positive=True), 'execute_price': _direct_decimal_schema(), 'trigger_price_type': {'type': 'string', 'enum': ['MARK_PRICE', 'CONTRACT_PRICE']}}, required=['request_identity', 'trigger_price'])
+    if tool_name == 'trade_close_positions':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['scope']), 'scope': {'type': 'string', 'enum': ['position', 'symbol', 'all']}, 'symbol': _direct_nonempty_string_schema(), 'noop': {'type': 'boolean'}, 'affected_count': {'type': 'integer', 'minimum': 0}, 'items': {'type': 'array', 'items': {'$ref': '#/schema_components/batch_item'}}}, required=['request_identity', 'scope', 'noop'], allOf=[{'if': {'properties': {'scope': {'const': 'position'}}}, 'then': {'properties': {'request_identity': {'required': ['position_id']}}}}, {'if': {'properties': {'scope': {'const': 'symbol'}}}, 'then': {'properties': {'request_identity': {'required': ['symbol']}}, 'required': ['symbol']}}, {'if': {'properties': {'status': {'const': 'accepted_noop'}}, 'required': ['status']}, 'then': {'properties': {'noop': {'const': True}, 'affected_count': {'const': 0}}, 'required': ['affected_count']}}])
+    if tool_name == 'trade_adjust_position_margin':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['position_id']), 'adjustment': {'type': 'string', 'enum': ['increase', 'decrease']}, 'amount': _direct_decimal_schema(positive=True), 'observed_after': _direct_object_schema({'margin': _direct_decimal_schema(), 'size': _direct_decimal_schema(), 'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'observed_at': {'type': 'integer', 'minimum': 0}}, required=['margin', 'size', 'margin_mode', 'observed_at'])}, required=['request_identity', 'adjustment', 'amount'])
+    if tool_name == 'trade_set_auto_append_margin':
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['position_id']), 'enabled': {'type': 'boolean'}, 'observed_after': _direct_object_schema({'enabled': {'type': 'boolean'}, 'size': _direct_decimal_schema(), 'margin_mode': {'type': 'string', 'enum': ['CROSS', 'ISOLATED']}, 'observed_at': {'type': 'integer', 'minimum': 0}}, required=['enabled', 'size', 'margin_mode', 'observed_at'])}, required=['request_identity', 'enabled'])
+    raise ValueError(f'unknown Direct tool: {tool_name}')
+
+def _direct_outcome_branch(outcome_class: str, *, ok: bool, required: list[str], forbidden: list[str], require_result_status: bool=False, forbid_result_status: bool=False, error_code: str | None=None) -> dict[str, Any]:
+    branch: dict[str, Any] = {'properties': {'ok': {'const': ok}, 'outcome': {'properties': {'class': {'const': outcome_class}}, 'required': ['class']}}, 'required': required}
+    if require_result_status:
+        branch['properties']['result'] = {'required': ['status']}
+    if forbid_result_status:
+        branch['properties']['result'] = {'not': {'required': ['status']}}
+    if 'error' in required or error_code is not None:
+        error_properties: dict[str, Any] = {'retryable': {'const': False}}
+        error_required = ['retryable']
+        if error_code is not None:
+            error_properties['code'] = {'const': error_code}
+            error_required.append('code')
+        branch['properties']['error'] = {'properties': error_properties, 'required': error_required}
+    if forbidden:
+        branch.update(_direct_forbidden_properties(*forbidden))
+    return branch
+
+def _direct_output_schema(tool_name: str) -> dict[str, Any]:
+    action = tool_name.removeprefix('trade_')
+    properties = {'ok': {'type': 'boolean'}, 'action': {'const': action}, 'outcome': {'$ref': '#/schema_components/outcome'}, 'result': _direct_result_schema(tool_name), 'error': _direct_error_schema(), 'reconciliation': _direct_tool_reconciliation_schema(tool_name), 'warning': _direct_warning_schema()}
+    return _direct_object_schema(properties, required=['ok', 'action', 'outcome'], oneOf=[_direct_outcome_branch('invocation_rejected', ok=False, required=['error'], forbidden=['result', 'reconciliation', 'warning']), _direct_outcome_branch('not_sent', ok=False, required=['error'], forbidden=['result', 'reconciliation', 'warning']), _direct_outcome_branch('definitive_rejection', ok=False, required=['error', 'result'] if tool_name in {'trade_place_batch_orders', 'trade_cancel_batch_orders', 'trade_place_tp_sl'} else ['error'], forbidden=['reconciliation', 'warning'], forbid_result_status=True), _direct_outcome_branch('accepted', ok=True, required=['result'], forbidden=['error', 'reconciliation'], require_result_status=True), _direct_outcome_branch('unknown', ok=False, required=['error', 'reconciliation'], forbidden=['warning'], forbid_result_status=True, error_code='write_outcome_unknown'), _direct_outcome_branch('partial', ok=False, required=['error', 'result', 'reconciliation'], forbidden=['warning'], forbid_result_status=True, error_code='partial_write')])
+
+
+_DIRECT_TOOL_NAMES = (
+    "trade_place_order",
+    "trade_cancel_order",
+    "trade_update_leverage",
+    "trade_set_margin_mode",
+    "trade_place_batch_orders",
+    "trade_cancel_batch_orders",
+    "trade_cancel_open_orders",
+    "trade_place_conditional_order",
+    "trade_cancel_conditional_order",
+    "trade_place_tp_sl",
+    "trade_modify_tp_sl",
+    "trade_close_positions",
+    "trade_adjust_position_margin",
+    "trade_set_auto_append_margin",
+)
+
+_DIRECT_TOOL_DESCRIPTIONS = {
+    "trade_place_order": "Place a Spot or Futures order.",
+    "trade_cancel_order": "Cancel one Spot or Futures order.",
+    "trade_update_leverage": "Update Futures leverage.",
+    "trade_set_margin_mode": "Set the Futures margin mode.",
+    "trade_place_batch_orders": "Place a batch of Spot or Futures orders.",
+    "trade_cancel_batch_orders": "Cancel a batch of Spot or Futures orders.",
+    "trade_cancel_open_orders": "Cancel open orders within an explicit scope.",
+    "trade_place_conditional_order": "Place a Futures conditional order.",
+    "trade_cancel_conditional_order": "Cancel a Futures conditional order.",
+    "trade_place_tp_sl": "Place a standalone Futures take-profit or stop-loss order.",
+    "trade_modify_tp_sl": "Modify a Futures take-profit or stop-loss order.",
+    "trade_close_positions": "Close Futures positions within an explicit scope.",
+    "trade_adjust_position_margin": "Adjust isolated Futures position margin.",
+    "trade_set_auto_append_margin": "Set isolated Futures auto-append margin.",
+}
+
+_DIRECT_SCHEMA_ROOT = {
+    "schema_components": {
+        "outcome": _direct_outcome_schema(),
+        "request_identity": _direct_request_identity_schema(),
+        "reconciliation": _direct_reconciliation_schema(),
+        "batch_item": _direct_batch_item_schema(),
+    }
+}
+
+
+def _resolve_direct_schema(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_resolve_direct_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    reference = value.get("$ref")
+    if isinstance(reference, str):
+        if set(value) != {"$ref"} or not reference.startswith("#/"):
+            raise ValueError("Direct tool schema contains an unsupported reference.")
+        target: Any = _DIRECT_SCHEMA_ROOT
+        for raw_part in reference[2:].split("/"):
+            part = raw_part.replace("~1", "/").replace("~0", "~")
+            if not isinstance(target, dict) or part not in target:
+                raise ValueError("Direct tool schema reference is unresolved.")
+            target = target[part]
+        return _resolve_direct_schema(deepcopy(target))
+    return {
+        key: _resolve_direct_schema(item)
+        for key, item in value.items()
+    }
+
+
+def _direct_tool_definitions() -> list[ToolDefinition]:
+    definitions: list[ToolDefinition] = []
+    annotations = {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+    for name in _DIRECT_TOOL_NAMES:
+        input_schema = _direct_input_schema(name)
+        output_schema = _resolve_direct_schema(_direct_output_schema(name))
+        _add_field_descriptions(input_schema)
+        _add_field_descriptions(output_schema)
+        _set_schema_field_description(
+            output_schema,
+            "status",
+            "Mutation result status: accepted, accepted_noop, definitive_rejection, or unknown.",
+        )
+        for schema in (input_schema, output_schema):
+            _set_schema_field_description(
+                schema,
+                "margin_mode",
+                "Futures margin mode: CROSS or ISOLATED.",
+            )
+        definitions.append(
+            ToolDefinition(
+                name=name,
+                module="trade",
+                permission="TRADE",
+                description=(
+                    f"{_DIRECT_TOOL_DESCRIPTIONS[name]} "
+                    "Requires host-provided execution authorization."
+                ),
+                input_schema=input_schema,
+                output_schema=output_schema,
+                annotations=dict(annotations),
+            )
+        )
+    return definitions
+
+
+def _set_schema_field_description(value: Any, field: str, description: str) -> None:
+    if isinstance(value, list):
+        for item in value:
+            _set_schema_field_description(item, field, description)
+        return
+    if not isinstance(value, dict):
+        return
+    properties = value.get("properties")
+    if isinstance(properties, dict) and isinstance(properties.get(field), dict):
+        properties[field]["description"] = description
+    for item in value.values():
+        _set_schema_field_description(item, field, description)
+
+
+def _remove_public_schema_field(value: Any, field: str) -> None:
+    if isinstance(value, list):
+        for item in value:
+            _remove_public_schema_field(item, field)
+        return
+    if not isinstance(value, dict):
+        return
+    properties = value.get("properties")
+    if isinstance(properties, dict):
+        properties.pop(field, None)
+    required = value.get("required")
+    if isinstance(required, list):
+        value["required"] = [item for item in required if item != field]
+    for item in value.values():
+        _remove_public_schema_field(item, field)
 
 
 def build_default_registry(
@@ -1020,325 +1367,6 @@ def build_default_registry(
             "credential": credential_schema,
         },
     }
-    trade_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "symbol", "side", "order_type", "quantity", "client_order_id", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["spot", "futures"]},
-            "trading_mode": {"type": "string", "enum": ["live", "demo"]},
-            "symbol": {"type": "string", "minLength": 1},
-            "side": {"type": "string", "enum": ["BUY", "SELL", "buy", "sell"]},
-            "order_type": {"type": "string", "enum": ["MARKET", "LIMIT", "market", "limit"]},
-            "quantity": _positive_decimal_string(),
-            "price": _positive_decimal_string(),
-            "position_side": {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]},
-            "client_order_id": {"type": "string", "minLength": 1, "maxLength": 36, "pattern": r"^[.A-Za-z0-9_:/-]+$"},
-            "time_in_force": {"type": "string", "enum": ["GTC", "IOC", "FOK", "POST_ONLY", "gtc", "ioc", "fok", "post_only"]},
-            "tp_trigger_price": _positive_decimal_string(),
-            "sl_trigger_price": _positive_decimal_string(),
-            "tp_working_type": {"type": "string", "enum": ["MARK_PRICE", "CONTRACT_PRICE", "mark_price", "contract_price"]},
-            "sl_working_type": {"type": "string", "enum": ["MARK_PRICE", "CONTRACT_PRICE", "mark_price", "contract_price"]},
-            "credential": credential_schema,
-        },
-    }
-    trade_cancel_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
-        "anyOf": [
-            {"required": ["order_id"]},
-            {"required": ["client_order_id"]},
-        ],
-        "properties": {
-            "market": {"type": "string", "enum": ["spot", "futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "order_id": {"type": "string", "minLength": 1, "maxLength": 19, "pattern": r"^[0-9]+$"},
-            "client_order_id": {"type": "string", "minLength": 1, "maxLength": 36, "pattern": r"^[.A-Za-z0-9_:/-]+$"},
-            "credential": credential_schema,
-        },
-    }
-    trade_leverage_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "symbol", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "symbol": {"type": "string", "minLength": 1},
-            "margin_mode": {"type": "string", "enum": ["cross", "isolated", "CROSS", "CROSSED", "ISOLATED"]},
-            "position_side": {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]},
-            "leverage": _positive_decimal_string(),
-            "cross_leverage": _positive_decimal_string(),
-            "isolated_long_leverage": _positive_decimal_string(),
-            "isolated_short_leverage": _positive_decimal_string(),
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {
-                "required": ["margin_mode", "leverage"],
-                "allOf": [
-                    {"not": {"required": [field]}}
-                    for field in (
-                        "cross_leverage",
-                        "isolated_long_leverage",
-                        "isolated_short_leverage",
-                    )
-                ],
-            },
-            {
-                "anyOf": [
-                    {"required": [field]}
-                    for field in (
-                        "cross_leverage",
-                        "isolated_long_leverage",
-                        "isolated_short_leverage",
-                    )
-                ],
-                "allOf": [
-                    {"not": {"required": ["leverage"]}},
-                    {"not": {"required": ["position_side"]}},
-                ],
-            },
-        ],
-    }
-    trade_margin_mode_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "symbol", "margin_mode", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "symbol": {"type": "string", "minLength": 1},
-            "margin_mode": {"type": "string", "enum": ["cross", "isolated", "CROSS", "ISOLATED"]},
-            "separated_type": {"type": "string", "enum": ["COMBINED", "SEPARATED", "combined", "separated"]},
-            "credential": credential_schema,
-        },
-    }
-    client_id_schema = {"type": "string", "minLength": 1, "maxLength": 36, "pattern": r"^[.A-Za-z0-9_:/-]+$"}
-    order_id_schema = _integer_string(minimum=1, maximum=_LONG_MAX)
-    spot_batch_item: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["symbol", "side", "order_type", "quantity", "client_order_id"],
-        "properties": {
-            "symbol": {"type": "string", "minLength": 1},
-            "side": {"type": "string", "enum": ["BUY", "SELL", "buy", "sell"]},
-            "order_type": {"type": "string", "enum": ["MARKET", "LIMIT", "market", "limit"]},
-            "quantity": _positive_decimal_string(),
-            "price": _positive_decimal_string(),
-            "time_in_force": {"type": "string", "enum": ["GTC", "IOC", "FOK", "gtc", "ioc", "fok"]},
-            "client_order_id": client_id_schema,
-        },
-        "oneOf": [
-            {"properties": {"order_type": {"enum": ["MARKET", "market"]}}, "required": ["order_type"], "allOf": [{"not": {"required": ["price"]}}, {"not": {"required": ["time_in_force"]}}]},
-            {"properties": {"order_type": {"enum": ["LIMIT", "limit"]}}, "required": ["order_type", "price", "time_in_force"]},
-        ],
-    }
-    futures_batch_item = deepcopy(spot_batch_item)
-    futures_batch_item["required"].append("position_side")
-    futures_batch_item["properties"]["position_side"] = {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]}
-    futures_batch_item["properties"]["time_in_force"]["enum"].extend(["POST_ONLY", "post_only"])
-    for field in (
-        "tp_trigger_price",
-        "sl_trigger_price",
-        "tp_working_type",
-        "sl_working_type",
-    ):
-        futures_batch_item["properties"][field] = deepcopy(
-            trade_preview_schema["properties"][field]
-        )
-    futures_batch_item["allOf"] = [
-        {
-            "oneOf": [
-                {"not": {"required": [working]}},
-                {"required": [trigger, working]},
-            ]
-        }
-        for trigger, working in (
-            ("tp_trigger_price", "tp_working_type"),
-            ("sl_trigger_price", "sl_working_type"),
-        )
-    ]
-    trade_batch_order_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "orders", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["spot", "futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "orders": {"type": "array", "minItems": 1, "maxItems": 10, "items": {"oneOf": [spot_batch_item, futures_batch_item]}},
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {"properties": {"market": {"const": "spot"}, "orders": {"type": "array", "minItems": 1, "maxItems": 10, "items": spot_batch_item}}, "required": ["market"]},
-            {"properties": {"market": {"const": "futures"}, "orders": {"type": "array", "minItems": 1, "maxItems": 5, "items": futures_batch_item}}, "required": ["market"]},
-        ],
-    }
-    trade_batch_cancel_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["spot", "futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "order_ids": {"type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": True, "items": order_id_schema},
-            "client_order_ids": {"type": "array", "minItems": 1, "maxItems": 10, "uniqueItems": True, "items": client_id_schema},
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {"required": ["order_ids"], "allOf": [{"not": {"required": ["client_order_ids"]}}]},
-            {"required": ["client_order_ids"], "allOf": [{"not": {"required": ["order_ids"]}}]},
-        ],
-    }
-    trade_cancel_scope_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "order_kind", "scope", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["spot", "futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "order_kind": {"type": "string", "enum": ["normal", "conditional"]},
-            "scope": {"type": "string", "enum": ["symbol", "all"]},
-            "symbol": {"type": "string", "minLength": 1},
-            "acknowledge_all_symbols": {"type": "boolean", "const": True},
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {"properties": {"market": {"const": "spot"}, "order_kind": {"const": "normal"}, "scope": {"const": "symbol"}}, "required": ["market", "order_kind", "scope", "symbol"], "allOf": [{"not": {"required": ["acknowledge_all_symbols"]}}]},
-            {"properties": {"market": {"const": "futures"}, "order_kind": {"enum": ["normal", "conditional"]}, "scope": {"const": "symbol"}}, "required": ["market", "order_kind", "scope", "symbol"], "allOf": [{"not": {"required": ["acknowledge_all_symbols"]}}]},
-            {"properties": {"market": {"const": "futures"}, "order_kind": {"enum": ["normal", "conditional"]}, "scope": {"const": "all"}, "acknowledge_all_symbols": {"const": True}}, "required": ["market", "order_kind", "scope", "acknowledge_all_symbols"], "allOf": [{"not": {"required": ["symbol"]}}]},
-        ],
-    }
-    trade_conditional_order_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "symbol", "side", "position_side", "conditional_type", "quantity", "trigger_price", "client_algo_id", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "symbol": {"type": "string", "minLength": 1},
-            "side": {"type": "string", "enum": ["BUY", "SELL", "buy", "sell"]},
-            "position_side": {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]},
-            "conditional_type": {"type": "string", "enum": ["STOP", "TAKE_PROFIT", "STOP_MARKET", "TAKE_PROFIT_MARKET", "stop", "take_profit", "stop_market", "take_profit_market"]},
-            "quantity": _positive_decimal_string(),
-            "price": _positive_decimal_string(),
-            "trigger_price": _positive_decimal_string(),
-            "client_algo_id": client_id_schema,
-            "preset_take_profit_price": _positive_decimal_string(),
-            "preset_stop_loss_price": _positive_decimal_string(),
-            "tp_working_type": {"type": "string", "enum": ["MARK_PRICE", "CONTRACT_PRICE", "mark_price", "contract_price"]},
-            "sl_working_type": {"type": "string", "enum": ["MARK_PRICE", "CONTRACT_PRICE", "mark_price", "contract_price"]},
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {"properties": {"conditional_type": {"enum": ["STOP", "TAKE_PROFIT", "stop", "take_profit"]}}, "required": ["conditional_type", "price"]},
-            {"properties": {"conditional_type": {"enum": ["STOP_MARKET", "TAKE_PROFIT_MARKET", "stop_market", "take_profit_market"]}}, "required": ["conditional_type"], "allOf": [{"not": {"required": ["price"]}}]},
-        ],
-    }
-    trade_conditional_cancel_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "order_id", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "order_id": order_id_schema,
-            "credential": credential_schema,
-        },
-    }
-    trade_tp_sl_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "operation", "trigger_price", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "operation": {"type": "string", "enum": ["place", "modify"]},
-            "symbol": {"type": "string", "minLength": 1},
-            "client_algo_id": client_id_schema,
-            "plan_type": {"type": "string", "enum": ["TAKE_PROFIT", "STOP_LOSS", "take_profit", "stop_loss"]},
-            "trigger_price": _positive_decimal_string(),
-            "execute_price": _nonnegative_decimal_string(),
-            "quantity": _nonnegative_decimal_string(),
-            "position_side": {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]},
-            "trigger_price_type": {"type": "string", "enum": ["MARK_PRICE", "CONTRACT_PRICE", "mark_price", "contract_price"]},
-            "order_id": order_id_schema,
-            "acknowledge_full_position": {"type": "boolean", "const": True},
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {
-                "properties": {"operation": {"const": "place"}},
-                "required": ["operation", "symbol", "client_algo_id", "plan_type", "position_side"],
-                "allOf": [
-                    {"not": {"required": ["order_id"]}},
-                    {"oneOf": [
-                        {"required": ["quantity"], "properties": {"quantity": _positive_decimal_string()}, "allOf": [{"not": {"required": ["acknowledge_full_position"]}}]},
-                        {"required": ["acknowledge_full_position"], "properties": {"acknowledge_full_position": {"const": True}, "quantity": {"const": "0"}}},
-                    ]},
-                ],
-            },
-            {
-                "properties": {"operation": {"const": "modify"}},
-                "required": ["operation", "order_id"],
-                "allOf": [{"not": {"required": [field]}} for field in ("symbol", "client_algo_id", "plan_type", "quantity", "position_side", "acknowledge_full_position")],
-            },
-        ],
-    }
-    trade_close_positions_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "scope", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "scope": {"type": "string", "enum": ["position", "symbol", "all"]},
-            "position_id": order_id_schema,
-            "symbol": {"type": "string", "minLength": 1},
-            "acknowledge_all_positions": {"type": "boolean", "const": True},
-            "credential": credential_schema,
-        },
-        "oneOf": [
-            {"properties": {"scope": {"const": "position"}}, "required": ["scope", "position_id"], "allOf": [{"not": {"required": ["acknowledge_all_positions"]}}]},
-            {"properties": {"scope": {"const": "symbol"}}, "required": ["scope", "symbol"], "allOf": [{"not": {"required": ["position_id"]}}, {"not": {"required": ["acknowledge_all_positions"]}}]},
-            {"properties": {"scope": {"const": "all"}, "acknowledge_all_positions": {"const": True}}, "required": ["scope", "acknowledge_all_positions"], "allOf": [{"not": {"required": ["position_id"]}}, {"not": {"required": ["symbol"]}}]},
-        ],
-    }
-    trade_position_margin_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "isolated_position_id", "amount", "adjustment", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "isolated_position_id": order_id_schema,
-            "amount": _positive_decimal_string(),
-            "adjustment": {"type": "string", "enum": ["increase", "decrease"]},
-            "credential": credential_schema,
-        },
-    }
-    trade_auto_append_margin_preview_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["market", "trading_mode", "position_id", "enabled", "credential"],
-        "properties": {
-            "market": {"type": "string", "enum": ["futures"]},
-            "trading_mode": {"type": "string", "enum": ["live"]},
-            "position_id": order_id_schema,
-            "enabled": {"type": "boolean"},
-            "credential": credential_schema,
-        },
-    }
-    confirmation_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["accepted"],
-        "properties": {
-            "accepted": {"type": "boolean", "const": True},
-        },
-    }
-
     account_schema["oneOf"] = [
         _mode_variant(market="spot", trading_mode="live"),
         _mode_variant(market="futures", trading_mode=("live", "demo")),
@@ -1464,86 +1492,32 @@ def build_default_registry(
         ]
     }]
     account_bills_schema["oneOf"] = [spot_bills_variant, futures_bills_variant]
-    spot_order_variant = _mode_variant(market="spot", trading_mode="live")
-    # TP/SL is a futures-only order feature.  Keep the discriminator variants
-    # in the public schema so clients can reject this before invoking an
-    # adapter, while runtime validation remains the final enforcement point.
-    spot_order_variant["allOf"] = [{"not": {"required": ["position_side"]}}] + [
-        {"not": {"required": [field]}}
-        for field in ("tp_trigger_price", "sl_trigger_price", "tp_working_type", "sl_working_type")
-    ]
-    futures_order_variants = []
-    for trading_mode in ("live", "demo"):
-        variant = _mode_variant(market="futures", trading_mode=trading_mode)
-        variant["required"].append("position_side")
-        futures_order_variants.append(variant)
-    trade_preview_schema["oneOf"] = [
-        spot_order_variant,
-        *futures_order_variants,
-    ]
-    trade_preview_schema["allOf"] = [
-        {
-            "oneOf": [
-                {"not": {"required": [working]}},
-                {"required": [trigger, working]},
-            ]
-        }
-        for trigger, working in (
-            ("tp_trigger_price", "tp_working_type"),
-            ("sl_trigger_price", "sl_working_type"),
-        )
-    ]
-    trade_preview_schema["allOf"].append(
-        {
-            "oneOf": [
-                {
-                    "required": ["order_type"],
-                    "properties": {"order_type": {"enum": ["MARKET", "market"]}},
-                    "allOf": [
-                        {"not": {"required": ["price"]}},
-                        {"not": {"required": ["time_in_force"]}},
-                    ],
-                },
-                {
-                    "required": ["order_type", "price", "time_in_force"],
-                    "properties": {"order_type": {"enum": ["LIMIT", "limit"]}},
-                    "allOf": [{
-                        "oneOf": [
-                            {
-                                "required": ["market", "time_in_force"],
-                                "properties": {
-                                    "market": {"const": "spot"},
-                                    "time_in_force": {"enum": ["GTC", "IOC", "FOK", "gtc", "ioc", "fok"]},
-                                },
-                            },
-                            {
-                                "required": ["market", "time_in_force"],
-                                "properties": {
-                                    "market": {"const": "futures"},
-                                    "time_in_force": {"enum": ["GTC", "IOC", "FOK", "POST_ONLY", "gtc", "ioc", "fok", "post_only"]},
-                                },
-                            },
-                        ]
-                    }],
-                },
-            ]
-        }
+    partner_schemas = (
+        partner_affiliate_uids_schema,
+        partner_channel_trade_asset_schema,
+        partner_affiliate_commission_schema,
+        partner_sub_channel_schema,
+        partner_verify_referrals_schema,
+        partner_referral_assets_schema,
+        partner_referral_deal_data_schema,
     )
-    trade_preview_schema["x-weex-deferConditionalValidation"] = True
-    trade_leverage_preview_schema["x-weex-deferConditionalValidation"] = True
-    trade_confirm_schema = _confirmation_schema(trade_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_cancel_confirm_schema = _confirmation_schema(trade_cancel_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_leverage_confirm_schema = _confirmation_schema(trade_leverage_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_margin_mode_confirm_schema = _confirmation_schema(trade_margin_mode_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_batch_order_confirm_schema = _confirmation_schema(trade_batch_order_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_batch_cancel_confirm_schema = _confirmation_schema(trade_batch_cancel_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_cancel_scope_confirm_schema = _confirmation_schema(trade_cancel_scope_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_conditional_order_confirm_schema = _confirmation_schema(trade_conditional_order_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_conditional_cancel_confirm_schema = _confirmation_schema(trade_conditional_cancel_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_tp_sl_confirm_schema = _confirmation_schema(trade_tp_sl_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_close_positions_confirm_schema = _confirmation_schema(trade_close_positions_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_position_margin_confirm_schema = _confirmation_schema(trade_position_margin_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
-    trade_auto_append_margin_confirm_schema = _confirmation_schema(trade_auto_append_margin_preview_schema, confirmation_schema, allow_delegated_authorization=allow_delegated_authorization)
+    account_schemas = (
+        account_schema,
+        account_positions_schema,
+        account_position_schema,
+        account_orders_schema,
+        account_trades_schema,
+        account_bills_schema,
+        account_config_schema,
+        account_commission_schema,
+        account_symbol_config_schema,
+        account_conditional_orders_schema,
+        account_transfer_records_schema,
+    )
+    for schema in (*partner_schemas, *account_schemas):
+        _remove_public_schema_field(schema, "credential")
+    for schema in partner_schemas:
+        _remove_public_schema_field(schema, "expected_environment")
     for schema in (
         broker_oauth_authorization_schema,
         broker_oauth_exchange_schema,
@@ -1577,32 +1551,6 @@ def build_default_registry(
         account_symbol_config_schema,
         account_conditional_orders_schema,
         account_transfer_records_schema,
-        trade_preview_schema,
-        trade_confirm_schema,
-        trade_cancel_preview_schema,
-        trade_leverage_preview_schema,
-        trade_margin_mode_preview_schema,
-        trade_cancel_confirm_schema,
-        trade_leverage_confirm_schema,
-        trade_margin_mode_confirm_schema,
-        trade_batch_order_preview_schema,
-        trade_batch_order_confirm_schema,
-        trade_batch_cancel_preview_schema,
-        trade_batch_cancel_confirm_schema,
-        trade_cancel_scope_preview_schema,
-        trade_cancel_scope_confirm_schema,
-        trade_conditional_order_preview_schema,
-        trade_conditional_order_confirm_schema,
-        trade_conditional_cancel_preview_schema,
-        trade_conditional_cancel_confirm_schema,
-        trade_tp_sl_preview_schema,
-        trade_tp_sl_confirm_schema,
-        trade_close_positions_preview_schema,
-        trade_close_positions_confirm_schema,
-        trade_position_margin_preview_schema,
-        trade_position_margin_confirm_schema,
-        trade_auto_append_margin_preview_schema,
-        trade_auto_append_margin_confirm_schema,
     ):
         _add_field_descriptions(schema)
     tool_definitions = [
@@ -1779,133 +1727,9 @@ def build_default_registry(
             ToolDefinition(name="account_get_symbol_config", module="account", permission="USER_DATA", description="Get futures account symbol configuration.", input_schema=account_symbol_config_schema),
             ToolDefinition(name="account_get_conditional_orders", module="account", permission="USER_DATA", description="Get open or historical futures conditional orders.", input_schema=account_conditional_orders_schema),
             ToolDefinition(name="account_get_transfer_records", module="account", permission="USER_DATA", description="Get read-only Spot account transfer history.", input_schema=account_transfer_records_schema),
-            ToolDefinition(
-                name="trade_preview_order",
-                module="trade",
-                permission="TRADE",
-                description="Precheck an order and return a short-lived signed preview_id without server-side state.",
-                input_schema=trade_preview_schema,
-            ),
-            ToolDefinition(
-                name="trade_confirm_order",
-                module="trade",
-                permission="TRADE",
-                description="Recheck a complete order request, validate its preview_id, then execute it.",
-                input_schema=trade_confirm_schema,
-            ),
-            ToolDefinition(
-                name="trade_preview_cancel_order",
-                module="trade",
-                permission="TRADE",
-                description="Precheck an order cancellation and return a short-lived signed preview_id.",
-                input_schema=trade_cancel_preview_schema,
-            ),
-            ToolDefinition(
-                name="trade_confirm_cancel_order",
-                module="trade",
-                permission="TRADE",
-                description="Recheck a complete cancellation request, validate its preview_id, then execute it.",
-                input_schema=trade_cancel_confirm_schema,
-            ),
-            ToolDefinition(
-                name="trade_preview_leverage",
-                module="trade",
-                permission="TRADE",
-                description="Precheck a futures leverage update and return a short-lived signed preview_id.",
-                input_schema=trade_leverage_preview_schema,
-            ),
-            ToolDefinition(
-                name="trade_confirm_leverage",
-                module="trade",
-                permission="TRADE",
-                description="Recheck a complete leverage request, validate its preview_id, then execute it.",
-                input_schema=trade_leverage_confirm_schema,
-            ),
-            ToolDefinition(
-                name="trade_preview_margin_mode",
-                module="trade",
-                permission="TRADE",
-                description="Precheck a futures margin-mode update and return a short-lived signed preview_id.",
-                input_schema=trade_margin_mode_preview_schema,
-            ),
-            ToolDefinition(
-                name="trade_confirm_margin_mode",
-                module="trade",
-                permission="TRADE",
-                description="Recheck a complete margin-mode request, validate its preview_id, then execute it.",
-                input_schema=trade_margin_mode_confirm_schema,
-            ),
-            ToolDefinition(name="trade_preview_batch_order", module="trade", permission="TRADE", description="Precheck a Spot or Futures batch order without writing.", input_schema=trade_batch_order_preview_schema),
-            ToolDefinition(name="trade_confirm_batch_order", module="trade", permission="TRADE", description="Recheck and submit a bound Spot or Futures batch order.", input_schema=trade_batch_order_confirm_schema),
-            ToolDefinition(name="trade_preview_batch_cancel", module="trade", permission="TRADE", description="Precheck a batch order cancellation without writing.", input_schema=trade_batch_cancel_preview_schema),
-            ToolDefinition(name="trade_confirm_batch_cancel", module="trade", permission="TRADE", description="Recheck and submit a bound batch cancellation.", input_schema=trade_batch_cancel_confirm_schema),
-            ToolDefinition(name="trade_preview_cancel_scope", module="trade", permission="TRADE", description="Precheck symbol-wide or explicitly account-wide cancellation.", input_schema=trade_cancel_scope_preview_schema),
-            ToolDefinition(name="trade_confirm_cancel_scope", module="trade", permission="TRADE", description="Recheck and submit a bound scope cancellation.", input_schema=trade_cancel_scope_confirm_schema),
-            ToolDefinition(name="trade_preview_conditional_order", module="trade", permission="TRADE", description="Precheck a Futures conditional order without writing.", input_schema=trade_conditional_order_preview_schema),
-            ToolDefinition(name="trade_confirm_conditional_order", module="trade", permission="TRADE", description="Recheck and submit a bound Futures conditional order.", input_schema=trade_conditional_order_confirm_schema),
-            ToolDefinition(name="trade_preview_conditional_cancel", module="trade", permission="TRADE", description="Precheck a Futures conditional-order cancellation.", input_schema=trade_conditional_cancel_preview_schema),
-            ToolDefinition(name="trade_confirm_conditional_cancel", module="trade", permission="TRADE", description="Recheck and submit a bound conditional-order cancellation.", input_schema=trade_conditional_cancel_confirm_schema),
-            ToolDefinition(name="trade_preview_tp_sl", module="trade", permission="TRADE", description="Precheck a standalone Futures TP/SL placement or modification.", input_schema=trade_tp_sl_preview_schema),
-            ToolDefinition(name="trade_confirm_tp_sl", module="trade", permission="TRADE", description="Recheck and submit a bound standalone Futures TP/SL mutation.", input_schema=trade_tp_sl_confirm_schema),
-            ToolDefinition(name="trade_preview_close_positions", module="trade", permission="TRADE", description="Precheck an explicitly scoped Futures position close.", input_schema=trade_close_positions_preview_schema),
-            ToolDefinition(name="trade_confirm_close_positions", module="trade", permission="TRADE", description="Recheck and submit a bound Futures position close.", input_schema=trade_close_positions_confirm_schema),
-            ToolDefinition(name="trade_preview_position_margin", module="trade", permission="TRADE", description="Precheck an isolated-position margin adjustment.", input_schema=trade_position_margin_preview_schema),
-            ToolDefinition(name="trade_confirm_position_margin", module="trade", permission="TRADE", description="Recheck and submit a bound isolated-position margin adjustment.", input_schema=trade_position_margin_confirm_schema),
-            ToolDefinition(name="trade_preview_auto_append_margin", module="trade", permission="TRADE", description="Precheck an isolated-position auto-append margin update.", input_schema=trade_auto_append_margin_preview_schema),
-            ToolDefinition(name="trade_confirm_auto_append_margin", module="trade", permission="TRADE", description="Recheck and submit a bound auto-append margin update.", input_schema=trade_auto_append_margin_confirm_schema),
+            *_direct_tool_definitions(),
         ]
     return ToolRegistry([tool for tool in tool_definitions if tool.module in active_modules])
-
-
-def _confirmation_schema(
-    base_schema: dict[str, Any],
-    confirmation_schema: dict[str, Any],
-    *,
-    allow_delegated_authorization: bool,
-) -> dict[str, Any]:
-    schema = deepcopy(base_schema)
-    schema["required"] = [*schema.get("required", [])]
-    schema["properties"]["preview_id"] = {"type": "string", "minLength": 1}
-    schema["properties"]["approval_token"] = {"type": "string", "minLength": 1}
-    schema["properties"]["confirmation"] = deepcopy(confirmation_schema)
-    if allow_delegated_authorization:
-        schema["properties"]["delegated_authorization"] = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["ref"],
-            "properties": {"ref": {"type": "string", "minLength": 1}},
-        }
-        schema.setdefault("allOf", []).append(
-            {
-                "oneOf": [
-                    {
-                        "required": ["confirmation"],
-                        "not": {"required": ["delegated_authorization"]},
-                    },
-                    {
-                        "required": ["delegated_authorization"],
-                        "not": {"required": ["confirmation"]},
-                    },
-                ]
-            }
-        )
-    else:
-        schema["required"].append("confirmation")
-    schema.setdefault("allOf", []).append(
-        {
-            "oneOf": [
-                {
-                    "required": ["preview_id"],
-                    "not": {"required": ["approval_token"]},
-                },
-                {
-                    "required": ["approval_token"],
-                    "not": {"required": ["preview_id"]},
-                },
-            ]
-        }
-    )
-    return schema
 
 
 def _mode_variant(*, market: str, trading_mode: str | tuple[str, ...], status: str | None = None) -> dict[str, Any]:

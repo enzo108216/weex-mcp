@@ -7,6 +7,21 @@ from typing import Any
 MANIFEST_VERSION = 1
 TOOL_CONTRACT_VERSION = "1"
 _RUNTIME_PROFILES = frozenset({"default", "local_user", "broker_server"})
+_BOUNDARY_CANDIDATE_VERSIONS = {
+    "package": "0.3.0",
+    "tool_contract": "2",
+    "manifest": "2",
+    "output": "1",
+    "prepare": "1",
+    "request_description": "2",
+    "transport_meta": "1",
+    "grant": "1",
+}
+_SOURCE_CATALOG_DIGESTS = {
+    "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
+    "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082",
+    "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
+}
 
 # Reviewed implementation metadata for the coordinated MCP/Trader migration.
 # This is deliberately excluded from the active v1 compatibility manifest.
@@ -108,6 +123,65 @@ def build_compatibility_manifest(
     return manifest
 
 
+def build_boundary_static_manifest(
+    *,
+    package_version: str,
+    composition_kind: str,
+    tools: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not isinstance(package_version, str) or not package_version:
+        raise ValueError("package_version must be a non-empty string")
+    if composition_kind not in _RUNTIME_PROFILES:
+        raise ValueError("composition_kind is invalid")
+    projections = []
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            raise ValueError("tool catalog contains an invalid entry")
+        projections.append(
+            {
+                "name": tool["name"],
+                "inputSchema": tool.get("inputSchema"),
+                "outputSchema": tool.get("outputSchema"),
+                "annotations": tool.get("annotations"),
+                "_meta": tool.get("_meta"),
+            }
+        )
+    projections.sort(key=lambda item: item["name"])
+    manifest: dict[str, Any] = {
+        "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
+        "versions": dict(_BOUNDARY_CANDIDATE_VERSIONS),
+        "package_version": package_version,
+        "composition_kind": composition_kind,
+        "tools": [item["name"] for item in projections],
+        "input_schema_digest": _digest(
+            [{"name": item["name"], "schema": item["inputSchema"]} for item in projections]
+        ),
+        "output_schema_digest": _digest(
+            [{"name": item["name"], "schema": item["outputSchema"]} for item in projections]
+        ),
+        "annotations_digest": _digest(
+            [{"name": item["name"], "annotations": item["annotations"]} for item in projections]
+        ),
+        "tool_meta_digest": _digest(
+            [{"name": item["name"], "_meta": item["_meta"]} for item in projections]
+        ),
+        "boundary_contract_digest": BOUNDARY_CONTRACT_CANDIDATE[
+            "boundary_contract_digest"
+        ],
+        "direct_tools_digest": BOUNDARY_CONTRACT_CANDIDATE["direct_tools_digest"],
+        "legacy_mapping_digest": BOUNDARY_CONTRACT_CANDIDATE[
+            "legacy_mapping_digest"
+        ],
+        "inventory_digest": BOUNDARY_CONTRACT_CANDIDATE["inventory_digest"],
+        "matrix_digest": BOUNDARY_CONTRACT_CANDIDATE["matrix_digest"],
+        "source_catalog_digests": dict(_SOURCE_CATALOG_DIGESTS),
+        "credential_binding_version": 1,
+        "grant_consumer_version": 1,
+    }
+    manifest["manifest_digest"] = _digest(manifest)
+    return manifest
+
+
 def _validate_runtime_profile(
     *,
     runtime_profile: str,
@@ -123,8 +197,8 @@ def _validate_runtime_profile(
         "broker_server": {"account", "broker", "market"},
     }[runtime_profile]
     expected_modules = base_modules | ({"trade"} if trade_enabled else set())
-    expected_modes = {"credential_ref"} if runtime_profile == "local_user" else {"plaintext"}
-    expected_delegated = trade_enabled if runtime_profile == "local_user" else False
+    expected_modes: set[str] = set()
+    expected_delegated = False
     if modules != expected_modules:
         raise ValueError(f"{runtime_profile} runtime profile modules do not match the effective tools.")
     if credential_modes != expected_modes:

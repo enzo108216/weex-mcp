@@ -24,17 +24,13 @@ from .settings import Settings
 from .tool_registry import ToolRegistry, build_default_registry
 from .tools import account as account_tools
 from .tools import market as market_tools
+from .tools.trade import _DIRECT_PREPARE_SPECS, _legacy_prepare_arguments
 
 _AUTH_HEADERS = {
     "ACCESS-KEY": "***",
     "ACCESS-PASSPHRASE": "***",
     "ACCESS-TIMESTAMP": "<generated-at-send>",
     "ACCESS-SIGN": "***",
-}
-_CREDENTIAL_PLACEHOLDER = {
-    "type": "credential_ref",
-    "key_id": "request-description",
-    "ref": "request-description",
 }
 _MARKET_HANDLERS = {
     "market_get_symbol_price": market_tools.get_symbol_price,
@@ -65,19 +61,8 @@ _ACCOUNT_HANDLERS = {
     "account_get_transfer_records": account_tools.get_transfer_records,
 }
 _TRADE_ACTIONS = {
-    "trade_preview_order": "order",
-    "trade_preview_cancel_order": "cancel_order",
-    "trade_preview_leverage": "update_leverage",
-    "trade_preview_margin_mode": "change_margin_mode",
-    "trade_preview_batch_order": "batch_order",
-    "trade_preview_batch_cancel": "batch_cancel",
-    "trade_preview_cancel_scope": "cancel_scope",
-    "trade_preview_conditional_order": "conditional_order",
-    "trade_preview_conditional_cancel": "conditional_cancel",
-    "trade_preview_tp_sl": "tp_sl",
-    "trade_preview_close_positions": "close_positions",
-    "trade_preview_position_margin": "position_margin",
-    "trade_preview_auto_append_margin": "auto_append_margin",
+    name: spec[1]
+    for name, spec in _DIRECT_PREPARE_SPECS.items()
 }
 
 
@@ -239,8 +224,6 @@ def describe_request(
         )
 
     effective_arguments = dict(arguments)
-    if name in _ACCOUNT_HANDLERS or name in _TRADE_ACTIONS:
-        effective_arguments["credential"] = dict(_CREDENTIAL_PLACEHOLDER)
     try:
         validate_tool_arguments(
             effective_arguments,
@@ -263,6 +246,10 @@ def describe_request(
             arguments=effective_arguments,
         )
     else:
+        effective_arguments = _legacy_prepare_arguments(
+            tool_name=name,
+            arguments=effective_arguments,
+        )
         description = _describe_trade(
             settings=settings,
             action=_TRADE_ACTIONS[name],

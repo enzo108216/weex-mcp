@@ -571,7 +571,7 @@ class GrantExecutionCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["grant_disposition"], "review_required")
         self.assertEqual(consumer.recover_calls, 1)
 
-    def test_service_execute_is_private_and_fail_closed_without_host_grant(self) -> None:
+    def test_service_execute_remains_host_private_and_fails_without_grant(self) -> None:
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.adapters.trade_guard import FailClosedTradeAdapter
@@ -598,10 +598,9 @@ class GrantExecutionCoordinatorTests(unittest.TestCase):
         listed = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "list", "method": "tools/list", "params": {}}
         )
-        self.assertNotIn(
-            "trade_place_order",
-            {tool["name"] for tool in listed["result"]["tools"]},
-        )
+        names = {tool["name"] for tool in listed["result"]["tools"]}
+        self.assertIn("trade_place_order", names)
+        self.assertNotIn("execute_mutation", names)
 
 
 if __name__ == "__main__":

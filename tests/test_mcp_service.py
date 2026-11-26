@@ -81,7 +81,7 @@ class McpServiceTests(unittest.TestCase):
                 "id": "plain-trade-preview",
                 "method": "tools/call",
                 "params": {
-                    "name": "trade_preview_order",
+                    "name": "trade_place_order",
                     "arguments": {
                         "market": "spot",
                         "trading_mode": "live",
@@ -89,6 +89,7 @@ class McpServiceTests(unittest.TestCase):
                         "side": "BUY",
                         "order_type": "MARKET",
                         "quantity": "1",
+                        "position_side": "LONG",
                         "client_order_id": "stateless-preview-1",
                         "credential": {
                             "type": "plaintext",
@@ -287,7 +288,6 @@ class McpServiceTests(unittest.TestCase):
                     "market": "futures",
                     "trading_mode": "live",
                     "symbol": "BTCUSDT",
-                    "credential": {"type": "credential_ref", "key_id": "key", "ref": "ref"},
                 },
             ),
         )
@@ -370,7 +370,7 @@ class McpServiceTests(unittest.TestCase):
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "trade_preview_order",
+                    "name": "trade_place_order",
                     "arguments": {
                         "market": "futures",
                         "trading_mode": "live",
@@ -378,12 +378,8 @@ class McpServiceTests(unittest.TestCase):
                         "side": "BUY",
                         "order_type": "MARKET",
                         "quantity": "0.001",
-                        "credential": {
-                            "type": "credential_ref",
-                            "ref": "credref_trade",
-                            "key_id": "weex_key_trade",
-                            "permissions": ["TRADE"],
-                        },
+                        "position_side": "LONG",
+                        "client_order_id": "module-disabled",
                     },
                 },
             },
@@ -435,7 +431,7 @@ class McpServiceTests(unittest.TestCase):
                 "id": "trade-gate-order",
                 "method": "tools/call",
                 "params": {
-                    "name": "trade_preview_order",
+                    "name": "trade_place_order",
                     "arguments": {"unexpected": True},
                 },
             },
@@ -461,7 +457,7 @@ class McpServiceTests(unittest.TestCase):
                 "id": "trade-gate-no-context",
                 "method": "tools/call",
                 "params": {
-                    "name": "trade_preview_order",
+                    "name": "trade_place_order",
                     "arguments": {"unexpected": True},
                 },
             }
@@ -551,7 +547,7 @@ class McpServiceTests(unittest.TestCase):
         self.assertEqual(response["result"]["error"]["code"], "unauthorized")
         self.assertEqual(calls, [])
 
-    def test_private_tool_uses_trusted_binding_and_ignores_caller_credential(self):
+    def test_private_tool_rejects_caller_credential_and_uses_trusted_binding(self):
         from weex_mcp.audit import MemoryAuditSink
         from weex_mcp.invocation_context import (
             AccountBinding,
@@ -614,6 +610,26 @@ class McpServiceTests(unittest.TestCase):
                             "key_id": "caller-key",
                             "ref": "caller-controlled-ref",
                         },
+                    },
+                },
+            },
+            context=context,
+        )
+
+        self.assertFalse(response["result"]["ok"])
+        self.assertEqual(response["result"]["error"]["code"], "invalid_arguments")
+        self.assertEqual(calls, [])
+
+        response = service.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": "private-trusted-context-valid",
+                "method": "tools/call",
+                "params": {
+                    "name": "account_get_balance",
+                    "arguments": {
+                        "market": "spot",
+                        "trading_mode": "live",
                     },
                 },
             },

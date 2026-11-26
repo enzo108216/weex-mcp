@@ -1,15 +1,6 @@
 import unittest
 
 
-def credential():
-    return {
-        "type": "plaintext",
-        "api_key": "AK_READ",
-        "api_secret": "SK_READ",
-        "api_passphrase": "PP_READ",
-    }
-
-
 class RecordingMarketAdapter:
     def __init__(self):
         self.calls = []
@@ -117,17 +108,15 @@ class OmittedReadCapabilityTests(unittest.TestCase):
         adapter = RecordingAccountAdapter()
         service = build_default_service(account_adapter=adapter)
         cases = {
-            "account_get_config": {"market": "spot", "trading_mode": "live", "credential": credential()},
+            "account_get_config": {"market": "spot", "trading_mode": "live"},
             "account_get_commission_rate": {
                 "market": "futures",
                 "trading_mode": "live",
                 "symbol": "BTCUSDT",
-                "credential": credential(),
             },
             "account_get_symbol_config": {
                 "market": "futures",
                 "trading_mode": "live",
-                "credential": credential(),
             },
             "account_get_conditional_orders": {
                 "market": "futures",
@@ -135,14 +124,12 @@ class OmittedReadCapabilityTests(unittest.TestCase):
                 "status": "open",
                 "page": "1",
                 "limit": "10",
-                "credential": credential(),
             },
             "account_get_transfer_records": {
                 "market": "spot",
                 "trading_mode": "live",
                 "after": "1",
                 "before": "2",
-                "credential": credential(),
             },
         }
 
@@ -170,7 +157,6 @@ class OmittedReadCapabilityTests(unittest.TestCase):
                 "market": "futures",
                 "trading_mode": "live",
                 "method": "POST",
-                "credential": credential(),
             },
         )
 

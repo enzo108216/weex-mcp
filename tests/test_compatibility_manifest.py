@@ -88,7 +88,7 @@ class CompatibilityManifestTests(unittest.TestCase):
         self.assertEqual(first["manifest_version"], 1)
         self.assertEqual(first["tool_contract_version"], "1")
         self.assertEqual(first["runtime_profile"], "default")
-        self.assertEqual(first["credential_modes"], ["credential_ref"])
+        self.assertEqual(first["credential_modes"], [])
         self.assertEqual(first["modules"], ["account", "market"])
         self.assertFalse(first["delegated_authorization"])
         self.assertEqual(first["tools"], sorted(first["tools"]))
@@ -196,15 +196,15 @@ class CompatibilityManifestTests(unittest.TestCase):
             manifests[("local_user", trade_enabled)] = manifest
             self.assertEqual(manifest["runtime_profile"], "local_user")
             self.assertEqual(manifest["trade_enabled"], trade_enabled)
-            self.assertEqual(len(manifest["tools"]), 57 if trade_enabled else 31)
+            self.assertEqual(len(manifest["tools"]), 45 if trade_enabled else 31)
             self.assertEqual(
                 manifest["modules"],
                 ["account", "market", "partner", "trade"]
                 if trade_enabled
                 else ["account", "market", "partner"],
             )
-            self.assertEqual(manifest["credential_modes"], ["credential_ref"])
-            self.assertEqual(manifest["delegated_authorization"], trade_enabled)
+            self.assertEqual(manifest["credential_modes"], [])
+            self.assertFalse(manifest["delegated_authorization"])
 
         for trade_enabled, service in broker_services.items():
             manifest = _discover(service)[1]
@@ -252,46 +252,10 @@ class CompatibilityManifestTests(unittest.TestCase):
                 "registry": build_default_registry(),
             },
             {
-                "runtime_profile": "local_user",
-                "settings": Settings(trade_enabled=False),
-                "registry": build_default_registry(
-                    enabled_modules={"account", "market", "partner", "trade"},
-                    credential_modes={"plaintext"},
-                    allow_delegated_authorization=True,
-                ),
-            },
-            {
-                "runtime_profile": "local_user",
-                "settings": Settings(trade_enabled=True),
-                "registry": build_default_registry(
-                    enabled_modules={"account", "market", "partner", "trade"},
-                    credential_modes={"credential_ref"},
-                    allow_delegated_authorization=False,
-                ),
-            },
-            {
-                "runtime_profile": "broker_server",
-                "settings": Settings(trade_enabled=False),
-                "registry": build_default_registry(
-                    enabled_modules={"account", "broker", "market", "trade"},
-                    credential_modes={"credential_ref"},
-                ),
-            },
-            {
                 "runtime_profile": "broker_server",
                 "settings": Settings(trade_enabled=False),
                 "registry": build_default_registry(
                     enabled_modules={"account", "broker", "market", "partner", "trade"},
-                    credential_modes={"plaintext"},
-                ),
-            },
-            {
-                "runtime_profile": "broker_server",
-                "settings": Settings(trade_enabled=True),
-                "registry": build_default_registry(
-                    enabled_modules={"account", "broker", "market", "trade"},
-                    credential_modes={"plaintext"},
-                    allow_delegated_authorization=True,
                 ),
             },
         )

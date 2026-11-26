@@ -41,7 +41,7 @@ class RequestDescriptionTests(unittest.TestCase):
             )
             trade = describe_request(
                 settings=self.settings(),
-                name="trade_preview_order",
+                name="trade_place_order",
                 arguments={
                     "market": "spot",
                     "trading_mode": "live",
@@ -105,7 +105,7 @@ class RequestDescriptionTests(unittest.TestCase):
                     },
                 },
             ),
-            ("trade_confirm_order", {}),
+            ("trade_" + "confirm_order", {}),
             ("partner_verify_referrals", {}),
             ("broker_oauth_generate_authorization_url", {}),
             ("unknown_tool", {}),
@@ -126,19 +126,19 @@ class RequestDescriptionTests(unittest.TestCase):
         with self.assertRaises(RequestDescriptionError) as exc_info:
             describe_request(
                 settings=self.settings(),
-                name="trade_preview_leverage",
+                name="trade_update_leverage",
                 arguments={
                     "market": "futures",
                     "trading_mode": "live",
                     "symbol": "BTCUSDT",
-                    "margin_mode": "cross",
+                    "margin_mode": "CROSS",
                     "leverage": "5",
                 },
             )
 
         self.assertEqual(exc_info.exception.code, "description_requires_live_state")
 
-    def test_all_local_read_and_trade_preview_routes_are_describable(self):
+    def test_all_local_read_and_direct_trade_routes_are_describable(self):
         from weex_mcp.local import describe_request
 
         read_cases = {
@@ -168,23 +168,24 @@ class RequestDescriptionTests(unittest.TestCase):
             "account_get_transfer_records": ({"market": "spot", "trading_mode": "live"}, "/api/v3/account/transferRecords"),
         }
         trade_cases = {
-            "trade_preview_order": ({"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "1", "client_order_id": "order-1"}, "/api/v3/order"),
-            "trade_preview_cancel_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/order"),
-            "trade_preview_leverage": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "cross_leverage": "5"}, "/capi/v3/account/leverage"),
-            "trade_preview_margin_mode": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "margin_mode": "cross"}, "/capi/v3/account/marginType"),
-            "trade_preview_batch_order": ({"market": "futures", "trading_mode": "live", "orders": [{"symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG", "order_type": "MARKET", "quantity": "1", "client_order_id": "batch-1"}]}, "/capi/v3/batchOrders"),
-            "trade_preview_batch_cancel": ({"market": "spot", "trading_mode": "live", "order_ids": ["1"]}, "/api/v3/order/batch"),
-            "trade_preview_cancel_scope": ({"market": "spot", "trading_mode": "live", "order_kind": "normal", "scope": "symbol", "symbol": "BTCUSDT"}, "/api/v3/openOrders"),
-            "trade_preview_conditional_order": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "SELL", "position_side": "LONG", "conditional_type": "STOP_MARKET", "quantity": "1", "trigger_price": "100", "client_algo_id": "algo-1"}, "/capi/v3/algoOrder"),
-            "trade_preview_conditional_cancel": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/algoOrder"),
-            "trade_preview_tp_sl": ({"market": "futures", "trading_mode": "live", "operation": "modify", "order_id": "1", "trigger_price": "100"}, "/capi/v3/modifyTpSlOrder"),
-            "trade_preview_close_positions": ({"market": "futures", "trading_mode": "live", "scope": "all", "acknowledge_all_positions": True}, "/capi/v3/closePositions"),
-            "trade_preview_position_margin": ({"market": "futures", "trading_mode": "live", "isolated_position_id": "1", "amount": "1", "adjustment": "increase"}, "/capi/v3/account/positionMargin"),
-            "trade_preview_auto_append_margin": ({"market": "futures", "trading_mode": "live", "position_id": "1", "enabled": True}, "/capi/v3/account/modifyAutoAppendMargin"),
+            "trade_place_order": ({"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "1", "client_order_id": "order-1"}, "/api/v3/order"),
+            "trade_cancel_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/order"),
+            "trade_update_leverage": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "cross_leverage": "5"}, "/capi/v3/account/leverage"),
+            "trade_set_margin_mode": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "margin_mode": "CROSS"}, "/capi/v3/account/marginType"),
+            "trade_place_batch_orders": ({"market": "futures", "trading_mode": "live", "orders": [{"symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG", "order_type": "MARKET", "quantity": "1", "client_order_id": "batch-1"}]}, "/capi/v3/batchOrders"),
+            "trade_cancel_batch_orders": ({"market": "spot", "trading_mode": "live", "order_ids": ["1"]}, "/api/v3/order/batch"),
+            "trade_cancel_open_orders": ({"market": "spot", "trading_mode": "live", "order_kind": "normal", "scope": "symbol", "symbol": "BTCUSDT"}, "/api/v3/openOrders"),
+            "trade_place_conditional_order": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "SELL", "position_side": "LONG", "conditional_type": "STOP_MARKET", "quantity": "1", "trigger_price": "100", "client_algo_id": "algo-1"}, "/capi/v3/algoOrder"),
+            "trade_cancel_conditional_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/algoOrder"),
+            "trade_place_tp_sl": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "client_algo_id": "algo-2", "plan_type": "TAKE_PROFIT", "trigger_price": "100", "position_side": "LONG", "quantity_mode": "exact", "quantity": "1"}, "/capi/v3/placeTpSlOrder"),
+            "trade_modify_tp_sl": ({"market": "futures", "trading_mode": "live", "order_id": "1", "trigger_price": "100"}, "/capi/v3/modifyTpSlOrder"),
+            "trade_close_positions": ({"market": "futures", "trading_mode": "live", "scope": "all"}, "/capi/v3/closePositions"),
+            "trade_adjust_position_margin": ({"market": "futures", "trading_mode": "live", "isolated_position_id": "1", "amount": "1", "adjustment": "increase"}, "/capi/v3/account/positionMargin"),
+            "trade_set_auto_append_margin": ({"market": "futures", "trading_mode": "live", "position_id": "1", "enabled": True}, "/capi/v3/account/modifyAutoAppendMargin"),
         }
 
         self.assertEqual(len(read_cases), 24)
-        self.assertEqual(len(trade_cases), 13)
+        self.assertEqual(len(trade_cases), 14)
         for name, (arguments, path) in {**read_cases, **trade_cases}.items():
             with self.subTest(name=name):
                 description = describe_request(

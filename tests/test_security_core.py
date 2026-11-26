@@ -86,12 +86,6 @@ class CredentialContextTests(unittest.TestCase):
                     "arguments": {
                         "market": "spot",
                         "trading_mode": "live",
-                        "credential": {
-                            "type": "credential_ref",
-                            "ref": "credref_key_id_redaction",
-                            "key_id": caller_key_id,
-                            "permissions": ["USER_DATA"],
-                        },
                     },
                 },
             },
@@ -204,7 +198,7 @@ class CredentialContextTests(unittest.TestCase):
 
             sink.record(
                 {
-                    "tool_name": "trade_preview_order",
+                    "tool_name": "trade_place_order",
                     "module": "trade",
                     "api_key": "AK_FILE",
                     "api_secret": "SK_FILE",
@@ -217,7 +211,7 @@ class CredentialContextTests(unittest.TestCase):
 
         self.assertEqual(len(lines), 1)
         payload = json.loads(lines[0])
-        self.assertEqual(payload["tool_name"], "trade_preview_order")
+        self.assertEqual(payload["tool_name"], "trade_place_order")
         self.assertEqual(payload["module"], "trade")
         self.assertEqual(payload["success"], True)
         serialized = json.dumps(payload, sort_keys=True)
@@ -240,11 +234,10 @@ class CredentialContextTests(unittest.TestCase):
             self.assertNotIn(forbidden, serialized)
         self.assertIn("BTCUSDT", serialized)
 
-    def test_account_and_trade_provider_errors_never_echo_provider_message(self):
+    def test_account_provider_errors_never_echo_provider_message(self):
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.adapters.account import WeexAccountRestAdapter
-        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
         from weex_mcp.secret_provider import SecretProviderError
         from weex_mcp.service import build_default_service
 
@@ -253,7 +246,6 @@ class CredentialContextTests(unittest.TestCase):
                 raise SecretProviderError("provider_failed", "provider failed for api_secret=TOPSECRET")
 
         context = authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
-        credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
         account_response = build_default_service(
             account_adapter=WeexAccountRestAdapter(secret_provider=LeakingProvider())
         ).handle_jsonrpc(
@@ -263,41 +255,15 @@ class CredentialContextTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "account_get_balance",
-                    "arguments": {"market": "spot", "trading_mode": "live", "credential": credential},
+                    "arguments": {"market": "spot", "trading_mode": "live"},
                 },
             },
             context=context,
         )
-        trade_response = build_default_service(
-            trade_enabled=True,
-            trade_adapter=WeexTradeRestAdapter(secret_provider=LeakingProvider()),
-        ).handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "trade-secret",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_preview_order",
-                    "arguments": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "order_type": "MARKET",
-                        "quantity": "1",
-                        "client_order_id": "security-preview-1",
-                        "credential": credential,
-                    },
-                },
-            },
-            context=context,
-        )
-
-        for response in (account_response, trade_response):
-            serialized = json.dumps(response, sort_keys=True)
-            self.assertNotIn("TOPSECRET", serialized)
-            self.assertNotIn("api_secret", serialized)
-            self.assertEqual(response["result"]["error"]["code"], "provider_failed")
+        serialized = json.dumps(account_response, sort_keys=True)
+        self.assertNotIn("TOPSECRET", serialized)
+        self.assertNotIn("api_secret", serialized)
+        self.assertEqual(account_response["result"]["error"]["code"], "provider_failed")
 
     def test_concurrent_bound_account_requests_do_not_cross_credentials(self):
         from tests.context_helpers import authenticated_context, credential_fingerprint
@@ -368,11 +334,6 @@ class CredentialContextTests(unittest.TestCase):
                         "arguments": {
                             "market": "spot",
                             "trading_mode": "live",
-                            "credential": {
-                                "type": "credential_ref",
-                                "key_id": "caller-ignored",
-                                "ref": "caller-ignored",
-                            },
                         },
                     },
                 },

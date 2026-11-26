@@ -1,5 +1,7 @@
 import importlib.util
 import unittest
+
+# T7 migration fixture: the legacy acceptance driver is removed in T9.
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_trade_preview_acceptance.py"

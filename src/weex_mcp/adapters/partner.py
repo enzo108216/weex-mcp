@@ -350,7 +350,7 @@ class WeexPartnerRestAdapter:
         if (start_time is None) != (end_time is None):
             raise ValueError("start_time and end_time must both be strings or both be null.")
         if start_time is None:
-            if expected_environment != PARTNER_TEST_ENVIRONMENT or self.environment != PARTNER_TEST_ENVIRONMENT:
+            if self.environment != PARTNER_TEST_ENVIRONMENT:
                 raise PartnerAdapterError(
                     "partner_test_time_binding_required",
                     category="local_policy",

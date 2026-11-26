@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+
+# T7 migration fixture: the legacy smoke script is removed with T9 runtime contraction.
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_demo_full_smoke.py"

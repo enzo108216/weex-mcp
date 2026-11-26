@@ -363,6 +363,16 @@ class TradeAdapterTests(unittest.TestCase):
                 credential=self._credential(),
                                 context=self._context(),
             )
+        with self.assertRaises(ValueError):
+            adapter._preview_direct_close_positions(
+                arguments={
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "scope": "all",
+                },
+                credential=self._credential(),
+                context=self._context(),
+            )
 
         execution = TradeExecution(
             action="batch_cancel",
@@ -383,6 +393,12 @@ class TradeAdapterTests(unittest.TestCase):
                 execution=execution,
                 credential=self._credential(),
                                 context=self._context(),
+            )
+        with self.assertRaises(ValueError):
+            adapter._confirm_direct_mutation(
+                execution=execution,
+                credential=self._credential(),
+                context=self._context(),
             )
 
     def test_trigger_fields_are_futures_only_and_validated(self):
@@ -437,7 +453,7 @@ class TradeAdapterTests(unittest.TestCase):
         self.assertEqual(preview["summary"]["request_body"]["tpTriggerPrice"], "100")
         self.assertEqual(preview["summary"]["request_body"]["TpWorkingType"], "MARK_PRICE")
 
-    def test_trade_preview_rejects_nested_exchange_info_failure(self):
+    def test_order_preview_rejects_nested_exchange_info_failure(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
         from weex_mcp.adapters.rest_errors import WeexRestBusinessError
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter

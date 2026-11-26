@@ -202,7 +202,7 @@ class PartnerAdapterTests(unittest.TestCase):
         ).decode()
         self.assertEqual(post["headers"]["ACCESS-SIGN"], expected_post_signature)
 
-    def test_partner_test_null_time_requires_expected_and_actual_test_environment(self):
+    def test_partner_test_null_time_uses_host_adapter_environment(self):
         from weex_mcp.adapters.partner import PartnerAdapterError, WeexPartnerRestAdapter
 
         provider = FakeSecretProvider()
@@ -216,20 +216,13 @@ class PartnerAdapterTests(unittest.TestCase):
             product_type="SPOT",
             start_time=None,
             end_time=None,
-            expected_environment="partner_test",
-                        context=self._context(),
+            context=self._context(),
         )
         self.assertEqual(requests[0]["body"], {"startTime": None, "endTime": None, "productType": "SPOT"})
         self.assertEqual(result["environment"], "partner_test")
         self.assertNotIn("partner-fixture.weex.tech", json.dumps(result, sort_keys=True))
 
         invalid_calls = (
-            lambda: test_adapter.query_sub_channel_transactions(
-                product_type="SPOT",
-                start_time=None,
-                end_time=None,
-                                context=self._context(),
-            ),
             lambda: WeexPartnerRestAdapter(
                 secret_provider=provider,
                 transport=lambda prepared, timeout: (200, {}, b"{}"),
@@ -238,11 +231,11 @@ class PartnerAdapterTests(unittest.TestCase):
                 start_time=None,
                 end_time=None,
                 expected_environment="partner_test",
-                                context=self._context(),
+                context=self._context(),
             ),
             lambda: test_adapter.get_affiliate_uids(
                 expected_environment="partner_production",
-                                context=self._context(),
+                context=self._context(),
             ),
         )
         calls_before = len(provider.calls)

@@ -372,7 +372,7 @@ class PackageContractTests(unittest.TestCase):
                         "clientInfo": {"name": "stdio-test", "version": "1"},
                     },
                 },
-                {
+                {  # T7 migration fixture: old alias must remain unavailable.
                     "jsonrpc": "2.0",
                     "id": "stdio-trade",
                     "method": "tools/call",

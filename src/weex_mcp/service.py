@@ -16,7 +16,10 @@ from .adapters.trade_guard import FailClosedTradeAdapter, TradeGuardAdapter
 from .adapters.trade_rest import WeexTradeRestAdapter
 from .approval_token import ApprovalTokenCodec
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink, make_fingerprint
-from .compatibility import build_compatibility_manifest
+from .compatibility import (
+    build_boundary_static_manifest,
+    build_compatibility_manifest,
+)
 from .execution_authorization import (
     ExecutionAuthorizer,
     FailClosedExecutionAuthorizer,
@@ -24,7 +27,13 @@ from .execution_authorization import (
     GrantConsumer,
 )
 from .invocation_context import AuthenticatedInvocationContext
-from .response import error_response, jsonrpc_error, jsonrpc_result, mcp_call_tool_result
+from .response import (
+    build_transport_meta,
+    error_response,
+    jsonrpc_error,
+    jsonrpc_result,
+    mcp_call_tool_result,
+)
 from .schema_validation import SchemaValidationError, validate_tool_arguments
 from .secret_provider import RequestSecretProvider, SecretProvider
 from .settings import Settings
@@ -68,17 +77,8 @@ from .tools.partner import (
     verify_referrals,
 )
 from .tools.trade import (
-    confirm_cancel_order,
-    confirm_leverage,
-    confirm_margin_mode,
-    confirm_mutation,
-    confirm_order,
-    not_sent_outcome_for_confirm,
-    preview_cancel_order,
-    preview_leverage,
-    preview_margin_mode,
-    preview_mutation,
-    preview_order,
+    _DIRECT_PREPARE_SPECS,
+    _execute_direct_mutation,
 )
 from .tools.trade import (
     prepare_mutation as prepare_direct_mutation,
@@ -134,6 +134,11 @@ class McpService:
         self.compatibility_manifest = build_compatibility_manifest(
             package_version=__version__,
             runtime_profile=runtime_profile,
+            tools=self._effective_tools(),
+        )
+        self.boundary_static_manifest = build_boundary_static_manifest(
+            package_version=__version__,
+            composition_kind=runtime_profile,
             tools=self._effective_tools(),
         )
 
@@ -200,7 +205,7 @@ class McpService:
                 ("market", "public market data"),
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
-                ("trade", "stateless preview/confirm trading"),
+                ("trade", "grant-authorized direct trading"),
             )
             if module in modules
         ]
@@ -214,6 +219,30 @@ class McpService:
         else:
             summary = f"{', '.join(capabilities[:-1])}, and {capabilities[-1]}"
         return f"{prefix} for {summary}."
+
+    def _runtime_availability(self) -> dict[str, Any]:
+        tools = self._effective_tools()
+        modules = {
+            tool["_meta"]["com.weex/mcp"]["module"]
+            for tool in tools
+        }
+        trade_present = "trade" in modules
+        mutation_ready = (
+            trade_present
+            and not isinstance(self.trade_adapter, FailClosedTradeAdapter)
+            and not isinstance(self.grant_consumer, FailClosedGrantConsumer)
+        )
+        action_required = []
+        if trade_present and isinstance(self.trade_adapter, FailClosedTradeAdapter):
+            action_required.append("configure_trade_adapter")
+        if trade_present and isinstance(self.grant_consumer, FailClosedGrantConsumer):
+            action_required.append("configure_execution_grant_consumer")
+        return {
+            "effective_tools": [tool["name"] for tool in tools],
+            "private_read_ready": bool(modules & {"account", "partner"}),
+            "mutation_ready": mutation_ready,
+            "action_required": action_required,
+        }
 
     def handle_jsonrpc(
         self,
@@ -268,6 +297,8 @@ class McpService:
                         },
                         "com.weex/mcp": {
                             "compatibility": self.compatibility_manifest,
+                            "boundaryStaticManifest": self.boundary_static_manifest,
+                            "runtimeAvailability": self._runtime_availability(),
                         },
                     },
                 },
@@ -312,12 +343,26 @@ class McpService:
                 return jsonrpc_error(request_id, -32602, "Unknown tool.")
             tool = self.registry.get_tool(name)
             payload = self._call_tool(params, context=context)
+            transport_meta = (
+                build_transport_meta(
+                    request_id=context.correlation.request_id,
+                    payload=payload,
+                )
+                if tool is not None
+                and tool.module in {"account", "partner", "trade"}
+                and isinstance(context, AuthenticatedInvocationContext)
+                else None
+            )
             allow_sensitive_success = bool(
                 tool is not None and tool.allow_sensitive_success and payload.get("ok") is True
             )
             return self._jsonrpc_result(
                 request_id,
-                mcp_call_tool_result(payload, redact=not allow_sensitive_success),
+                mcp_call_tool_result(
+                    payload,
+                    redact=not allow_sensitive_success,
+                    transport_meta=transport_meta,
+                ),
                 protocol_version=active_protocol_version,
                 redact=not allow_sensitive_success,
             )
@@ -347,7 +392,7 @@ class McpService:
         if raw_arguments is None:
             arguments: dict[str, Any] = {}
         elif not isinstance(raw_arguments, dict):
-            return self._with_confirm_not_sent(
+            return self._with_direct_invocation_rejected(
                 name,
                 {},
                 error_response("invalid_arguments", "Tool arguments must be an object."),
@@ -369,7 +414,7 @@ class McpService:
                 tool,
                 arguments,
                 context if isinstance(context, AuthenticatedInvocationContext) else None,
-                self._with_confirm_not_sent(
+                self._with_direct_invocation_rejected(
                     name,
                     arguments,
                     error_response(
@@ -383,7 +428,7 @@ class McpService:
                 tool,
                 arguments,
                 context,
-                self._with_confirm_not_sent(
+                self._with_direct_invocation_rejected(
                     name,
                     arguments,
                     error_response(
@@ -407,7 +452,7 @@ class McpService:
                     tool,
                     arguments,
                     context,
-                    self._with_confirm_not_sent(
+                    self._with_direct_invocation_rejected(
                         name,
                         arguments,
                         error_response(
@@ -424,7 +469,7 @@ class McpService:
                 tool,
                 arguments,
                 context,
-                self._with_confirm_not_sent(
+                self._with_direct_invocation_rejected(
                     name,
                     arguments,
                     error_response("invalid_arguments", str(exc), details=exc.details),
@@ -435,20 +480,42 @@ class McpService:
         return self._finish_tool(tool, arguments, context, result)
 
     @staticmethod
-    def _with_confirm_not_sent(
+    def _with_direct_invocation_rejected(
         name: Any,
         arguments: dict[str, Any],
         result: dict[str, Any],
     ) -> dict[str, Any]:
-        outcome = (
-            not_sent_outcome_for_confirm(name, arguments, include_items=True)
-            if isinstance(name, str)
-            else None
+        del arguments
+        if not isinstance(name, str) or name not in _DIRECT_PREPARE_SPECS:
+            return result
+        original_error = result.get("error")
+        code = "invocation_rejected"
+        message = "The direct mutation invocation was rejected."
+        if isinstance(original_error, dict):
+            if isinstance(original_error.get("code"), str):
+                code = original_error["code"]
+            if isinstance(original_error.get("message"), str):
+                message = original_error["message"]
+        category = (
+            "authorization"
+            if code in {"unauthorized", "permission_denied"}
+            else "validation"
         )
-        if outcome is not None and "outcome" not in result:
-            result = dict(result)
-            result["outcome"] = outcome
-        return result
+        return {
+            "ok": False,
+            "action": _DIRECT_PREPARE_SPECS[name][0],
+            "outcome": {
+                "class": "invocation_rejected",
+                "write_attempted": False,
+                "grant_disposition": "unchanged",
+            },
+            "error": {
+                "code": code,
+                "message": message,
+                "category": category,
+                "retryable": False,
+            },
+        }
 
     def _dispatch_tool(
         self,
@@ -536,55 +603,15 @@ class McpService:
                 return get_referral_assets(arguments, context, adapter=self.partner_adapter)
             if name == "partner_get_referral_deal_data":
                 return get_referral_deal_data(arguments, context, adapter=self.partner_adapter)
-        if name == "trade_preview_order":
-            return preview_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_preview_cancel_order":
-            return preview_cancel_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_preview_leverage":
-            return preview_leverage(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_preview_margin_mode":
-            return preview_margin_mode(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_confirm_order":
-            return confirm_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        if name == "trade_confirm_cancel_order":
-            return confirm_cancel_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        if name == "trade_confirm_leverage":
-            return confirm_leverage(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        if name == "trade_confirm_margin_mode":
-            return confirm_margin_mode(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        for phase in ("trade_preview_", "trade_confirm_"):
-            if not name.startswith(phase):
-                continue
-            action = name.removeprefix(phase)
-            if action in {
-                "batch_order",
-                "batch_cancel",
-                "cancel_scope",
-                "conditional_order",
-                "conditional_cancel",
-                "tp_sl",
-                "close_positions",
-                "position_margin",
-                "auto_append_margin",
-            }:
-                if phase == "trade_preview_":
-                    return preview_mutation(
-                        arguments,
-                        action=action,
-                        context=context,
-                        trade_enabled=self.settings.trade_enabled,
-                        approval_codec=self.approval_codec,
-                        adapter=self.trade_adapter,
-                    )
-                return confirm_mutation(
-                    arguments,
-                    action=action,
-                    context=context,
-                    trade_enabled=self.settings.trade_enabled,
-                    approval_codec=self.approval_codec,
-                    adapter=self.trade_adapter,
-                    execution_authorizer=self.execution_authorizer,
-                )
+        if name in _DIRECT_PREPARE_SPECS:
+            return _execute_direct_mutation(
+                tool_name=name,
+                arguments=arguments,
+                context=context,
+                adapter=self.trade_adapter,
+                grant_consumer=self.grant_consumer,
+                now=lambda: int(time.time() * 1000),
+            )
         return error_response("unknown_tool", "Unknown tool.")
 
     def _finish_tool(

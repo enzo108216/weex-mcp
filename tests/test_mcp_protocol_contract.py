@@ -192,7 +192,7 @@ class McpProtocolContractTests(unittest.TestCase):
         self.assertNotIn("permission", tool["annotations"])
         self.assertIn("_meta", tool)
 
-    def test_tools_list_wire_schema_preserves_sensitive_property_declarations(self):
+    def test_tools_list_wire_schema_omits_public_credential_declarations(self):
         from weex_mcp.service import build_default_service
         from weex_mcp.tool_registry import build_default_registry
 
@@ -209,9 +209,10 @@ class McpProtocolContractTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "wire-schema", "method": "tools/list", "params": {}}
         )
         tools = {tool["name"]: tool for tool in response["result"]["tools"]}
-        credential_schema = tools["account_get_balance"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual(credential_schema["properties"]["ciphertext"]["type"], "string")
-        self.assertEqual(credential_schema["oneOf"][1]["properties"]["ciphertext"]["type"], "string")
+        self.assertNotIn(
+            "credential",
+            tools["account_get_balance"]["inputSchema"]["properties"],
+        )
 
 
 if __name__ == "__main__":

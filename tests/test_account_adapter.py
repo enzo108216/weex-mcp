@@ -703,11 +703,6 @@ class AccountAdapterTests(unittest.TestCase):
                     "arguments": {
                         "market": "spot",
                         "trading_mode": "live",
-                        "credential": {
-                            "type": "credential_ref",
-                            "ref": "credref_provider_only",
-                            "key_id": "key_provider_only",
-                        },
                     },
                 },
             },
@@ -799,12 +794,6 @@ class AccountAdapterTests(unittest.TestCase):
                     "arguments": {
                         "market": "spot",
                         "trading_mode": "live",
-                        "credential": {
-                            "type": "credential_ref",
-                            "ref": "credref_a",
-                            "key_id": "key_a",
-                            "permissions": ["USER_DATA"],
-                        },
                     },
                 },
             },
