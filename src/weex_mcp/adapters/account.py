@@ -282,7 +282,6 @@ class WeexAccountRestAdapter:
             "positions": positions,
             "source": "weex_private_rest",
             "endpoint": "account.get_single_position",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_orders(
@@ -431,7 +430,6 @@ class WeexAccountRestAdapter:
             "trading_mode": normalized_mode,
             "config": config,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_commission_rate(
@@ -469,7 +467,6 @@ class WeexAccountRestAdapter:
             "symbol": normalized_symbol,
             "commission_rate": rate,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_symbol_config(
@@ -510,7 +507,6 @@ class WeexAccountRestAdapter:
             "symbol": normalized_symbol,
             "symbol_configs": configs,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_conditional_orders(
@@ -578,7 +574,6 @@ class WeexAccountRestAdapter:
             "status": normalized_status,
             "conditional_orders": orders,
             "source": "weex_private_rest",
-            "raw": raw_payload,
         }
         if has_more is not None:
             result["has_more"] = has_more
@@ -628,7 +623,6 @@ class WeexAccountRestAdapter:
             "trading_mode": normalized_mode,
             "transfer_records": records,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def _resolve_credential(
@@ -808,7 +802,6 @@ def _normalize_balance_response(*, market: str, trading_mode: str, payload: Any)
         "trading_mode": trading_mode,
         "balances": balances,
         "source": "weex_private_rest",
-        "raw": raw,
     }, payload)
 
 
@@ -861,7 +854,6 @@ def _normalize_private_resource(
         "trading_mode": trading_mode,
         resource: items,
         "source": "weex_private_rest",
-        "raw": raw,
     }
     if extra:
         result.update(extra)

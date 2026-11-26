@@ -71,7 +71,6 @@ class CompatibilityManifestTests(unittest.TestCase):
         self.assertNotIn("trade_enabled", inspect.signature(build_compatibility_manifest).parameters)
         tools = build_default_registry(
             enabled_modules={"market", "account"},
-            credential_modes={"credential_ref"},
         ).list_tools()
         first = build_compatibility_manifest(
             package_version="0.2.0",
@@ -164,7 +163,7 @@ class CompatibilityManifestTests(unittest.TestCase):
         tampered_stored = tampered_payload.pop("manifest_digest")
         self.assertNotEqual(tampered_stored, _canonical_digest(tampered_payload))
 
-    def test_local_and_broker_trade_profiles_publish_actual_effective_contracts(self):
+    def test_local_and_cloud_profiles_publish_actual_effective_contracts(self):
         from weex_mcp.cloud import build_cloud_app
         from weex_mcp.local import build_local_user_service
         from weex_mcp.secret_provider import UnconfiguredSecretProvider
@@ -176,16 +175,15 @@ class CompatibilityManifestTests(unittest.TestCase):
                 secret_provider=UnconfiguredSecretProvider(),
             ),
             True: build_local_user_service(
-                settings=Settings(trade_enabled=True, approval_token_secret="l" * 32),
+                settings=Settings(trade_enabled=True),
                 secret_provider=UnconfiguredSecretProvider(),
             ),
         }
         cloud_base = {
-            "WEEX_APPROVAL_TOKEN_SECRET": "S" * 48,
             "WEEX_SERVICE_AUTH_TOKEN": "T" * 48,
         }
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
-            broker_services = {
+            cloud_services = {
                 False: build_cloud_app(cloud_base),
                 True: build_cloud_app(cloud_base | {"WEEX_TRADE_ENABLED": "true"}),
             }
@@ -206,7 +204,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             self.assertEqual(manifest["credential_modes"], [])
             self.assertFalse(manifest["delegated_authorization"])
 
-        for trade_enabled, service in broker_services.items():
+        for trade_enabled, service in cloud_services.items():
             manifest = _discover(service)[1]
             manifests[("cloud_public", trade_enabled)] = manifest
             self.assertEqual(manifest["runtime_profile"], "default")
@@ -218,7 +216,7 @@ class CompatibilityManifestTests(unittest.TestCase):
 
         self.assertEqual(len({item["manifest_digest"] for item in manifests.values()}), 3)
         serialized = json.dumps(list(manifests.values()), sort_keys=True)
-        for secret in ("S" * 48, "T" * 48, "api-spot.weex.com", "credential-ref-value"):
+        for secret in ("T" * 48, "api-spot.weex.com", "credential-ref-value"):
             self.assertNotIn(secret, serialized)
 
     def test_default_profile_and_legacy_current_discovery_share_compatibility_metadata(self):
@@ -254,14 +252,12 @@ class CompatibilityManifestTests(unittest.TestCase):
             {
                 "runtime_profile": "broker_server",
                 "settings": Settings(trade_enabled=False),
-                "registry": build_default_registry(
-                    enabled_modules={"account", "broker", "market", "partner", "trade"},
-                ),
+                "registry": build_default_registry(enabled_modules={"market"}),
             },
         )
         for kwargs in invalid:
             with self.subTest(runtime_profile=kwargs["runtime_profile"]):
-                with self.assertRaisesRegex(ValueError, "runtime profile"):
+                with self.assertRaisesRegex(ValueError, "runtime.profile|runtime profile"):
                     build_default_service(**kwargs)
 
     def test_unpublished_version_source_package_and_docs_contract(self):
@@ -279,12 +275,11 @@ class CompatibilityManifestTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text()
         deployment = (ROOT / "DEPLOYMENT.md").read_text()
         for required in (
-            "26",
-            "52",
+            "13",
             "31",
-            "57",
+            "45",
             "Local User",
-            "Broker Server",
+            "Broker",
             "Partner",
             "compatibility",
             "schema_digest",

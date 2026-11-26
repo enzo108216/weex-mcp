@@ -316,7 +316,6 @@ class WeexMarketRestAdapter:
                 "prices": prices,
                 "source": "weex_public_rest",
                 "endpoint": "spot.market.get_ticker_info",
-                "raw": raw,
             }
             if normalized_symbols is not None:
                 result["symbols"] = normalized_symbols
@@ -351,7 +350,6 @@ class WeexMarketRestAdapter:
             "price": price,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_ticker_info" if normalized_market == "spot" else "market.get_symbol_price",
-            "raw": raw,
         }, raw)
 
     def get_depth(self, *, market: str, symbol: str, limit: str | None = None) -> dict[str, Any]:
@@ -384,7 +382,6 @@ class WeexMarketRestAdapter:
             "asks": mapping.get("asks", []),
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_depth_data" if normalized_market == "spot" else "market.get_depth_data",
-            "raw": raw,
         }, raw)
 
     def get_klines(
@@ -425,7 +422,6 @@ class WeexMarketRestAdapter:
             "klines": payload,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_k_line_data" if normalized_market == "spot" else "market.get_klines",
-            "raw": raw,
         }, raw)
 
     def get_exchange_info(
@@ -492,7 +488,6 @@ class WeexMarketRestAdapter:
             "symbols": response_symbols,
             "source": "weex_public_rest",
             "endpoint": "spot.config.get_product_info" if normalized_market == "spot" else "market.get_contract_info",
-            "raw": raw,
         }
         if normalized_status is not None:
             result["symbol_status"] = normalized_status
@@ -515,7 +510,6 @@ class WeexMarketRestAdapter:
             "server_time": server_time,
             "source": "weex_public_rest",
             "endpoint": "spot.config.get_server_time" if normalized_market == "spot" else "market.get_server_time",
-            "raw": raw,
         }, raw)
 
     def ping(self, *, market: str) -> dict[str, Any]:
@@ -534,7 +528,6 @@ class WeexMarketRestAdapter:
             "reachable": True,
             "source": "weex_public_rest",
             "endpoint": "spot.config.ping",
-            "raw": raw,
         }, raw)
 
     def get_ticker_24h(
@@ -562,13 +555,12 @@ class WeexMarketRestAdapter:
         _require_requested_symbol(items, normalized_symbol, payload=raw)
         if normalized_symbols is not None:
             _require_exact_symbol_coverage(items, normalized_symbols, payload=raw)
-        result = {
+        result: dict[str, Any] = {
             "market": normalized_market,
             "symbol": normalized_symbol,
             "tickers": items,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_all_ticker_info" if normalized_market == "spot" else "market.get_ticker24h",
-            "raw": raw,
         }
         if normalized_symbols is not None:
             result["symbols"] = normalized_symbols
@@ -610,13 +602,12 @@ class WeexMarketRestAdapter:
         _require_requested_symbol(items, normalized_symbol, payload=raw)
         if normalized_symbols is not None:
             _require_exact_symbol_coverage(items, normalized_symbols, payload=raw)
-        result = {
+        result: dict[str, Any] = {
             "market": normalized_market,
             "symbol": normalized_symbol,
             "book_tickers": items,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_book_ticker" if normalized_market == "spot" else "market.get_book_ticker",
-            "raw": raw,
         }
         if normalized_symbols is not None:
             result["symbols"] = normalized_symbols
@@ -642,7 +633,6 @@ class WeexMarketRestAdapter:
             "trades": items,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_trade_data" if normalized_market == "spot" else "market.get_recent_trades",
-            "raw": raw,
         }, raw)
 
     def get_funding_rate(
@@ -699,7 +689,6 @@ class WeexMarketRestAdapter:
             "funding_rates": items,
             "source": "weex_public_rest",
             "endpoint": "market.get_current_funding_rate" if normalized_mode == "current" else "market.get_funding_rate_history",
-            "raw": raw,
         }, raw)
 
     def get_open_interest(self, *, market: str, symbol: str) -> dict[str, Any]:
@@ -717,7 +706,6 @@ class WeexMarketRestAdapter:
             "open_interest": items[0],
             "source": "weex_public_rest",
             "endpoint": "market.get_open_interest",
-            "raw": raw,
         }, raw)
 
     def get_advanced_klines(
@@ -772,7 +760,6 @@ class WeexMarketRestAdapter:
             "klines": payload,
             "source": "weex_public_rest",
             "endpoint": f"market.get_{normalized_kind}_price_klines" if normalized_kind != "history" else "market.get_history_klines",
-            "raw": raw,
         }, raw)
 
     def get_catalog(self, *, market: str, catalog: str) -> dict[str, Any]:
@@ -804,7 +791,6 @@ class WeexMarketRestAdapter:
             "endpoint": "spot.config.currency_info" if normalized_catalog == "coins" else (
                 "spot.config.get_api_trading_symbols" if normalized_market == "spot" else "market.get_api_trading_symbols"
             ),
-            "raw": raw,
         }, raw)
 
     def _build_symbol_price_url(self, *, market: str, symbol: str, price_type: str | None) -> str:
@@ -919,7 +905,6 @@ def _extract_payload(raw: Any) -> Any:
 
 
 def _market_result(result: dict[str, Any], raw: Any) -> dict[str, Any]:
-    result["raw"] = raw_rest_payload(raw)
     return add_http_status(result, raw)
 
 

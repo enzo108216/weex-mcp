@@ -199,11 +199,6 @@ class McpProtocolContractTests(unittest.TestCase):
         response = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={
-                    "credential_ref",
-                    "encrypted_envelope",
-                    "plaintext",
-                },
             )
         ).handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "wire-schema", "method": "tools/list", "params": {}}

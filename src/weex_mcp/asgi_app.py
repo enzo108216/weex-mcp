@@ -40,7 +40,7 @@ def build_asgi_app(
 ) -> Callable[[dict[str, Any], AsgiReceive, AsgiSend], Awaitable[None]]:
     active_settings = settings or (service.settings if service is not None else Settings())
     active_service = service or build_default_service(settings=active_settings)
-    active_context_factory = context_factory or tenant_context_from_headers
+    active_context_factory = context_factory or _public_only_context_factory
     active_max_body_bytes = max_body_bytes if max_body_bytes is not None else active_settings.max_request_bytes
 
     async def app(scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
@@ -81,7 +81,7 @@ def build_asgi_app(
         try:
             context = active_context_factory(scope)
         except InvocationContextError as exc:
-            await _send_json(send, 401, error_response("tenant_context_missing", str(exc)))
+            await _send_json(send, 401, error_response("invocation_context_invalid", str(exc)))
             return
 
         try:
@@ -253,7 +253,7 @@ def _origin_is_allowed(origin: str, configured_origins: tuple[str, ...]) -> bool
     return port is None or 1 <= port <= 65535
 
 
-def tenant_context_from_headers(
+def _public_only_context_factory(
     scope: dict[str, Any],
 ) -> AuthenticatedInvocationContext | None:
     del scope

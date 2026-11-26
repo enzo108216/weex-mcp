@@ -21,7 +21,6 @@ from ..secret_provider import SecretProvider, resolve_bound_credential
 PARTNER_BASE_URL = "https://api-spot.weex.com"
 PARTNER_PRODUCTION_ENVIRONMENT = "partner_production"
 PARTNER_TEST_ENVIRONMENT = "partner_test"
-PARTNER_ENVIRONMENTS = frozenset({PARTNER_PRODUCTION_ENVIRONMENT, PARTNER_TEST_ENVIRONMENT})
 PARTNER_TIMEOUT_SECONDS = 30.0
 
 _LONG_MAX = 9_223_372_036_854_775_807
@@ -151,7 +150,6 @@ class PartnerAdapter(Protocol):
         end_time: str | None = None,
         page: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_channel_user_trade_and_asset(
@@ -163,7 +161,6 @@ class PartnerAdapter(Protocol):
         end_time: str | None = None,
         page: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_affiliate_commission(
@@ -177,7 +174,6 @@ class PartnerAdapter(Protocol):
         product_type: str | None = None,
         page: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
     def query_sub_channel_transactions(
@@ -190,7 +186,6 @@ class PartnerAdapter(Protocol):
         sub_uid: str | None = None,
         page_num: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
     def verify_referrals(
@@ -198,7 +193,6 @@ class PartnerAdapter(Protocol):
         *,
         context: AuthenticatedInvocationContext,
         user_ids: list[str],
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_referral_assets(
@@ -208,7 +202,6 @@ class PartnerAdapter(Protocol):
         user_id: str,
         start_time: str,
         end_time: str,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_referral_deal_data(
@@ -218,7 +211,6 @@ class PartnerAdapter(Protocol):
         start_time: str,
         end_time: str,
         user_ids: list[str] | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -276,9 +268,7 @@ class WeexPartnerRestAdapter:
         end_time: str | None = None,
         page: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         query = _common_query(uid, start_time, end_time, page, page_size)
         return self._execute("affiliate_uids", query=query, body={}, context=context)
 
@@ -291,9 +281,7 @@ class WeexPartnerRestAdapter:
         end_time: str | None = None,
         page: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         query = _common_query(uid, start_time, end_time, page, page_size)
         return self._execute("channel_trade_asset", query=query, body={}, context=context)
 
@@ -308,9 +296,7 @@ class WeexPartnerRestAdapter:
         product_type: str | None = None,
         page: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         normalized_uid, normalized_start, normalized_end, normalized_page, normalized_size = _common_values(
             uid, start_time, end_time, page, page_size
         )
@@ -338,9 +324,7 @@ class WeexPartnerRestAdapter:
         sub_uid: str | None = None,
         page_num: str | None = None,
         page_size: str | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         normalized_product = _required_enum(
             product_type, field="product_type", allowed={"SPOT", "FUTURES"}
         )
@@ -377,9 +361,7 @@ class WeexPartnerRestAdapter:
         *,
         context: AuthenticatedInvocationContext,
         user_ids: list[str],
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         normalized_ids = _integer_list(user_ids, field="user_ids", maximum_items=100, unique=True)
         return self._execute(
             "verify_referrals",
@@ -395,9 +377,7 @@ class WeexPartnerRestAdapter:
         user_id: str,
         start_time: str,
         end_time: str,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         normalized_user_id = _integer_string(user_id, field="user_id", minimum=1)
         normalized_start, normalized_end = _date_range(start_time, end_time)
         return self._execute(
@@ -414,9 +394,7 @@ class WeexPartnerRestAdapter:
         start_time: str,
         end_time: str,
         user_ids: list[str] | None = None,
-        expected_environment: str | None = None,
     ) -> dict[str, Any]:
-        self._require_expected_environment(expected_environment)
         normalized_start, normalized_end = _date_range(start_time, end_time)
         query: dict[str, Any] = {}
         if user_ids is not None:
@@ -429,17 +407,6 @@ class WeexPartnerRestAdapter:
             body={},
             context=context,
         )
-
-    def _require_expected_environment(self, expected_environment: str | None) -> None:
-        if expected_environment is None:
-            return
-        if expected_environment not in PARTNER_ENVIRONMENTS:
-            raise ValueError("expected_environment must be partner_production or partner_test.")
-        if expected_environment != self.environment:
-            raise PartnerAdapterError(
-                "expected_partner_environment_mismatch",
-                category="local_policy",
-            )
 
     def _execute(
         self,

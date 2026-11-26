@@ -119,7 +119,7 @@ class T5ReadCompatibilityTests(unittest.TestCase):
                         context=context,
         )
         self.assertEqual(success["http_status"], 200)
-        self.assertEqual(success["raw"], [{"asset": "USDT", "balance": "1"}])
+        self.assertNotIn("raw", success)
 
         adapter = WeexAccountRestAdapter(
             secret_provider=_SecretProvider(),

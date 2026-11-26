@@ -91,39 +91,6 @@ class UnconfiguredSecretProvider:
         )
 
 
-class PlaintextSecretProvider:
-    """Retained until contraction, but never accepts caller credential material."""
-
-    def resolve(
-        self,
-        *,
-        invocation_context: AuthenticatedInvocationContext,
-        required_capabilities: frozenset[str],
-    ) -> ResolvedWeexCredential:
-        raise SecretProviderError(
-            "credential_invalid",
-            "Caller-supplied plaintext credentials are not accepted at this boundary.",
-        )
-
-
-class RequestSecretProvider:
-    """Legacy composition placeholder that now always fails closed."""
-
-    def __init__(self) -> None:
-        self._unconfigured = UnconfiguredSecretProvider()
-
-    def resolve(
-        self,
-        *,
-        invocation_context: AuthenticatedInvocationContext,
-        required_capabilities: frozenset[str],
-    ) -> ResolvedWeexCredential:
-        return self._unconfigured.resolve(
-            invocation_context=invocation_context,
-            required_capabilities=required_capabilities,
-        )
-
-
 class StaticMappingSecretProvider:
     """Test/development provider backed by an explicit in-memory mapping.
 

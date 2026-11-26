@@ -1,28 +1,23 @@
 from __future__ import annotations
 
 import logging
-import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 from . import __version__
 from .adapters.account import AccountAdapter, WeexAccountRestAdapter
-from .adapters.broker_oauth import BrokerOAuthAdapter, WeexBrokerOAuthAdapter
 from .adapters.market import MarketPriceAdapter, WeexMarketRestAdapter
 from .adapters.partner import PartnerAdapter, WeexPartnerRestAdapter
 from .adapters.trade_guard import FailClosedTradeAdapter, TradeGuardAdapter
 from .adapters.trade_rest import WeexTradeRestAdapter
-from .approval_token import ApprovalTokenCodec
-from .audit import AuditSink, FileAuditSink, LoggingAuditSink, make_fingerprint
+from .audit import AuditSink, FileAuditSink, LoggingAuditSink
 from .compatibility import (
     build_boundary_static_manifest,
     build_compatibility_manifest,
 )
 from .execution_authorization import (
-    ExecutionAuthorizer,
-    FailClosedExecutionAuthorizer,
     FailClosedGrantConsumer,
     GrantConsumer,
 )
@@ -35,7 +30,7 @@ from .response import (
     mcp_call_tool_result,
 )
 from .schema_validation import SchemaValidationError, validate_tool_arguments
-from .secret_provider import RequestSecretProvider, SecretProvider
+from .secret_provider import SecretProvider, UnconfiguredSecretProvider
 from .settings import Settings
 from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
 from .tools.account import (
@@ -51,7 +46,6 @@ from .tools.account import (
     get_trades,
     get_transfer_records,
 )
-from .tools.broker_oauth import exchange_code_for_api_key, generate_authorization_url
 from .tools.market import (
     get_advanced_klines,
     get_book_ticker,
@@ -91,17 +85,6 @@ from .trade_execution import (
 LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 
 
-def _route_approval_binding(*, host_kind: str, settings: Settings) -> dict[str, str]:
-    return {
-        "host_kind": host_kind,
-        "route_fingerprint": make_fingerprint(
-            "approval_route",
-            settings.spot_base_url,
-            settings.futures_base_url,
-        ),
-    }
-
-
 class McpService:
     def __init__(
         self,
@@ -109,26 +92,26 @@ class McpService:
         settings: Settings,
         runtime_profile: str,
         registry: ToolRegistry,
-        approval_codec: ApprovalTokenCodec,
         market_adapter: MarketPriceAdapter,
-        broker_oauth_adapter: BrokerOAuthAdapter | None,
         account_adapter: AccountAdapter,
         partner_adapter: PartnerAdapter | None,
         trade_adapter: TradeGuardAdapter,
-        execution_authorizer: ExecutionAuthorizer,
         grant_consumer: GrantConsumer,
         audit_sink: AuditSink,
     ):
+        if any(
+            tool["name"].startswith("broker_oauth_")
+            or tool["_meta"]["com.weex/mcp"]["module"] == "broker"
+            for tool in registry.list_tools()
+        ):
+            raise ValueError("Broker OAuth tools are unavailable in MCP Core.")
         self.settings = settings
         self.runtime_profile = runtime_profile
         self.registry = registry
-        self.approval_codec = approval_codec
         self.market_adapter = market_adapter
-        self.broker_oauth_adapter = broker_oauth_adapter
         self.account_adapter = account_adapter
         self.partner_adapter = partner_adapter
         self.trade_adapter = trade_adapter
-        self.execution_authorizer = execution_authorizer
         self.grant_consumer = grant_consumer
         self.audit_sink = audit_sink
         self.compatibility_manifest = build_compatibility_manifest(
@@ -201,7 +184,6 @@ class McpService:
         capabilities = [
             description
             for module, description in (
-                ("broker", "Broker OAuth"),
                 ("market", "public market data"),
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
@@ -353,18 +335,13 @@ class McpService:
                 and isinstance(context, AuthenticatedInvocationContext)
                 else None
             )
-            allow_sensitive_success = bool(
-                tool is not None and tool.allow_sensitive_success and payload.get("ok") is True
-            )
             return self._jsonrpc_result(
                 request_id,
                 mcp_call_tool_result(
                     payload,
-                    redact=not allow_sensitive_success,
                     transport_meta=transport_meta,
                 ),
                 protocol_version=active_protocol_version,
-                redact=not allow_sensitive_success,
             )
         return jsonrpc_error(request_id, -32601, f"Unsupported method: {method}")
 
@@ -523,14 +500,6 @@ class McpService:
         arguments: dict[str, Any],
         context: AuthenticatedInvocationContext | None,
     ) -> dict[str, Any]:
-        if name == "broker_oauth_generate_authorization_url":
-            if self.broker_oauth_adapter is None:
-                return error_response("adapter_not_configured", "Broker OAuth adapter is not configured.")
-            return generate_authorization_url(arguments, adapter=self.broker_oauth_adapter)
-        if name == "broker_oauth_exchange_code_for_api_key":
-            if self.broker_oauth_adapter is None:
-                return error_response("adapter_not_configured", "Broker OAuth adapter is not configured.")
-            return exchange_code_for_api_key(arguments, adapter=self.broker_oauth_adapter)
         if name == "market_get_symbol_price":
             return get_symbol_price(arguments, adapter=self.market_adapter)
         if name == "market_get_depth":
@@ -621,7 +590,7 @@ class McpService:
         context: AuthenticatedInvocationContext | None,
         result: dict[str, Any],
     ) -> dict[str, Any]:
-        if tool.module not in {"account", "broker", "partner", "trade"}:
+        if tool.module not in {"account", "partner", "trade"}:
             return result
         event: dict[str, Any] = {
             "tool_name": tool.name,
@@ -645,14 +614,11 @@ def build_default_service(
     trade_enabled: bool | None = None,
     runtime_profile: str = "default",
     registry: ToolRegistry | None = None,
-    approval_binding: Mapping[str, Any] | None = None,
     market_adapter: MarketPriceAdapter | None = None,
-    broker_oauth_adapter: BrokerOAuthAdapter | None = None,
     account_adapter: AccountAdapter | None = None,
     partner_adapter: PartnerAdapter | None = None,
     secret_provider: SecretProvider | None = None,
     trade_adapter: TradeGuardAdapter | None = None,
-    execution_authorizer: ExecutionAuthorizer | None = None,
     grant_consumer: GrantConsumer | None = None,
     audit_sink: AuditSink | None = None,
 ) -> McpService:
@@ -672,12 +638,10 @@ def build_default_service(
             enabled_modules.add("account")
         if partner_adapter is not None:
             enabled_modules.add("partner")
-        if broker_oauth_adapter is not None:
-            enabled_modules.add("broker")
         if trade_adapter is not None:
             enabled_modules.add("trade")
         active_registry = build_default_registry(enabled_modules=enabled_modules)
-    active_secret_provider = secret_provider or RequestSecretProvider()
+    active_secret_provider = secret_provider or UnconfiguredSecretProvider()
     active_market_adapter: MarketPriceAdapter
     if market_adapter is not None:
         active_market_adapter = market_adapter
@@ -706,15 +670,6 @@ def build_default_service(
     active_audit_sink = audit_sink
     if active_audit_sink is None:
         active_audit_sink = FileAuditSink(settings.audit_log_file) if settings.audit_log_file else LoggingAuditSink()
-    active_broker_oauth_adapter = broker_oauth_adapter
-    if active_broker_oauth_adapter is None and any(
-        active_registry.has_tool(name)
-        for name in (
-            "broker_oauth_generate_authorization_url",
-            "broker_oauth_exchange_code_for_api_key",
-        )
-    ):
-        active_broker_oauth_adapter = WeexBrokerOAuthAdapter(timeout_seconds=settings.account_timeout_seconds)
     active_partner_adapter = partner_adapter
     if active_partner_adapter is None and any(
         tool["_meta"]["com.weex/mcp"]["module"] == "partner"
@@ -731,13 +686,7 @@ def build_default_service(
         settings=settings,
         runtime_profile=runtime_profile,
         registry=active_registry,
-        approval_codec=ApprovalTokenCodec(
-            secret=settings.approval_token_secret or secrets.token_urlsafe(48),
-            ttl_seconds=settings.approval_token_ttl_seconds,
-            binding=approval_binding,
-        ),
         market_adapter=active_market_adapter,
-        broker_oauth_adapter=active_broker_oauth_adapter,
         account_adapter=account_adapter
         or WeexAccountRestAdapter(
             secret_provider=active_secret_provider,
@@ -748,7 +697,6 @@ def build_default_service(
         ),
         partner_adapter=active_partner_adapter,
         trade_adapter=active_trade_adapter,
-        execution_authorizer=execution_authorizer or FailClosedExecutionAuthorizer(),
         grant_consumer=grant_consumer or FailClosedGrantConsumer(),
         audit_sink=active_audit_sink,
     )

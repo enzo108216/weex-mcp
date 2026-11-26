@@ -9,7 +9,6 @@ class McpServiceTests(unittest.TestCase):
 
         registry = build_default_registry(
             enabled_modules={"market", "account", "trade"},
-            credential_modes={"credential_ref"},
         )
         try:
             service = build_default_service(trade_enabled=False, registry=registry)
@@ -40,7 +39,7 @@ class McpServiceTests(unittest.TestCase):
 
     def test_trade_enabled_service_rejects_plaintext_credential_without_trusted_context(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
         from weex_mcp.service import build_default_service
 
         class MarketRulesAdapter:
@@ -67,7 +66,7 @@ class McpServiceTests(unittest.TestCase):
 
         market_adapter = MarketRulesAdapter()
         trade_adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=UnconfiguredSecretProvider(),
             market_adapter=market_adapter,
             transport=transport,
         )
@@ -329,7 +328,6 @@ class McpServiceTests(unittest.TestCase):
             trade_enabled=False,
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
         )
         response = service.handle_jsonrpc(
@@ -361,7 +359,6 @@ class McpServiceTests(unittest.TestCase):
             trade_enabled=False,
             registry=build_default_registry(
                 enabled_modules={"market", "trade"},
-                credential_modes={"credential_ref"},
             ),
         )
         response = service.handle_jsonrpc(
@@ -396,7 +393,6 @@ class McpServiceTests(unittest.TestCase):
         response = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             )
         ).handle_jsonrpc(
             {
@@ -423,7 +419,6 @@ class McpServiceTests(unittest.TestCase):
             trade_enabled=False,
             registry=build_default_registry(
                 enabled_modules={"market", "trade"},
-                credential_modes={"credential_ref"},
             ),
         ).handle_jsonrpc(
             {
@@ -449,7 +444,6 @@ class McpServiceTests(unittest.TestCase):
             trade_enabled=False,
             registry=build_default_registry(
                 enabled_modules={"market", "trade"},
-                credential_modes={"credential_ref"},
             ),
         ).handle_jsonrpc(
             {
@@ -519,7 +513,6 @@ class McpServiceTests(unittest.TestCase):
         service = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
             account_adapter=AccountAdapter(),
         )
@@ -590,7 +583,6 @@ class McpServiceTests(unittest.TestCase):
         service = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
             account_adapter=AccountAdapter(),
             audit_sink=audit,
@@ -652,7 +644,6 @@ class McpServiceTests(unittest.TestCase):
             VerifiedPrincipal,
         )
         from weex_mcp.service import build_default_service
-        from weex_mcp.tenant_context import TenantContext
         from weex_mcp.tool_registry import build_default_registry
 
         calls = []
@@ -665,7 +656,6 @@ class McpServiceTests(unittest.TestCase):
         service = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
             account_adapter=AccountAdapter(),
         )
@@ -696,7 +686,7 @@ class McpServiceTests(unittest.TestCase):
             correlation=CorrelationContext("request"),
         )
         contexts = (
-            TenantContext("tenant", "user", "session"),
+            object(),
             incomplete,
             authenticated_context(
                 allowed_markets=frozenset({"spot"}),

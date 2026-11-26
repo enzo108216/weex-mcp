@@ -200,23 +200,21 @@ def _call_account_adapter(
     required_fields: tuple[str, ...],
     call: Any,
 ) -> dict[str, Any]:
-    audit = context.audit_dict()
     missing = [field for field in required_fields if not arguments.get(field)]
     if missing:
-        return error_response("missing_fields", "Account query is missing required fields.", details={"fields": missing}, audit=audit)
+        return error_response("missing_fields", "Account query is missing required fields.", details={"fields": missing})
     try:
         data = call()
     except SecretProviderError as exc:
-        return error_response(exc.code, exc.safe_message(), audit=audit)
+        return error_response(exc.code, exc.safe_message())
     except ValueError as exc:
-        return error_response("invalid_arguments", str(exc), audit=audit)
+        return error_response("invalid_arguments", str(exc))
     except WeexRestBusinessError as exc:
-        return error_response("upstream_error", "WEEX account API returned an error.", details=exc.safe_details(), audit=audit)
+        return error_response("upstream_error", "WEEX account API returned an error.", details=exc.safe_details())
     except Exception as exc:
         return error_response(
             "upstream_error",
             "Account adapter failed before returning a balance result.",
             details={"reason": exc.__class__.__name__},
-            audit=audit,
         )
-    return ok_response(data=data, audit=audit)
+    return ok_response(data=data)

@@ -14,11 +14,8 @@ _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
 _DECIMAL_STRING_PATTERN = r"^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*$"
-_OAUTH_SAFE_STRING_PATTERN = r"^[A-Za-z0-9._~-]+$"
-_MODULE_NAMES = frozenset({"broker", "market", "account", "partner", "trade"})
-_DEFAULT_MODULE_NAMES = frozenset({"broker", "market", "account", "trade"})
-_CREDENTIAL_MODE_ORDER = ("credential_ref", "encrypted_envelope", "plaintext")
-_CREDENTIAL_MODES = frozenset(_CREDENTIAL_MODE_ORDER)
+_MODULE_NAMES = frozenset({"market", "account", "partner", "trade"})
+_DEFAULT_MODULE_NAMES = frozenset({"market", "account", "trade"})
 
 
 _MCP_TOOL_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -40,68 +37,13 @@ _MCP_TOOL_OUTPUT_SCHEMA: dict[str, Any] = {
             },
             "additionalProperties": True,
         },
-        "audit": {"type": "object", "description": "Redacted request audit metadata, when applicable."},
         "request_id": {"type": "string"},
-        "preview_id": {"type": "string"},
-        "expires_at": {"type": "integer", "minimum": 0},
-        "summary": {"type": "object"},
-        "risk": {"type": "object"},
-        "user_confirmation": {"type": "object"},
-        "clarification_required": {"type": "boolean"},
-        "clarification_prompt": {"type": "string"},
-        "outcome": {
-            "type": "object",
-            "required": ["class", "write_attempted", "action"],
-            "properties": {
-                "class": {
-                    "type": "string",
-                    "enum": ["not_sent", "definitive_rejection", "accepted", "unknown", "partial"],
-                },
-                "write_attempted": {"type": "boolean"},
-                "action": {"type": "string", "minLength": 1},
-                "client_order_id": {"type": "string", "minLength": 1},
-                "operation_reference": {"type": "string", "minLength": 1},
-                "reconcile_identity": {"type": "string", "minLength": 1},
-                "items": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "required": ["class", "write_attempted", "action"],
-                        "properties": {
-                            "class": {
-                                "type": "string",
-                                "enum": ["not_sent", "definitive_rejection", "accepted", "unknown"],
-                            },
-                            "write_attempted": {"type": "boolean"},
-                            "action": {"type": "string", "minLength": 1},
-                            "client_order_id": {"type": "string", "minLength": 1},
-                            "operation_reference": {"type": "string", "minLength": 1},
-                            "reconcile_identity": {"type": "string", "minLength": 1},
-                            "error_code": {
-                                "type": "string",
-                                "pattern": r"^[A-Za-z0-9_.:-]{1,64}$",
-                            },
-                        },
-                        "anyOf": [
-                            {"required": ["client_order_id"]},
-                            {"required": ["operation_reference"]},
-                            {"required": ["reconcile_identity"]},
-                        ],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "additionalProperties": False,
-        },
     },
     "additionalProperties": True,
 }
 
 
 _TOOL_TITLES = {
-    "broker_oauth_generate_authorization_url": "Generate Broker OAuth authorization URL",
-    "broker_oauth_exchange_code_for_api_key": "Exchange Broker OAuth code for API key",
     "market_get_symbol_price": "Get symbol price",
     "market_get_server_time": "Get server time",
     "market_ping": "Test Spot connectivity",
@@ -151,14 +93,6 @@ _TOOL_TITLES = {
 
 
 _FIELD_DESCRIPTIONS = {
-    "client_id": "WEEX Broker client identifier registered for the merchant.",
-    "client_secret": "WEEX Broker client secret used only to sign the token exchange request.",
-    "redirect_uri": "Registered OAuth callback URI; the token exchange must use the exact authorization value.",
-    "oauth_security": "Complete caller-supplied OAuth state and PKCE group; omit the whole object for MCP generation.",
-    "state": "Per-authorization anti-CSRF state value managed and later verified by the merchant.",
-    "code_verifier": "PKCE verifier retained by the merchant and submitted during token exchange.",
-    "code_challenge": "Base64URL-encoded SHA-256 digest of the PKCE code_verifier, without padding.",
-    "code": "Authorization code returned to the merchant callback by WEEX.",
     "market": "WEEX market family: spot or futures.",
     "trading_mode": "Account or trading environment: live or demo.",
     "symbol": "Instrument symbol in the WEEX catalog, for example BTCUSDT.",
@@ -167,10 +101,6 @@ _FIELD_DESCRIPTIONS = {
     "price_type": "Futures price source: INDEX or MARK.",
     "interval": "K-line interval supported by the selected market.",
     "limit": "Maximum number of records requested, encoded as a decimal string.",
-    "credential": (
-        "Request-scoped WEEX credential. The default runtime path is plaintext; "
-        "credential_ref and encrypted_envelope require a custom host resolver."
-    ),
     "status": "Order query mode: open, history, or single.",
     "order_id": "WEEX order identifier.",
     "client_order_id": "Stable caller-supplied order identifier; maps to WEEX newClientOrderId for new orders.",
@@ -202,9 +132,6 @@ _FIELD_DESCRIPTIONS = {
     "sl_trigger_price": "Optional stop-loss trigger price.",
     "tp_working_type": "Take-profit trigger source: MARK_PRICE or CONTRACT_PRICE.",
     "sl_working_type": "Stop-loss trigger source: MARK_PRICE or CONTRACT_PRICE.",
-    "preview_id": "Short-lived signed confirmation credential returned by the matching trade preview.",
-    "approval_token": "Deprecated alias for preview_id accepted during client migration.",
-    "confirmation": "Explicit confirmation object; accepted must be true.",
     "margin_mode": "Futures margin mode: cross or isolated.",
     "leverage": "Requested futures leverage as a positive decimal string.",
     "cross_leverage": "Explicit cross leverage as a positive decimal string.",
@@ -216,19 +143,15 @@ _FIELD_DESCRIPTIONS = {
     "client_order_ids": "Unique caller order IDs included in this batch cancellation; maps to WEEX origClientOrderIds/origClientOrderIdList.",
     "order_kind": "Order family affected by a scoped cancellation: normal or conditional.",
     "scope": "Explicit mutation scope: one position/symbol or the whole account.",
-    "acknowledge_all_symbols": "MCP-only acknowledgement required for an account-wide Futures cancellation.",
     "conditional_type": "Futures conditional order type.",
     "trigger_price": "Positive price that triggers the conditional or TP/SL action.",
     "client_algo_id": "Stable caller-supplied identifier for a new conditional or TP/SL order; maps to WEEX clientAlgoId.",
     "preset_take_profit_price": "Optional take-profit price attached to a conditional order.",
     "preset_stop_loss_price": "Optional stop-loss price attached to a conditional order.",
-    "operation": "Typed operation performed by a combined preview/confirm tool.",
     "plan_type": "Standalone plan type: TAKE_PROFIT or STOP_LOSS.",
     "execute_price": "Execution price; zero or omission selects market execution where supported.",
     "trigger_price_type": "Trigger source: CONTRACT_PRICE or MARK_PRICE; maps to WEEX triggerPriceType.",
-    "acknowledge_full_position": "Explicit acknowledgement required when TP/SL covers the full position.",
     "position_id": "WEEX futures position identifier.",
-    "acknowledge_all_positions": "MCP-only acknowledgement required before closing all account positions.",
     "isolated_position_id": "WEEX isolated futures position identifier; maps to isolatedPositionId.",
     "amount": "Positive isolated-margin adjustment amount.",
     "adjustment": "Position-margin adjustment direction; maps to WEEX type=1 for increase and type=2 for decrease.",
@@ -241,7 +164,6 @@ _FIELD_DESCRIPTIONS = {
     "page_size": "Partner page size from 1 through 100, encoded as a decimal string.",
     "coin": "Partner commission coin filter: USDT or BTC.",
     "product_type": "Partner product family: SPOT or FUTURES.",
-    "expected_environment": "Optional Partner environment binding: partner_production or partner_test.",
 }
 
 
@@ -305,7 +227,6 @@ class ToolDefinition:
     title: str = ""
     output_schema: dict[str, Any] | None = None
     annotations: dict[str, bool] | None = None
-    allow_sensitive_success: bool = False
 
     def to_mcp_tool(self) -> dict[str, Any]:
         return {
@@ -698,93 +619,15 @@ def _set_schema_field_description(value: Any, field: str, description: str) -> N
         _set_schema_field_description(item, field, description)
 
 
-def _remove_public_schema_field(value: Any, field: str) -> None:
-    if isinstance(value, list):
-        for item in value:
-            _remove_public_schema_field(item, field)
-        return
-    if not isinstance(value, dict):
-        return
-    properties = value.get("properties")
-    if isinstance(properties, dict):
-        properties.pop(field, None)
-    required = value.get("required")
-    if isinstance(required, list):
-        value["required"] = [item for item in required if item != field]
-    for item in value.values():
-        _remove_public_schema_field(item, field)
-
-
 def build_default_registry(
     *,
     enabled_modules: Iterable[str] | None = None,
-    credential_modes: Iterable[str] | None = None,
-    allow_delegated_authorization: bool = False,
 ) -> ToolRegistry:
-    if not isinstance(allow_delegated_authorization, bool):
-        raise ValueError("allow_delegated_authorization must be a boolean.")
     active_modules = (
         _DEFAULT_MODULE_NAMES
         if enabled_modules is None
         else _projection_values(enabled_modules, supported=_MODULE_NAMES, field="enabled_modules")
     )
-    active_credential_modes = _projection_values(
-        credential_modes,
-        supported=_CREDENTIAL_MODES,
-        field="credential_modes",
-    )
-    oauth_security_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["state", "code_verifier", "code_challenge"],
-        "properties": {
-            "state": {
-                "type": "string",
-                "minLength": 22,
-                "maxLength": 128,
-                "pattern": _OAUTH_SAFE_STRING_PATTERN,
-            },
-            "code_verifier": {
-                "type": "string",
-                "minLength": 43,
-                "maxLength": 128,
-                "pattern": _OAUTH_SAFE_STRING_PATTERN,
-            },
-            "code_challenge": {
-                "type": "string",
-                "minLength": 43,
-                "maxLength": 128,
-                "pattern": _OAUTH_SAFE_STRING_PATTERN,
-            },
-        },
-    }
-    broker_oauth_authorization_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["client_id", "redirect_uri"],
-        "properties": {
-            "client_id": {"type": "string", "minLength": 1},
-            "redirect_uri": {"type": "string", "minLength": 1},
-            "oauth_security": oauth_security_schema,
-        },
-    }
-    broker_oauth_exchange_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["client_id", "client_secret", "redirect_uri", "code", "code_verifier"],
-        "properties": {
-            "client_id": {"type": "string", "minLength": 1},
-            "client_secret": {"type": "string", "minLength": 1},
-            "redirect_uri": {"type": "string", "minLength": 1},
-            "code": {"type": "string", "minLength": 1},
-            "code_verifier": {
-                "type": "string",
-                "minLength": 43,
-                "maxLength": 128,
-                "pattern": _OAUTH_SAFE_STRING_PATTERN,
-            },
-        },
-    }
     market_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
@@ -1024,74 +867,6 @@ def build_default_registry(
             {"properties": {"market": {"const": "futures"}, "catalog": {"const": "symbols"}}, "required": ["market", "catalog"]},
         ],
     }
-    credential_variants: dict[str, dict[str, Any]] = {
-        "credential_ref": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["type", "key_id", "ref"],
-            "properties": {
-                "type": {"const": "credential_ref"},
-                "key_id": {"type": "string", "minLength": 1},
-                "ref": {"type": "string", "minLength": 1},
-                "permissions": {"type": "array"},
-            },
-        },
-        "encrypted_envelope": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["type", "key_id", "ciphertext", "nonce", "alg"],
-            "properties": {
-                "type": {"const": "encrypted_envelope"},
-                "key_id": {"type": "string", "minLength": 1},
-                "ciphertext": {"type": "string", "minLength": 1},
-                "nonce": {"type": "string", "minLength": 1},
-                "alg": {"type": "string", "minLength": 1},
-                "permissions": {"type": "array"},
-            },
-        },
-        "plaintext": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["type", "api_key", "api_secret", "api_passphrase"],
-            "properties": {
-                "type": {"const": "plaintext"},
-                "api_key": {"type": "string", "minLength": 1},
-                "api_secret": {"type": "string", "minLength": 1},
-                "api_passphrase": {"type": "string", "minLength": 1},
-                "permissions": {"type": "array"},
-            },
-        },
-    }
-    credential_properties: dict[str, dict[str, Any]] = {
-        "type": {"type": "string"},
-        "key_id": {"type": "string", "minLength": 1},
-        "ref": {"type": "string", "minLength": 1},
-        "ciphertext": {"type": "string", "minLength": 1},
-        "nonce": {"type": "string", "minLength": 1},
-        "alg": {"type": "string", "minLength": 1},
-        "api_key": {"type": "string", "minLength": 1},
-        "api_secret": {"type": "string", "minLength": 1},
-        "api_passphrase": {"type": "string", "minLength": 1},
-        "permissions": {"type": "array"},
-    }
-    selected_property_names = {"type", "permissions"}
-    for mode in _CREDENTIAL_MODE_ORDER:
-        if mode in active_credential_modes:
-            selected_property_names.update(credential_variants[mode]["properties"])
-    credential_schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "oneOf": [
-            credential_variants[mode]
-            for mode in _CREDENTIAL_MODE_ORDER
-            if mode in active_credential_modes
-        ],
-        "properties": {
-            name: schema
-            for name, schema in credential_properties.items()
-            if name in selected_property_names
-        },
-    }
     partner_uid_schema = _integer_string(minimum=1, maximum=_LONG_MAX)
     partner_millisecond_schema = _integer_string(minimum=0, maximum=_LONG_MAX)
     partner_page_schema = {
@@ -1101,22 +876,15 @@ def build_default_registry(
     }
     partner_page_size_schema = _integer_string(minimum=1, maximum=100)
     partner_date_schema = {"type": "string", "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
-    partner_environment_schema = {
-        "type": "string",
-        "enum": ["partner_production", "partner_test"],
-    }
     partner_common_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["credential"],
         "properties": {
-            "credential": credential_schema,
             "uid": partner_uid_schema,
             "start_time": partner_millisecond_schema,
             "end_time": partner_millisecond_schema,
             "page": partner_page_schema,
             "page_size": partner_page_size_schema,
-            "expected_environment": partner_environment_schema,
         },
         "allOf": [_optional_time_pair_constraint()],
     }
@@ -1135,16 +903,14 @@ def build_default_registry(
     partner_sub_channel_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["credential", "product_type", "start_time", "end_time"],
+        "required": ["product_type", "start_time", "end_time"],
         "properties": {
-            "credential": credential_schema,
             "sub_uid": partner_uid_schema,
             "start_time": nullable_partner_millisecond_schema,
             "end_time": nullable_partner_millisecond_schema,
             "product_type": {"type": "string", "enum": ["SPOT", "FUTURES"]},
             "page_num": partner_page_schema,
             "page_size": partner_page_size_schema,
-            "expected_environment": partner_environment_schema,
         },
         "oneOf": [
             {
@@ -1156,12 +922,11 @@ def build_default_registry(
                 },
             },
             {
-                "required": ["product_type", "start_time", "end_time", "expected_environment"],
+                "required": ["product_type", "start_time", "end_time"],
                 "properties": {
                     "product_type": {"enum": ["SPOT", "FUTURES"]},
                     "start_time": {"enum": [None]},
                     "end_time": {"enum": [None]},
-                    "expected_environment": {"const": "partner_test"},
                 },
             },
         ],
@@ -1169,9 +934,8 @@ def build_default_registry(
     partner_verify_referrals_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["credential", "user_ids"],
+        "required": ["user_ids"],
         "properties": {
-            "credential": credential_schema,
             "user_ids": {
                 "type": "array",
                 "minItems": 1,
@@ -1179,27 +943,23 @@ def build_default_registry(
                 "uniqueItems": True,
                 "items": partner_uid_schema,
             },
-            "expected_environment": partner_environment_schema,
         },
     }
     partner_referral_assets_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["credential", "user_id", "start_time", "end_time"],
+        "required": ["user_id", "start_time", "end_time"],
         "properties": {
-            "credential": credential_schema,
             "user_id": partner_uid_schema,
             "start_time": partner_date_schema,
             "end_time": partner_date_schema,
-            "expected_environment": partner_environment_schema,
         },
     }
     partner_referral_deal_data_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["credential", "start_time", "end_time"],
+        "required": ["start_time", "end_time"],
         "properties": {
-            "credential": credential_schema,
             "user_ids": {
                 "type": "array",
                 "minItems": 1,
@@ -1207,45 +967,41 @@ def build_default_registry(
             },
             "start_time": partner_date_schema,
             "end_time": partner_date_schema,
-            "expected_environment": partner_environment_schema,
         },
     }
     account_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
+        "required": ["market", "trading_mode"],
         "properties": {
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "trading_mode": {"type": "string", "enum": ["live", "demo"]},
-            "credential": credential_schema,
         },
     }
     account_positions_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
+        "required": ["market", "trading_mode"],
         "properties": {
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "trading_mode": {"type": "string", "enum": ["live", "demo"]},
             "symbol": {"type": "string", "minLength": 1},
-            "credential": credential_schema,
         },
     }
     account_position_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "symbol", "credential"],
+        "required": ["market", "trading_mode", "symbol"],
         "properties": {
             "market": {"type": "string", "enum": ["futures"]},
             "trading_mode": {"type": "string", "enum": ["live"]},
             "symbol": {"type": "string", "minLength": 1},
-            "credential": credential_schema,
         },
     }
     account_orders_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "status", "credential"],
+        "required": ["market", "trading_mode", "status"],
         "properties": {
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "trading_mode": {"type": "string", "enum": ["live", "demo"]},
@@ -1257,13 +1013,12 @@ def build_default_registry(
             "end_time": _integer_string(minimum=0, maximum=_LONG_MAX),
             "limit": _integer_string(minimum=1, maximum=1000),
             "page": _integer_string(minimum=0, maximum=_INTEGER_MAX),
-            "credential": credential_schema,
         },
     }
     account_trades_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
+        "required": ["market", "trading_mode"],
         "properties": {
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "trading_mode": {"type": "string", "enum": ["live", "demo"]},
@@ -1272,13 +1027,12 @@ def build_default_registry(
             "start_time": _integer_string(minimum=0, maximum=_LONG_MAX),
             "end_time": _integer_string(minimum=0, maximum=_LONG_MAX),
             "limit": _integer_string(minimum=1, maximum=_INTEGER_MAX),
-            "credential": credential_schema,
         },
     }
     account_bills_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
+        "required": ["market", "trading_mode"],
         "properties": {
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "trading_mode": {"type": "string", "enum": ["live", "demo"]},
@@ -1295,36 +1049,33 @@ def build_default_registry(
             "page": _integer_string(minimum=0, maximum=_INTEGER_MAX),
             "next_key_id": _integer_string(minimum=0, maximum=_LONG_MAX),
             "next_key_time": _integer_string(minimum=0, maximum=_LONG_MAX),
-            "credential": credential_schema,
         },
     }
     account_config_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
+        "required": ["market", "trading_mode"],
         "properties": {
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "trading_mode": {"type": "string", "enum": ["live"]},
-            "credential": credential_schema,
         },
     }
     account_commission_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "symbol", "credential"],
+        "required": ["market", "trading_mode", "symbol"],
         "properties": {
             "market": {"type": "string", "enum": ["futures"]},
             "trading_mode": {"type": "string", "enum": ["live"]},
             "symbol": {"type": "string", "minLength": 1},
-            "credential": credential_schema,
         },
     }
     account_symbol_config_schema = deepcopy(account_commission_schema)
-    account_symbol_config_schema["required"] = ["market", "trading_mode", "credential"]
+    account_symbol_config_schema["required"] = ["market", "trading_mode"]
     account_conditional_orders_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "status", "credential"],
+        "required": ["market", "trading_mode", "status"],
         "properties": {
             "market": {"type": "string", "enum": ["futures"]},
             "trading_mode": {"type": "string", "enum": ["live"]},
@@ -1334,7 +1085,6 @@ def build_default_registry(
             "end_time": _integer_string(minimum=0, maximum=_LONG_MAX),
             "page": _integer_string(minimum=1, maximum=_INTEGER_MAX),
             "limit": _integer_string(minimum=1, maximum=1000),
-            "credential": credential_schema,
         },
         "oneOf": [
             {
@@ -1355,7 +1105,7 @@ def build_default_registry(
     account_transfer_records_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["market", "trading_mode", "credential"],
+        "required": ["market", "trading_mode"],
         "properties": {
             "market": {"type": "string", "enum": ["spot"]},
             "trading_mode": {"type": "string", "enum": ["live"]},
@@ -1364,7 +1114,6 @@ def build_default_registry(
             "after": _integer_string(minimum=0, maximum=_LONG_MAX),
             "before": _integer_string(minimum=0, maximum=_LONG_MAX),
             "limit": _integer_string(minimum=1, maximum=_INTEGER_MAX),
-            "credential": credential_schema,
         },
     }
     account_schema["oneOf"] = [
@@ -1492,35 +1241,7 @@ def build_default_registry(
         ]
     }]
     account_bills_schema["oneOf"] = [spot_bills_variant, futures_bills_variant]
-    partner_schemas = (
-        partner_affiliate_uids_schema,
-        partner_channel_trade_asset_schema,
-        partner_affiliate_commission_schema,
-        partner_sub_channel_schema,
-        partner_verify_referrals_schema,
-        partner_referral_assets_schema,
-        partner_referral_deal_data_schema,
-    )
-    account_schemas = (
-        account_schema,
-        account_positions_schema,
-        account_position_schema,
-        account_orders_schema,
-        account_trades_schema,
-        account_bills_schema,
-        account_config_schema,
-        account_commission_schema,
-        account_symbol_config_schema,
-        account_conditional_orders_schema,
-        account_transfer_records_schema,
-    )
-    for schema in (*partner_schemas, *account_schemas):
-        _remove_public_schema_field(schema, "credential")
-    for schema in partner_schemas:
-        _remove_public_schema_field(schema, "expected_environment")
     for schema in (
-        broker_oauth_authorization_schema,
-        broker_oauth_exchange_schema,
         market_schema,
         market_depth_schema,
         market_klines_schema,
@@ -1554,34 +1275,6 @@ def build_default_registry(
     ):
         _add_field_descriptions(schema)
     tool_definitions = [
-            ToolDefinition(
-                name="broker_oauth_generate_authorization_url",
-                module="broker",
-                permission="NONE",
-                description="Generate a stateless WEEX Broker OAuth authorization URL and complete PKCE values.",
-                input_schema=broker_oauth_authorization_schema,
-                annotations={
-                    "readOnlyHint": True,
-                    "destructiveHint": False,
-                    "idempotentHint": False,
-                    "openWorldHint": True,
-                },
-                allow_sensitive_success=True,
-            ),
-            ToolDefinition(
-                name="broker_oauth_exchange_code_for_api_key",
-                module="broker",
-                permission="CREATE_API_KEY",
-                description="Exchange a WEEX Broker OAuth authorization code and create the user's API key.",
-                input_schema=broker_oauth_exchange_schema,
-                annotations={
-                    "readOnlyHint": False,
-                    "destructiveHint": True,
-                    "idempotentHint": False,
-                    "openWorldHint": True,
-                },
-                allow_sensitive_success=True,
-            ),
             ToolDefinition(
                 name="market_get_symbol_price",
                 module="market",
@@ -1684,42 +1377,42 @@ def build_default_registry(
                 name="account_get_balance",
                 module="account",
                 permission="USER_DATA",
-                description="Get account balances using a request-level credential context.",
+                description="Get account balances using the Host-bound authenticated context.",
                 input_schema=account_schema,
             ),
             ToolDefinition(
                 name="account_get_positions",
                 module="account",
                 permission="USER_DATA",
-                description="Get futures positions using a request-level credential context.",
+                description="Get futures positions using the Host-bound authenticated context.",
                 input_schema=account_positions_schema,
             ),
             ToolDefinition(
                 name="account_get_position",
                 module="account",
                 permission="USER_DATA",
-                description="Get one live futures position using a request-level credential context.",
+                description="Get one live futures position using the Host-bound authenticated context.",
                 input_schema=account_position_schema,
             ),
             ToolDefinition(
                 name="account_get_orders",
                 module="account",
                 permission="USER_DATA",
-                description="Get open, historical, or single order information using a request-level credential context.",
+                description="Get open, historical, or single order information using the Host-bound authenticated context.",
                 input_schema=account_orders_schema,
             ),
             ToolDefinition(
                 name="account_get_trades",
                 module="account",
                 permission="USER_DATA",
-                description="Get user trade fills using a request-level credential context.",
+                description="Get user trade fills using the Host-bound authenticated context.",
                 input_schema=account_trades_schema,
             ),
             ToolDefinition(
                 name="account_get_bills",
                 module="account",
                 permission="USER_DATA",
-                description="Get account bill/income records using a request-level credential context.",
+                description="Get account bill/income records using the Host-bound authenticated context.",
                 input_schema=account_bills_schema,
             ),
             ToolDefinition(name="account_get_config", module="account", permission="USER_DATA", description="Get read-only account configuration and capabilities.", input_schema=account_config_schema),

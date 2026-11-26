@@ -156,7 +156,6 @@ class T6TradeCompatibilityTests(unittest.TestCase):
         service = build_default_service(
             settings=Settings(
                 trade_enabled=True,
-                approval_token_secret="a" * 32,
                 request_locale="zh-CN",
             )
         )
@@ -165,11 +164,11 @@ class T6TradeCompatibilityTests(unittest.TestCase):
 
     def test_trade_adapter_uses_effective_locale_for_signed_precheck(self) -> None:
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
 
         prepared_requests: list[dict[str, object]] = []
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=UnconfiguredSecretProvider(),
             locale="zh-CN",
             transport=lambda prepared, _timeout: (
                 prepared_requests.append(prepared) or b'{"canTrade":true}'

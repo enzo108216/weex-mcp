@@ -49,9 +49,9 @@ class OmittedTradeAdapterTests(unittest.TestCase):
 
     def _adapter(self, transport):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
 
-        provider = RequestSecretProvider()
+        provider = UnconfiguredSecretProvider()
         adapter = WeexTradeRestAdapter(
             secret_provider=provider,
             market_adapter=RulesAdapter(),

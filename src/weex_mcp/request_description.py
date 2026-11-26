@@ -272,11 +272,7 @@ def _local_registry(*, trade_enabled: bool) -> ToolRegistry:
     modules = {"market", "account", "partner"}
     if trade_enabled:
         modules.add("trade")
-    return build_default_registry(
-        enabled_modules=modules,
-        credential_modes={"credential_ref"},
-        allow_delegated_authorization=trade_enabled,
-    )
+    return build_default_registry(enabled_modules=modules)
 
 
 def _describe_market(

@@ -4,7 +4,6 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from .credential_context import CredentialError, reject_secret_in_query
 from .invocation_context import AuthenticatedInvocationContext
 from .response import error_response, jsonrpc_error
 from .service import McpService, build_default_service
@@ -29,10 +28,18 @@ def handle_mcp_post(
     service: McpService | None = None,
     protocol_version: str | None = None,
 ) -> HttpResponse:
-    try:
-        reject_secret_in_query(query_params or {})
-    except CredentialError as exc:
-        return HttpResponse(status=400, body=_json_body(error_response(exc.code, exc.message)))
+    # The MCP endpoint has no query-level contract. Reject the entire query so
+    # credential material cannot bypass a key-name deny-list or enter URL logs.
+    if query_params:
+        return HttpResponse(
+            status=400,
+            body=_json_body(
+                error_response(
+                    "credential_in_query",
+                    "Credential material is not allowed in URL query parameters.",
+                )
+            ),
+        )
 
     try:
         request = json.loads(raw_body.decode("utf-8"))

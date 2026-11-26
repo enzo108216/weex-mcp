@@ -85,21 +85,17 @@ class PartnerAdapterTests(unittest.TestCase):
                 page_size="10",
                 **common,
             ),
-            adapter.verify_referrals(
-                user_ids=["5", "6"], expected_environment="partner_production", **common
-            ),
+            adapter.verify_referrals(user_ids=["5", "6"], **common),
             adapter.get_referral_assets(
                 user_id="7",
                 start_time="2026-01-01",
                 end_time="2026-01-31",
-                expected_environment="partner_production",
                 **common,
             ),
             adapter.get_referral_deal_data(
                 user_ids=["8", "9"],
                 start_time="2026-02-01",
                 end_time="2026-02-28",
-                expected_environment="partner_production",
                 **common,
             ),
         ]
@@ -230,11 +226,6 @@ class PartnerAdapterTests(unittest.TestCase):
                 product_type="SPOT",
                 start_time=None,
                 end_time=None,
-                expected_environment="partner_test",
-                context=self._context(),
-            ),
-            lambda: test_adapter.get_affiliate_uids(
-                expected_environment="partner_production",
                 context=self._context(),
             ),
         )
@@ -283,38 +274,6 @@ class PartnerAdapterTests(unittest.TestCase):
                         secret_provider=provider,
                         timeout_seconds=timeout_seconds,
                     )
-
-    def test_expected_environment_binds_all_partner_methods_before_credentials(self):
-        from weex_mcp.adapters.partner import PartnerAdapterError, WeexPartnerRestAdapter
-
-        provider = FakeSecretProvider()
-        adapter = WeexPartnerRestAdapter(secret_provider=provider)
-        invalid_calls = (
-            lambda: adapter.verify_referrals(
-                user_ids=["1"],
-                expected_environment="partner_test",
-                                context=self._context(),
-            ),
-            lambda: adapter.get_referral_assets(
-                user_id="1",
-                start_time="2026-01-01",
-                end_time="2026-01-31",
-                expected_environment="partner_test",
-                                context=self._context(),
-            ),
-            lambda: adapter.get_referral_deal_data(
-                start_time="2026-01-01",
-                end_time="2026-01-31",
-                expected_environment="partner_test",
-                                context=self._context(),
-            ),
-        )
-        for call in invalid_calls:
-            with self.subTest(call=call):
-                with self.assertRaises(PartnerAdapterError) as ctx:
-                    call()
-                self.assertEqual(ctx.exception.code, "expected_partner_environment_mismatch")
-        self.assertEqual(provider.calls, [])
 
     def test_partner_timeout_is_single_attempt_and_errors_are_stable_and_redacted(self):
         from weex_mcp.adapters.partner import PartnerAdapterError, WeexPartnerRestAdapter

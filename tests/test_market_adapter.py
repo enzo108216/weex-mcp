@@ -313,7 +313,7 @@ class MarketAdapterTests(unittest.TestCase):
         self.assertEqual(futures_time["endpoint"], "market.get_server_time")
         self.assertTrue(ping["reachable"])
         self.assertEqual(ping["endpoint"], "spot.config.ping")
-        self.assertEqual(ping["raw"], {})
+        self.assertNotIn("raw", ping)
 
         invalid_times = (True, 1.5, -1, 9_223_372_036_854_775_808, "01")
         for server_time in invalid_times:
@@ -429,7 +429,7 @@ class MarketAdapterTests(unittest.TestCase):
                 {"symbol": "BTCUSDT", "price": "1"},
             ],
         )
-        self.assertEqual(result["raw"], json.loads(response_body))
+        self.assertNotIn("raw", result)
 
         invalid_bodies = (
             b"[]",
@@ -477,7 +477,7 @@ class MarketAdapterTests(unittest.TestCase):
                 {"symbol": "ETHUSDT", "price": "2"},
             ],
         )
-        self.assertEqual(result["raw"], json.loads(response_body))
+        self.assertNotIn("raw", result)
         self.assertNotIn("symbol", result)
         self.assertNotIn("symbols", result)
 

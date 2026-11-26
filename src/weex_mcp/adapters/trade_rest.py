@@ -942,7 +942,7 @@ class WeexTradeRestAdapter:
                 unknown_message="WEEX account mutation result is unknown.",
                 details=mutation_details,
             ) from exc
-        result = {"status": "accepted", "success": True, "raw": payload}
+        result = {"status": "accepted", "success": True}
         result["_outcome"] = _accepted_mutation_outcome(
             action=expected_action,
             result=result,
@@ -3014,7 +3014,6 @@ def _normalize_order_confirm_result(
         "client_order_id": returned_client_order_id or requested_client_order_id,
         "status": "accepted",
         "success": True,
-        "raw": payload,
     }
 
 
@@ -3074,7 +3073,6 @@ def _normalize_cancel_confirm_result(
         "client_order_id": returned_client_order_id or requested_client_order_id,
         "status": "canceled",
         "success": True,
-        "raw": payload,
     }
 
 
@@ -3276,7 +3274,7 @@ def _normalized_item_result(
     return result
 
 
-def _aggregate_items(*, action: str, endpoint: str, items: list[dict[str, Any]], raw: Any) -> dict[str, Any]:
+def _aggregate_items(*, action: str, endpoint: str, items: list[dict[str, Any]]) -> dict[str, Any]:
     succeeded = sum(item.get("ok") is True for item in items)
     failed = len(items) - succeeded
     return {
@@ -3288,7 +3286,6 @@ def _aggregate_items(*, action: str, endpoint: str, items: list[dict[str, Any]],
         "items": items,
         "status": "accepted" if failed == 0 else "partially_accepted",
         "success": True,
-        "raw": raw,
     }
 
 
@@ -3362,7 +3359,7 @@ def _normalize_mutation_result(
                 "requested_order_id" if identity_kind == "order_id" else "client_order_id"
             ] = requested_identifier
             normalized.append(item_result)
-        return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+        return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action == "cancel_scope":
         raw_items = _extract_result_items(payload)
@@ -3371,7 +3368,6 @@ def _normalize_mutation_result(
                 action=action,
                 endpoint=endpoint,
                 items=[],
-                raw=payload,
             )
         normalized = []
         for item in raw_items:
@@ -3381,7 +3377,7 @@ def _normalize_mutation_result(
             if market == "futures" and item.get("success") not in {True, False}:
                 raise WeexRestBusinessError(code="invalid_response", message="WEEX scope-cancel item lacked a success boolean.", payload=payload)
             normalized.append(_normalized_item_result(item, success=success))
-        return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+        return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action in {"conditional_order", "conditional_cancel"}:
         item = _extract_mapping_payload(payload)
@@ -3395,7 +3391,7 @@ def _normalize_mutation_result(
                 payload=payload,
             )
         item_result = _normalized_item_result(item, success=True)
-        return {"action": action, "endpoint": endpoint, **item_result, "status": "accepted", "success": True, "raw": payload}
+        return {"action": action, "endpoint": endpoint, **item_result, "status": "accepted", "success": True}
 
     if action == "tp_sl":
         if endpoint == FUTURES_PLACE_TP_SL_PATH:
@@ -3411,11 +3407,11 @@ def _normalize_mutation_result(
                 if item.get("success") not in {True, False}:
                     raise WeexRestBusinessError(code="invalid_response", message="WEEX TP/SL item lacked a success boolean.", payload=payload)
                 normalized.append(_normalized_item_result(item, success=item["success"] is True))
-            return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+            return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
         item = _extract_mapping_payload(payload)
         if item.get("success") is not True:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX TP/SL modification lacked success evidence.", payload=payload)
-        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True, "raw": payload}
+        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True}
 
     if action == "close_positions":
         raw_items = _extract_result_items(payload)
@@ -3424,7 +3420,6 @@ def _normalize_mutation_result(
                 action=action,
                 endpoint=endpoint,
                 items=[],
-                raw=payload,
             )
         if not raw_items:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX closePositions returned no result.", payload=payload)
@@ -3443,13 +3438,13 @@ def _normalize_mutation_result(
             if item.get("success") not in {True, False}:
                 raise WeexRestBusinessError(code="invalid_response", message="WEEX closePositions item lacked success evidence.", payload=payload)
             normalized.append(_normalized_item_result(item, success=success, order_id_field="successOrderId"))
-        return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+        return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action in {"position_margin", "auto_append_margin"}:
         item = _extract_mapping_payload(payload)
         if not _has_success_code(payload, endpoint=endpoint) and item.get("success") is not True:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX account mutation lacked a known success code.", payload=payload)
-        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True, "raw": payload}
+        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True}
 
     raise ValueError("Unsupported mutation response action.")
 

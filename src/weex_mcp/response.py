@@ -13,18 +13,6 @@ def ok_response(**fields: Any) -> dict[str, Any]:
     return redact_secrets(result)
 
 
-def sensitive_ok_response(**fields: Any) -> dict[str, Any]:
-    """Build an intentionally unredacted success payload for allowlisted tools.
-
-    The service must still opt the tool definition into sensitive success
-    output. Errors and all other tools continue through the default redactor.
-    """
-
-    result: dict[str, Any] = {"ok": True}
-    result.update(fields)
-    return result
-
-
 def error_response(
     code: str,
     message: str,

@@ -544,7 +544,6 @@ class AsgiAppTests(unittest.TestCase):
         service = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
             account_adapter=AccountAdapter(),
         )
@@ -647,21 +646,11 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("tools", json.loads(body)["result"])
 
-    def test_modern_http_broker_oauth_success_returns_only_approved_sensitive_output(self):
+    def test_modern_http_broker_oauth_tool_is_unavailable(self):
         from weex_mcp.asgi_app import build_asgi_app
-        from weex_mcp.service import build_default_service
 
-        class BrokerAdapter:
-            def generate_authorization_url(self, **kwargs):
-                raise AssertionError("unexpected generate call")
-
-            def exchange_code_for_api_key(self, **kwargs):
-                return {
-                    "api_key": "AK_MODERN",
-                    "api_secret": "SK_MODERN",
-                    "api_passphrase": "PP_MODERN",
-                }
-
+        # Contraction negative fixture: the former OAuth tool cannot be
+        # discovered or dispatched by the public HTTP composition.
         name = "broker_oauth_exchange_code_for_api_key"
         body = self._modern_body(
             request_id="broker-modern",
@@ -679,7 +668,7 @@ class AsgiAppTests(unittest.TestCase):
         )
         status, response_body, _sent = asyncio.run(
             call_asgi(
-                build_asgi_app(service=build_default_service(broker_oauth_adapter=BrokerAdapter())),
+                build_asgi_app(),
                 body=body,
                 headers=self._context_headers()
                 + [(b"mcp-method", b"tools/call"), (b"mcp-name", name.encode("ascii"))],
@@ -690,8 +679,7 @@ class AsgiAppTests(unittest.TestCase):
         payload = json.loads(response_body)
         serialized = json.dumps(payload, sort_keys=True)
         self.assertEqual(status, 200)
-        for expected in ("AK_MODERN", "SK_MODERN", "PP_MODERN"):
-            self.assertIn(expected, serialized)
+        self.assertEqual(payload["error"]["code"], -32602)
         for forbidden in ("CLIENT_SECRET_INPUT", "AUTHORIZATION_CODE_INPUT"):
             self.assertNotIn(forbidden, serialized)
 

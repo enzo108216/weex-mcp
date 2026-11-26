@@ -216,7 +216,7 @@ class AccountAdapterTests(unittest.TestCase):
         self.assertEqual(result["symbol"], "BTCUSDT")
         self.assertEqual(result["positions"], [{"symbol": "BTCUSDT", "positionAmt": "1"}])
         self.assertEqual(result["endpoint"], "account.get_single_position")
-        self.assertEqual(result["raw"], [{"symbol": "BTCUSDT", "positionAmt": "1"}])
+        self.assertNotIn("raw", result)
 
         empty = WeexAccountRestAdapter(
             secret_provider=FakeSecretProvider(),
@@ -689,7 +689,6 @@ class AccountAdapterTests(unittest.TestCase):
         service = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
             account_adapter=adapter,
         )
@@ -722,7 +721,7 @@ class AccountAdapterTests(unittest.TestCase):
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.adapters.account import WeexAccountRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
         from weex_mcp.service import build_default_service
         from weex_mcp.tool_registry import build_default_registry
 
@@ -733,13 +732,12 @@ class AccountAdapterTests(unittest.TestCase):
             return b'{"balances": []}'
 
         adapter = WeexAccountRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=UnconfiguredSecretProvider(),
             transport=transport,
         )
         response = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             ),
             account_adapter=adapter,
         ).handle_jsonrpc(
@@ -781,7 +779,6 @@ class AccountAdapterTests(unittest.TestCase):
         service = build_default_service(
             registry=build_default_registry(
                 enabled_modules={"market", "account"},
-                credential_modes={"credential_ref"},
             )
         )
         response = service.handle_jsonrpc(

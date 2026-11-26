@@ -7,8 +7,6 @@ class ToolSchemaTests(unittest.TestCase):
 
         local_registry = build_default_registry(
             enabled_modules={"market", "account", "trade"},
-            credential_modes={"credential_ref"},
-            allow_delegated_authorization=True,
         )
         local_tools = {tool["name"]: tool for tool in local_registry.list_tools()}
         self.assertEqual(len(local_tools), 38)
@@ -21,7 +19,7 @@ class ToolSchemaTests(unittest.TestCase):
         )
 
         default_tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
-        self.assertEqual(len(default_tools), 40)
+        self.assertEqual(len(default_tools), 38)
         self.assertEqual(
             default_tools["account_get_balance"]["inputSchema"],
             local_tools["account_get_balance"]["inputSchema"],
@@ -56,22 +54,17 @@ class ToolSchemaTests(unittest.TestCase):
         self.assertNotIn("confirmation", direct_schema["properties"])
         self.assertNotIn("preview_id", direct_schema["properties"])
 
-    def test_registry_projection_rejects_empty_or_unknown_modules_and_credential_modes(self):
+    def test_registry_projection_rejects_empty_or_unknown_modules(self):
         from weex_mcp.tool_registry import build_default_registry
 
         invalid_cases = (
             ({"enabled_modules": set()}, "enabled_modules"),
             ({"enabled_modules": {"market", "unknown"}}, "enabled_modules"),
-            ({"credential_modes": set()}, "credential_modes"),
-            ({"credential_modes": {"plaintext", "unknown"}}, "credential_modes"),
         )
         for kwargs, message in invalid_cases:
             with self.subTest(kwargs=kwargs):
-                try:
-                    with self.assertRaisesRegex(ValueError, message):
-                        build_default_registry(**kwargs)
-                except TypeError as exc:
-                    self.fail(f"registry projection API is missing: {exc}")
+                with self.assertRaisesRegex(ValueError, message):
+                    build_default_registry(**kwargs)
 
     def test_tools_call_rejects_unknown_top_level_arguments_before_adapter(self):
         from tests.context_helpers import authenticated_context

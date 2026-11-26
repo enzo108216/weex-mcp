@@ -204,18 +204,6 @@ class SecretProviderTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.code, "credential_invalid")
 
-    def test_plaintext_provider_is_no_longer_a_request_boundary(self):
-        from tests.context_helpers import authenticated_context
-
-        from weex_mcp.secret_provider import PlaintextSecretProvider, SecretProviderError
-
-        with self.assertRaises(SecretProviderError) as ctx:
-            PlaintextSecretProvider().resolve(
-                invocation_context=authenticated_context(),
-                required_capabilities=frozenset({"accountDetails"}),
-            )
-        self.assertEqual(ctx.exception.code, "credential_invalid")
-
     def test_unconfigured_secret_provider_fails_closed(self):
         from tests.context_helpers import authenticated_context
 

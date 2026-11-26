@@ -71,7 +71,7 @@ class PackageContractTests(unittest.TestCase):
             self.assertIn("BC-ERR-001", text)
             self.assertIn("BC-PARTNER-001", text)
             self.assertIn(
-                "sha256:bf2e49afa2111210977c21399ec6af4083752811290eae7e9afee8c14861be90",
+                "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
                 text,
             )
             self.assertIn("not active runtime behavior", text)
@@ -130,7 +130,7 @@ class PackageContractTests(unittest.TestCase):
         deployment = (ROOT / "DEPLOYMENT.md").read_text()
         self.assertIn("weex-mcp serve", readme)
         self.assertIn("build_asgi_app", readme)
-        self.assertIn("WEEX_APPROVAL_TOKEN_SECRET", deployment)
+        self.assertNotIn("WEEX_APPROVAL_TOKEN_SECRET", deployment)
         self.assertIn("WEEX_SERVICE_AUTH_TOKEN", deployment)
         self.assertIn("WEEX_SPOT_BASE_URL", deployment)
         self.assertIn("WEEX_FUTURES_BASE_URL", deployment)
@@ -144,7 +144,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("twine check dist/*", workflow)
         self.assertIn("docker build", workflow)
 
-    def test_ci_lints_the_demo_smoke_script(self):
+    def test_ci_lints_source_tests_and_scripts(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         self.assertRegex(workflow, r"ruff check[^\n]*src[^\n]*tests[^\n]*scripts")
 
@@ -152,10 +152,10 @@ class PackageContractTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         self.assertIn("WEEX_MCP_ENV_FILE=.env.example", workflow)
 
-    def test_docker_compose_contract_has_cloud_secrets_port_and_readiness(self):
+    def test_docker_compose_contract_has_service_secret_port_and_readiness(self):
         compose = (ROOT / "compose.yaml").read_text()
         self.assertIn("env_file:", compose)
-        self.assertIn("WEEX_APPROVAL_TOKEN_SECRET", compose)
+        self.assertNotIn("WEEX_APPROVAL_TOKEN_SECRET", compose)
         self.assertIn("WEEX_SERVICE_AUTH_TOKEN", compose)
         self.assertIn("WEEX_MCP_PORT", compose)
         self.assertIn("/readyz", compose)
@@ -167,7 +167,6 @@ class PackageContractTests(unittest.TestCase):
             for line in (ROOT / ".env.example").read_text().splitlines()
             if line and not line.startswith("#") and "=" in line
         )
-        self.assertEqual(example_values["WEEX_APPROVAL_TOKEN_SECRET"], "")
         self.assertEqual(example_values["WEEX_SERVICE_AUTH_TOKEN"], "")
         self.assertEqual(example_values.get("WEEX_MCP_BIND_HOST"), "127.0.0.1")
         self.assertEqual(example_values.get("WEEX_SPOT_BASE_URL"), "https://api-spot.weex.com")
@@ -182,7 +181,6 @@ class PackageContractTests(unittest.TestCase):
             self.skipTest("Docker Compose is not installed")
 
         shell_settings = {
-            "WEEX_APPROVAL_TOKEN_TTL_SECONDS": "321",
             "WEEX_ALLOWED_ORIGINS": "https://client.example.com",
             "WEEX_MAX_REQUEST_BYTES": "2097152",
             "WEEX_MARKET_TIMEOUT_SECONDS": "7.5",
@@ -196,7 +194,6 @@ class PackageContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="weex-mcp-compose-test-") as temp_dir:
             env_file = pathlib.Path(temp_dir) / "compose.env"
             env_file.write_text(
-                "WEEX_APPROVAL_TOKEN_SECRET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
                 "WEEX_SERVICE_AUTH_TOKEN=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n"
                 "WEEX_SPOT_BASE_URL=https://api-spot.weex.com\n"
                 "WEEX_FUTURES_BASE_URL=https://api-contract.weex.com\n"
@@ -266,9 +263,7 @@ class PackageContractTests(unittest.TestCase):
                 for line in generated.splitlines()
                 if line and not line.startswith("#") and "=" in line
             )
-            self.assertGreaterEqual(len(values["WEEX_APPROVAL_TOKEN_SECRET"]), 32)
             self.assertGreaterEqual(len(values["WEEX_SERVICE_AUTH_TOKEN"]), 32)
-            self.assertNotEqual(values["WEEX_APPROVAL_TOKEN_SECRET"], values["WEEX_SERVICE_AUTH_TOKEN"])
             self.assertEqual(values["WEEX_TRADE_ENABLED"], "false")
             self.assertEqual(values["WEEX_MCP_PORT"], "19080")
             self.assertEqual(values["WEEX_MCP_HOST_PORT"], "19081")
@@ -278,7 +273,6 @@ class PackageContractTests(unittest.TestCase):
             self.assertIn("--wait", log_path.read_text())
 
             env_file.write_text(
-                "WEEX_APPROVAL_TOKEN_SECRET=keep-me\n"
                 "WEEX_SERVICE_AUTH_TOKEN=keep-me-too\n"
                 "WEEX_MCP_HOST_PORT=18081\n"
             )
@@ -289,7 +283,6 @@ class PackageContractTests(unittest.TestCase):
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertEqual(
                 env_file.read_text(),
-                "WEEX_APPROVAL_TOKEN_SECRET=keep-me\n"
                 "WEEX_SERVICE_AUTH_TOKEN=keep-me-too\n"
                 "WEEX_MCP_HOST_PORT=18081\n",
             )
@@ -310,12 +303,12 @@ class PackageContractTests(unittest.TestCase):
 
         self.assertEqual(Settings().server_version, __version__)
 
-    def test_deployment_rollback_uses_preview_id_as_the_primary_contract(self):
+    def test_deployment_rollback_uses_versioned_direct_grant_contract(self):
         deployment = (ROOT / "DEPLOYMENT.md").read_text()
 
-        self.assertIn("`preview_id`", deployment)
-        self.assertIn("deprecated compatibility alias", deployment)
-        self.assertNotIn("complete parameters plus `approval_token`", deployment)
+        self.assertIn("Direct", deployment)
+        self.assertIn("grant", deployment)
+        self.assertNotIn("approval_token", deployment)
 
     def test_stdio_cli_negotiates_legacy_protocol_and_lists_tools(self):
         requests = "\n".join(
@@ -385,7 +378,6 @@ class PackageContractTests(unittest.TestCase):
             {
                 "PYTHONPATH": str(ROOT / "src"),
                 "WEEX_TRADE_ENABLED": "true",
-                "WEEX_APPROVAL_TOKEN_SECRET": "s" * 32,
             }
         )
 

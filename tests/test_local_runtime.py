@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import json
 import unittest
-from unittest.mock import patch
 
 
 class LocalRuntimeTests(unittest.TestCase):
@@ -24,15 +22,12 @@ class LocalRuntimeTests(unittest.TestCase):
         from weex_mcp.settings import Settings
 
         local = self._local_module()
-        with patch("weex_mcp.service.WeexBrokerOAuthAdapter") as broker_adapter:
-            service = local.build_local_user_service(
-                settings=Settings(trade_enabled=trade_enabled),
-                secret_provider=UnconfiguredSecretProvider(),
-                account_adapter=account_adapter,
-                partner_adapter=partner_adapter,
-            )
-        broker_adapter.assert_not_called()
-        return service
+        return local.build_local_user_service(
+            settings=Settings(trade_enabled=trade_enabled),
+            secret_provider=UnconfiguredSecretProvider(),
+            account_adapter=account_adapter,
+            partner_adapter=partner_adapter,
+        )
 
     def test_local_service_projects_catalog_credentials_and_discovery(self):
         service = self._build_service(trade_enabled=False)
@@ -217,91 +212,6 @@ class LocalRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(plaintext["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
         self.assertEqual(adapter.calls, 1)
-
-    def test_local_approval_binding_is_route_bound_and_cross_instance_stable(self):
-        from weex_mcp.approval_token import ApprovalTokenError
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.settings import Settings
-
-        local = self._local_module()
-        settings = Settings(
-            trade_enabled=True,
-            approval_token_secret="s" * 32,
-            spot_base_url="https://local-spot.weex.tech/",
-            futures_base_url="https://local-futures.weex.tech/",
-        )
-        first = local.build_local_user_service(
-            settings=settings,
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        second = local.build_local_user_service(
-            settings=settings,
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        token = first.approval_codec.issue(
-            action="order",
-            credential_fingerprint="fp_credential",
-            summary={"action": "order"},
-            risk={"status": "review_required"},
-            risk_signature="risk-1",
-        )
-
-        claims = second.approval_codec.verify(token)
-        self.assertEqual(claims["binding"].get("host_kind"), "local_user")
-        self.assertTrue(str(claims["binding"].get("route_fingerprint") or "").startswith("fp_"))
-        serialized_binding = json.dumps(claims["binding"], sort_keys=True)
-        self.assertNotIn(settings.spot_base_url, serialized_binding)
-        self.assertNotIn(settings.futures_base_url, serialized_binding)
-
-        changed_route = local.build_local_user_service(
-            settings=Settings(
-                trade_enabled=True,
-                approval_token_secret="s" * 32,
-                spot_base_url="https://other-spot.weex.tech",
-                futures_base_url=settings.futures_base_url,
-            ),
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        with self.assertRaises(ApprovalTokenError):
-            changed_route.approval_codec.verify(token)
-
-    def test_same_secret_local_token_is_rejected_by_broker_composition(self):
-        from weex_mcp.approval_token import ApprovalTokenError
-        from weex_mcp.cloud import build_cloud_app
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.settings import Settings
-
-        local = self._local_module()
-        origin_settings = Settings(
-            trade_enabled=True,
-            approval_token_secret="s" * 32,
-            spot_base_url="https://api-spot.weex.com",
-            futures_base_url="https://api-contract.weex.com",
-        )
-        local_service = local.build_local_user_service(
-            settings=origin_settings,
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        token = local_service.approval_codec.issue(
-            action="order",
-            credential_fingerprint="fp_credential",
-            summary={"action": "order"},
-            risk={"status": "review_required"},
-            risk_signature="risk-1",
-        )
-        environment = {
-            "WEEX_APPROVAL_TOKEN_SECRET": "s" * 32,
-            "WEEX_SERVICE_AUTH_TOKEN": "t" * 32,
-            "WEEX_TRADE_ENABLED": "true",
-            "WEEX_SPOT_BASE_URL": origin_settings.spot_base_url,
-            "WEEX_FUTURES_BASE_URL": origin_settings.futures_base_url,
-        }
-        with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
-            broker_service = build_cloud_app(environment)
-
-        with self.assertRaises(ApprovalTokenError):
-            broker_service.approval_codec.verify(token)
-
 
 if __name__ == "__main__":
     unittest.main()

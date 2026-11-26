@@ -6,7 +6,7 @@ from typing import Any
 
 MANIFEST_VERSION = 1
 TOOL_CONTRACT_VERSION = "1"
-_RUNTIME_PROFILES = frozenset({"default", "local_user", "broker_server"})
+_RUNTIME_PROFILES = frozenset({"default", "local_user"})
 _BOUNDARY_CANDIDATE_VERSIONS = {
     "package": "0.3.0",
     "tool_contract": "2",
@@ -48,7 +48,7 @@ def build_compatibility_manifest(
     if not isinstance(package_version, str) or not package_version.strip():
         raise ValueError("package_version must be a non-empty string.")
     if runtime_profile not in _RUNTIME_PROFILES:
-        raise ValueError("runtime_profile must be default, local_user, or broker_server.")
+        raise ValueError("runtime_profile must be default or local_user.")
     if not isinstance(tools, list):
         raise ValueError("tools must be a list.")
 
@@ -192,10 +192,7 @@ def _validate_runtime_profile(
 ) -> None:
     if runtime_profile == "default":
         return
-    base_modules = {
-        "local_user": {"account", "market", "partner"},
-        "broker_server": {"account", "broker", "market"},
-    }[runtime_profile]
+    base_modules = {"account", "market", "partner"}
     expected_modules = base_modules | ({"trade"} if trade_enabled else set())
     expected_modes: set[str] = set()
     expected_delegated = False

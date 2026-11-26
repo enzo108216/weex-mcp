@@ -142,8 +142,6 @@ class DirectTradeCatalogTests(unittest.TestCase):
 
         return build_default_registry(
             enabled_modules={"market", "account", "partner", "trade"},
-            credential_modes={"credential_ref"},
-            allow_delegated_authorization=True,
         )
 
     def test_catalog_replaces_legacy_trade_aliases_with_14_direct_tools(self) -> None:

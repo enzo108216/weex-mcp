@@ -17,7 +17,6 @@ _PARTNER_ERROR_MESSAGES = {
     "partner_response_schema_error": "WEEX Partner response schema validation failed.",
     "partner_redirect_forbidden": "WEEX Partner redirect was rejected.",
     "partner_output_redaction_failed": "WEEX Partner output safety validation failed.",
-    "expected_partner_environment_mismatch": "Partner environment did not match the expected environment.",
     "partner_test_time_binding_required": "Partner test null-time binding was not satisfied.",
     "partner_adapter_error": "WEEX Partner adapter failed.",
 }
@@ -179,14 +178,12 @@ def _call_partner_adapter(
     required_fields: tuple[str, ...],
     call: Any,
 ) -> dict[str, Any]:
-    audit = context.audit_dict()
     missing = [field for field in required_fields if field not in arguments]
     if missing:
         return error_response(
             "missing_fields",
             "Partner query is missing required fields.",
             details={"fields": missing},
-            audit=audit,
         )
     try:
         data = call()
@@ -196,7 +193,7 @@ def _call_partner_adapter(
             if isinstance(exc.code, str) and exc.code in _CREDENTIAL_ERROR_MESSAGES
             else "credential_resolution_failed"
         )
-        return error_response(code, _CREDENTIAL_ERROR_MESSAGES[code], audit=audit)
+        return error_response(code, _CREDENTIAL_ERROR_MESSAGES[code])
     except PartnerAdapterError as exc:
         code = (
             exc.code
@@ -207,22 +204,19 @@ def _call_partner_adapter(
             code,
             _PARTNER_ERROR_MESSAGES[code],
             details=exc.safe_details(),
-            audit=audit,
         )
     except ValueError:
         return error_response(
             "invalid_arguments",
             "Partner query arguments are invalid.",
             details={"reason": "ValueError"},
-            audit=audit,
         )
     except Exception:
         return error_response(
             "partner_adapter_error",
             "WEEX Partner adapter failed.",
-            audit=audit,
         )
-    return ok_response(data=data, audit=audit)
+    return ok_response(data=data)
 
 
 def _required_text(arguments: dict[str, Any], field: str) -> str:
