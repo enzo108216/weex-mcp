@@ -45,7 +45,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             {
                 "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
                 "schema_version": 1,
-                "boundary_contract_digest": "sha256:bf2e49afa2111210977c21399ec6af4083752811290eae7e9afee8c14861be90",
+                "boundary_contract_digest": "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
                 "direct_tools_digest": "sha256:7a25945e4f879fa21d5442fd8741c1d0331d510b1f2b7a38a204cb36eee2831f",
                 "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
                 "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
