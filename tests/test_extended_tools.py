@@ -219,6 +219,24 @@ class ExtendedToolTests(unittest.TestCase):
             },
             context=self._context(),
         )
+        spot_bills = service.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": "account-spot-bill-cursors",
+                "method": "tools/call",
+                "params": {
+                    "name": "account_get_bills",
+                    "arguments": {
+                        "market": "spot",
+                        "trading_mode": "live",
+                        "bill_type": "account",
+                        "after": "900",
+                        "before": "100",
+                    },
+                },
+            },
+            context=self._context(),
+        )
 
         self.assertEqual(orders["result"]["data"]["filters"]["page"], "2")
         for field, value in {
@@ -228,3 +246,6 @@ class ExtendedToolTests(unittest.TestCase):
             "next_key_time": "88",
         }.items():
             self.assertEqual(bills["result"]["data"]["filters"][field], value)
+        self.assertTrue(spot_bills["result"]["ok"], spot_bills["result"])
+        self.assertEqual(spot_bills["result"]["data"]["filters"]["after"], "900")
+        self.assertEqual(spot_bills["result"]["data"]["filters"]["before"], "100")

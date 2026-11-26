@@ -13,6 +13,37 @@ _DAY_MS = 24 * 60 * 60 * 1000
 _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
+_MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
+_FUTURES_INCOME_TYPES = (
+    "unknown_collateral_transaction_type",
+    "deposit",
+    "withdraw",
+    "transfer_in",
+    "transfer_out",
+    "margin_move_in",
+    "margin_move_out",
+    "position_open_long",
+    "position_open_short",
+    "position_close_long",
+    "position_close_short",
+    "position_funding",
+    "order_fill_fee_income",
+    "order_liquidate_fee_income",
+    "start_liquidate",
+    "finish_liquidate",
+    "order_fix_margin_amount",
+    "trace_trading_profit_pay",
+    "trace_trading_profit_receive",
+    "tracking_follow_pay",
+    "tracking_system_pre_receive",
+    "tracking_follow_back",
+    "tracking_trader_income",
+    "tracking_system_back",
+    "tracking_system_give",
+    "tracking_trader_share",
+    "tracking_third_party_share",
+)
+_SPOT_TAX_MONTH_PATTERN = r"^(?:202[1-9]|20[3-9][0-9]|2[1-9][0-9]{2}|[3-9][0-9]{3})-(?:0[1-9]|1[0-2])$"
 _DECIMAL_STRING_PATTERN = r"^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*$"
 _MODULE_NAMES = frozenset({"market", "account", "partner", "trade"})
 _DEFAULT_MODULE_NAMES = frozenset({"market", "account", "trade"})
@@ -111,13 +142,13 @@ _FIELD_DESCRIPTIONS = {
     "coin_id": "Spot bill coin identifier, encoded as a decimal string.",
     "asset": "Asset or coin filter used by the selected account endpoint.",
     "biz_type": "Spot bill business type filter.",
-    "income_type": "Futures income type filter.",
-    "month": "Spot tax month in YYYY-MM format.",
+    "income_type": "Canonical Futures income type filter.",
+    "month": "Spot tax month in YYYY-MM format, not earlier than 2021-01.",
     "next_key_id": "Futures income pagination cursor identifier.",
     "next_key_time": "Futures income pagination cursor timestamp.",
     "from_type": "Source account type filter for Spot transfer records.",
-    "after": "Return records created after this Unix millisecond timestamp.",
-    "before": "Return records created before this Unix millisecond timestamp.",
+    "after": "Spot account-bill after cursor ID.",
+    "before": "Spot account-bill before cursor ID.",
     "mode": "Operation mode selected by this typed tool.",
     "kind": "Typed endpoint variant selected by this tool.",
     "catalog": "Catalog family to return: coins or API-tradable symbols.",
@@ -806,9 +837,7 @@ def build_default_registry(
             {
                 "required": ["mode", "symbol"],
                 "properties": {"mode": {"const": "history"}},
-                "allOf": [
-                    {"oneOf": [{"required": ["start_time", "end_time"]}, {"allOf": [{"not": {"required": ["start_time"]}}, {"not": {"required": ["end_time"]}}]}]},
-                ],
+                "allOf": [_openapi_history_time_constraint(allow_end_only=False)],
                 "x-weex-maxTimeRangeMs": 7 * _DAY_MS,
             },
         ],
@@ -1040,11 +1069,13 @@ def build_default_registry(
             "coin_id": _integer_string(minimum=0, maximum=_INTEGER_MAX),
             "asset": {"type": "string", "minLength": 1},
             "biz_type": {"type": "string", "minLength": 1},
-            "income_type": {"type": "string", "minLength": 1},
+            "income_type": {"type": "string", "enum": list(_FUTURES_INCOME_TYPES)},
             "symbol": {"type": "string", "minLength": 1},
             "start_time": _integer_string(minimum=0, maximum=_LONG_MAX),
             "end_time": _integer_string(minimum=0, maximum=_LONG_MAX),
-            "month": {"type": "string", "pattern": r"^[0-9]{4}-(?:0[1-9]|1[0-2])$"},
+            "after": _integer_string(minimum=0, maximum=_LONG_MAX),
+            "before": _integer_string(minimum=0, maximum=_LONG_MAX),
+            "month": {"type": "string", "pattern": _SPOT_TAX_MONTH_PATTERN},
             "limit": _integer_string(minimum=1, maximum=200),
             "page": _integer_string(minimum=0, maximum=_INTEGER_MAX),
             "next_key_id": _integer_string(minimum=0, maximum=_LONG_MAX),
@@ -1111,8 +1142,14 @@ def build_default_registry(
             "trading_mode": {"type": "string", "enum": ["live"]},
             "coin_id": _integer_string(minimum=0, maximum=_INTEGER_MAX),
             "from_type": {"type": "string", "minLength": 1},
-            "after": _integer_string(minimum=0, maximum=_LONG_MAX),
-            "before": _integer_string(minimum=0, maximum=_LONG_MAX),
+            "after": {
+                **_integer_string(minimum=0, maximum=_LONG_MAX),
+                "description": "Inclusive lower bound in Unix milliseconds.",
+            },
+            "before": {
+                **_integer_string(minimum=0, maximum=_LONG_MAX),
+                "description": "Inclusive upper bound in Unix milliseconds.",
+            },
             "limit": _integer_string(minimum=1, maximum=_INTEGER_MAX),
         },
     }
@@ -1172,6 +1209,20 @@ def build_default_registry(
             },
         ),
     ]
+    account_orders_schema["oneOf"][2].setdefault("allOf", []).append(
+        {
+            "oneOf": [
+                {
+                    "required": ["order_id"],
+                    "not": {"required": ["client_order_id"]},
+                },
+                {
+                    "required": ["client_order_id"],
+                    "not": {"required": ["order_id"]},
+                },
+            ]
+        }
+    )
     account_trades_schema["oneOf"] = [
         _account_endpoint_variant(
             market="spot", trading_mode="live", required=("symbol",),
@@ -1186,26 +1237,26 @@ def build_default_registry(
         ),
     ]
     account_trades_schema["oneOf"][1].setdefault("allOf", []).append(
-        _optional_time_pair_constraint()
+        _openapi_history_time_constraint()
     )
     spot_bills_variant = _mode_variant(market="spot", trading_mode="live")
     spot_bills_variant["allOf"] = [{
         "oneOf": [
             _account_endpoint_variant(
-                market="spot", trading_mode="live", allowed=("coin_id", "biz_type", "start_time", "end_time", "limit"),
-                forbidden=("bill_type", "asset", "income_type", "symbol", "month", "page", "next_key_id", "next_key_time"),
+                market="spot", trading_mode="live", allowed=("coin_id", "biz_type", "after", "before", "limit"),
+                forbidden=("bill_type", "asset", "income_type", "symbol", "start_time", "end_time", "month", "page", "next_key_id", "next_key_time"),
                 property_overrides={"limit": _integer_string(minimum=1, maximum=100)},
             ),
             _account_endpoint_variant(
                 market="spot", trading_mode="live", bill_type="account",
-                allowed=("coin_id", "biz_type", "start_time", "end_time", "limit"),
-                forbidden=("asset", "income_type", "symbol", "month", "page", "next_key_id", "next_key_time"),
+                allowed=("coin_id", "biz_type", "after", "before", "limit"),
+                forbidden=("asset", "income_type", "symbol", "start_time", "end_time", "month", "page", "next_key_id", "next_key_time"),
                 property_overrides={"limit": _integer_string(minimum=1, maximum=100)},
             ),
             _account_endpoint_variant(
                 market="spot", trading_mode="live", bill_type="funding",
                 allowed=("coin_id", "biz_type", "start_time", "end_time", "limit", "page"),
-                forbidden=("asset", "income_type", "symbol", "month", "next_key_id", "next_key_time"),
+                forbidden=("asset", "income_type", "symbol", "after", "before", "month", "next_key_id", "next_key_time"),
                 property_overrides={
                     "limit": _integer_string(minimum=1, maximum=100),
                     "page": _integer_string(minimum=1, maximum=_INTEGER_MAX),
@@ -1214,7 +1265,7 @@ def build_default_registry(
             _account_endpoint_variant(
                 market="spot", trading_mode="live", bill_type="tax",
                 allowed=("asset", "biz_type", "month", "limit", "page"),
-                forbidden=("coin_id", "income_type", "symbol", "start_time", "end_time", "next_key_id", "next_key_time"),
+                forbidden=("coin_id", "income_type", "symbol", "start_time", "end_time", "after", "before", "next_key_id", "next_key_time"),
                 property_overrides={
                     "limit": _integer_string(minimum=1, maximum=200),
                     "page": _integer_string(minimum=1, maximum=_INTEGER_MAX),
@@ -1227,19 +1278,32 @@ def build_default_registry(
         "oneOf": [
             _account_endpoint_variant(
                 market="futures", trading_mode="live", allowed=("asset", "symbol", "income_type", "start_time", "end_time", "limit", "next_key_id", "next_key_time"),
-                forbidden=("bill_type", "coin_id", "biz_type", "month", "page"),
+                forbidden=("bill_type", "coin_id", "biz_type", "after", "before", "month", "page"),
                 maximum_time_range_ms=_FUTURES_INCOME_MAX_RANGE_MS,
                 property_overrides={"limit": _integer_string(minimum=1, maximum=100)},
             ),
             _account_endpoint_variant(
                 market="futures", trading_mode="live", bill_type="income",
                 allowed=("asset", "symbol", "income_type", "start_time", "end_time", "limit", "next_key_id", "next_key_time"),
-                forbidden=("coin_id", "biz_type", "month", "page"),
+                forbidden=("coin_id", "biz_type", "after", "before", "month", "page"),
                 maximum_time_range_ms=_FUTURES_INCOME_MAX_RANGE_MS,
                 property_overrides={"limit": _integer_string(minimum=1, maximum=100)},
             ),
         ]
     }]
+    cursor_pair_constraint = {
+        "oneOf": [
+            {"required": ["next_key_id", "next_key_time"]},
+            {
+                "allOf": [
+                    {"not": {"required": ["next_key_id"]}},
+                    {"not": {"required": ["next_key_time"]}},
+                ]
+            },
+        ]
+    }
+    for variant in futures_bills_variant["allOf"][0]["oneOf"]:
+        variant.setdefault("allOf", []).append(cursor_pair_constraint)
     account_bills_schema["oneOf"] = [spot_bills_variant, futures_bills_variant]
     for schema in (
         market_schema,
@@ -1456,7 +1520,7 @@ def _account_endpoint_variant(
     maximum_time_range_ms: int | None = None,
 ) -> dict[str, Any]:
     all_filter_fields = {
-        "symbol", "order_id", "client_order_id", "start_time", "end_time", "limit", "page",
+        "symbol", "order_id", "client_order_id", "start_time", "end_time", "after", "before", "limit", "page",
         "bill_type", "coin_id", "asset", "biz_type", "income_type", "month", "next_key_id", "next_key_time",
     }
     if not forbidden:
@@ -1495,6 +1559,46 @@ def _optional_time_pair_constraint() -> dict[str, Any]:
     return {
         "oneOf": [
             {"required": ["start_time", "end_time"]},
+            {
+                "allOf": [
+                    {"not": {"required": ["start_time"]}},
+                    {"not": {"required": ["end_time"]}},
+                ]
+            },
+        ]
+    }
+
+
+def _openapi_history_time_constraint(*, allow_end_only: bool = True) -> dict[str, Any]:
+    millisecond = _integer_string(
+        minimum=_MILLISECOND_TIMESTAMP_MIN,
+        maximum=_LONG_MAX,
+    )
+    return {
+        "oneOf": [
+            {
+                "required": ["start_time", "end_time"],
+                "properties": {
+                    "start_time": {"const": "0"},
+                    "end_time": {"const": "0"},
+                },
+            },
+            {
+                **(
+                    {
+                        "anyOf": [
+                            {"required": ["start_time"]},
+                            {"required": ["end_time"]},
+                        ]
+                    }
+                    if allow_end_only
+                    else {"required": ["start_time"]}
+                ),
+                "properties": {
+                    "start_time": millisecond,
+                    "end_time": millisecond,
+                },
+            },
             {
                 "allOf": [
                     {"not": {"required": ["start_time"]}},

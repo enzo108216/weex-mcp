@@ -23,7 +23,11 @@ class OmittedMarketAdapterTests(unittest.TestCase):
             calls.append(url)
             return json.dumps(responses.pop(0)).encode()
 
-        adapter = WeexMarketRestAdapter(transport=transport, max_attempts=1)
+        adapter = WeexMarketRestAdapter(
+            transport=transport,
+            max_attempts=1,
+            time_func=lambda: 1_700_000_100,
+        )
         results = [
             adapter.get_ticker_24h(market="spot", symbol="BTCUSDT"),
             adapter.get_book_ticker(market="futures", symbol="BTCUSDT"),
@@ -33,8 +37,8 @@ class OmittedMarketAdapterTests(unittest.TestCase):
                 market="futures",
                 mode="history",
                 symbol="BTCUSDT",
-                start_time="1",
-                end_time="2",
+                start_time="1700000000000",
+                end_time="1700000001000",
                 limit="5",
             ),
             adapter.get_open_interest(market="futures", symbol="BTCUSDT"),
@@ -57,7 +61,7 @@ class OmittedMarketAdapterTests(unittest.TestCase):
                 "https://api-contract.weex.com/capi/v3/market/ticker/bookTicker?symbol=BTCUSDT",
                 "https://api-spot.weex.com/api/v3/market/trades?symbol=BTCUSDT&limit=5",
                 "https://api-contract.weex.com/capi/v3/market/premiumIndex?symbol=BTCUSDT",
-                "https://api-contract.weex.com/capi/v3/market/fundingRate?symbol=BTCUSDT&startTime=1&endTime=2&limit=5",
+                "https://api-contract.weex.com/capi/v3/market/fundingRate?symbol=BTCUSDT&startTime=1700000000000&endTime=1700000001000&limit=5",
                 "https://api-contract.weex.com/capi/v3/market/openInterest?symbol=BTCUSDT",
                 "https://api-contract.weex.com/capi/v3/market/historyKlines?symbol=BTCUSDT&interval=1m&limit=5&priceType=MARK",
                 "https://api-contract.weex.com/capi/v3/market/apiTradingSymbols",

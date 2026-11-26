@@ -108,6 +108,12 @@ class ToolSchemaTests(unittest.TestCase):
             "next_key_time",
         ):
             self.assertIn(field, bills)
+        transfer = tools["account_get_transfer_records"]["inputSchema"]["properties"]
+        self.assertEqual(bills["after"]["description"], "Spot account-bill after cursor ID.")
+        self.assertEqual(
+            transfer["after"]["description"],
+            "Inclusive lower bound in Unix milliseconds.",
+        )
 
     def test_kline_schema_excludes_unsupported_time_range_and_declares_market_variants(self):
         from weex_mcp.tool_registry import build_default_registry
@@ -146,12 +152,50 @@ class ToolSchemaTests(unittest.TestCase):
                 with self.assertRaises(SchemaValidationError):
                     validate_tool_arguments(arguments, klines)
 
+    def test_funding_history_schema_accepts_start_only_but_rejects_end_only(self):
+        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        schema = {
+            tool["name"]: tool for tool in build_default_registry().list_tools()
+        }["market_get_funding_rate"]["inputSchema"]
+        common = {"market": "futures", "mode": "history", "symbol": "BTCUSDT"}
+
+        for arguments in (
+            common,
+            common | {"start_time": "0", "end_time": "0"},
+            common | {"start_time": "1700000000000"},
+            common | {
+                "start_time": "1700000000000",
+                "end_time": "1700000001000",
+            },
+        ):
+            with self.subTest(arguments=arguments):
+                validate_tool_arguments(arguments, schema)
+        for arguments in (
+            common | {"start_time": "0"},
+            common | {"end_time": "0"},
+            common | {"end_time": "1700000001000"},
+            common | {"start_time": "1", "end_time": "2"},
+        ):
+            with self.subTest(arguments=arguments, expected="invalid"):
+                with self.assertRaises(SchemaValidationError):
+                    validate_tool_arguments(arguments, schema)
+
     def test_account_schemas_reject_malformed_or_out_of_range_numeric_strings(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
         from weex_mcp.tool_registry import build_default_registry
 
         tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
         invalid = (
+            (
+                "account_get_trades",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "end_time": "1",
+                },
+            ),
             (
                 "account_get_orders",
                 {"market": "futures", "trading_mode": "live", "status": "single", "order_id": "not-long"},
@@ -264,6 +308,133 @@ class ToolSchemaTests(unittest.TestCase):
             (
                 "account_get_bills",
                 {"market": "spot", "trading_mode": "live", "bill_type": "tax", "month": "2026-13"},
+            ),
+        )
+
+        for tool_name, arguments in valid:
+            with self.subTest(tool_name=tool_name, arguments=arguments, expected="valid"):
+                validate_tool_arguments(arguments, tools[tool_name]["inputSchema"])
+        for tool_name, arguments in invalid:
+            with self.subTest(tool_name=tool_name, arguments=arguments, expected="invalid"):
+                with self.assertRaises(SchemaValidationError):
+                    validate_tool_arguments(arguments, tools[tool_name]["inputSchema"])
+
+    def test_account_schemas_follow_openapi_cursor_enum_and_single_time_contracts(self):
+        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
+        valid = (
+            (
+                "account_get_trades",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "start_time": "1700000000000",
+                },
+            ),
+            (
+                "account_get_trades",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "end_time": "1700000001000",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "bill_type": "account",
+                    "after": "900",
+                    "before": "100",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "bill_type": "income",
+                    "income_type": "position_funding",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "bill_type": "income",
+                    "start_time": "1700000000000",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "bill_type": "income",
+                    "end_time": "1700000001000",
+                },
+            ),
+        )
+        invalid = (
+            (
+                "account_get_orders",
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "status": "single",
+                    "order_id": "1",
+                    "client_order_id": "client-1",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "bill_type": "account",
+                    "start_time": "100",
+                    "end_time": "200",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "bill_type": "tax",
+                    "month": "2020-12",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "bill_type": "income",
+                    "income_type": "not_a_real_income_type",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "bill_type": "income",
+                    "next_key_id": "1",
+                },
+            ),
+            (
+                "account_get_bills",
+                {
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "bill_type": "income",
+                    "next_key_time": "1",
+                },
             ),
         )
 

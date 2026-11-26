@@ -106,6 +106,8 @@ def get_bills(arguments: dict[str, Any], context: AuthenticatedInvocationContext
             symbol=arguments.get("symbol"),
             start_time=arguments.get("start_time"),
             end_time=arguments.get("end_time"),
+            after=arguments.get("after"),
+            before=arguments.get("before"),
             month=arguments.get("month"),
             limit=arguments.get("limit"),
             page=arguments.get("page"),

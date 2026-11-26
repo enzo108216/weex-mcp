@@ -55,7 +55,53 @@ _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
 _FUTURES_TRADE_MAX_AGE_MS = 365 * _DAY_MS
+_MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
 _SPOT_TAX_MONTH_PATTERN = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
+_SPOT_TAX_MIN_MONTH = "2021-01"
+_FUTURES_INCOME_TYPES = frozenset(
+    {
+        "unknown_collateral_transaction_type",
+        "deposit",
+        "withdraw",
+        "transfer_in",
+        "transfer_out",
+        "margin_move_in",
+        "margin_move_out",
+        "position_open_long",
+        "position_open_short",
+        "position_close_long",
+        "position_close_short",
+        "position_funding",
+        "order_fill_fee_income",
+        "order_liquidate_fee_income",
+        "start_liquidate",
+        "finish_liquidate",
+        "order_fix_margin_amount",
+        "trace_trading_profit_pay",
+        "trace_trading_profit_receive",
+        "tracking_follow_pay",
+        "tracking_system_pre_receive",
+        "tracking_follow_back",
+        "tracking_trader_income",
+        "tracking_system_back",
+        "tracking_system_give",
+        "tracking_trader_share",
+        "tracking_third_party_share",
+    }
+)
+_BILL_INTEGER_FIELDS = frozenset(
+    {
+        "coin_id",
+        "after",
+        "before",
+        "start_time",
+        "end_time",
+        "limit",
+        "page",
+        "next_key_id",
+        "next_key_time",
+    }
+)
 
 PreparedTransport = Callable[[dict[str, Any], float], bytes | WeexHttpResponse]
 
@@ -321,6 +367,12 @@ class WeexAccountRestAdapter:
             payload=payload,
             extra={"status": normalized_status},
         )
+        if normalized_status == "single":
+            _require_single_order_identity(
+                result["orders"],
+                filters=filters,
+                payload=payload,
+            )
         if (
             normalized_market == "futures"
             and normalized_mode == "demo"
@@ -386,6 +438,8 @@ class WeexAccountRestAdapter:
             action="get_bills",
         )
         bill_type = str(filters.pop("bill_type", "") or ("account" if normalized_market == "spot" else "income")).strip().lower()
+        if filters.get("income_type") not in (None, ""):
+            filters["income_type"] = str(filters["income_type"]).strip().lower()
         _validate_bill_filters(market=normalized_market, bill_type=bill_type, filters=filters)
         _validate_bill_numeric_filters(market=normalized_market, bill_type=bill_type, filters=filters)
         path = _bills_path(market=normalized_market, bill_type=bill_type)
@@ -1019,8 +1073,11 @@ def _validate_order_filters(*, market: str, status: str, filters: dict[str, Any]
         raise ValueError("symbol is required for spot order history.")
     if status != "single":
         return
-    if market == "spot" and not (filters.get("order_id") or filters.get("client_order_id")):
-        raise ValueError("order_id or client_order_id is required for a spot single-order query.")
+    if market == "spot":
+        has_order_id = filters.get("order_id") not in (None, "")
+        has_client_order_id = filters.get("client_order_id") not in (None, "")
+        if has_order_id == has_client_order_id:
+            raise ValueError("Exactly one of order_id or client_order_id is required for a spot single-order query.")
     if market == "futures" and not filters.get("order_id"):
         raise ValueError("order_id is required for a futures single-order query.")
 
@@ -1035,7 +1092,7 @@ def _validate_trade_filters(*, market: str, filters: dict[str, Any]) -> None:
 
 def _validate_bill_filters(*, market: str, bill_type: str, filters: dict[str, Any]) -> None:
     supported_by_type: dict[tuple[str, str], set[str]] = {
-        ("spot", "account"): {"coin_id", "biz_type", "start_time", "end_time", "limit"},
+        ("spot", "account"): {"coin_id", "biz_type", "after", "before", "limit"},
         ("spot", "funding"): {"coin_id", "biz_type", "start_time", "end_time", "limit", "page"},
         ("spot", "tax"): {"asset", "biz_type", "month", "limit", "page"},
         ("futures", "income"): {"asset", "symbol", "income_type", "start_time", "end_time", "limit", "next_key_id", "next_key_time"},
@@ -1066,16 +1123,20 @@ def _validate_trade_numeric_filters(*, market: str, filters: dict[str, Any], now
     _validate_time_range(
         filters,
         maximum_span_ms=_FUTURES_TRADE_MAX_RANGE_MS if market == "futures" else None,
-        require_pair=market == "futures",
+        require_pair=False,
+        minimum=_MILLISECOND_TIMESTAMP_MIN if market == "futures" else 0,
+        allow_zero_pair=market == "futures",
     )
-    if market == "futures" and filters.get("start_time") not in (None, ""):
-        start = int(str(filters["start_time"]))
-        end = int(str(filters["end_time"]))
+    if market == "futures":
         current_ms = int(time.time() * 1000) if now_ms is None else now_ms
-        if start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
-            raise ValueError("Futures trade history cannot query more than 365 days in the past.")
-        if end > current_ms:
-            raise ValueError("Futures trade history cannot query a future end_time.")
+        zero_pair = (
+            str(filters.get("start_time")) == "0"
+            and str(filters.get("end_time")) == "0"
+        )
+        if not zero_pair and filters.get("start_time") not in (None, ""):
+            start = int(str(filters["start_time"]))
+            if start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
+                raise ValueError("Futures trade history cannot query more than 365 days in the past.")
     if filters.get("limit") not in (None, ""):
         maximum = 100 if market == "futures" else 2_147_483_647
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
@@ -1088,10 +1149,21 @@ def _validate_bill_numeric_filters(*, market: str, bill_type: str, filters: dict
         maximum_span_ms=_FUTURES_INCOME_MAX_RANGE_MS if market == "futures" and bill_type == "income" else None,
     )
     if market == "spot" and bill_type == "tax" and filters.get("month") not in (None, ""):
-        if not isinstance(filters["month"], str) or _SPOT_TAX_MONTH_PATTERN.fullmatch(filters["month"]) is None:
-            raise ValueError("month must use YYYY-MM format with a month from 01 to 12.")
+        if (
+            not isinstance(filters["month"], str)
+            or _SPOT_TAX_MONTH_PATTERN.fullmatch(filters["month"]) is None
+            or filters["month"] < _SPOT_TAX_MIN_MONTH
+        ):
+            raise ValueError("month must use YYYY-MM format and must not be earlier than 2021-01.")
+    if market == "futures" and bill_type == "income" and filters.get("income_type") not in (None, ""):
+        if filters["income_type"] not in _FUTURES_INCOME_TYPES:
+            raise ValueError("income_type is not supported by the Futures income endpoint.")
     _validate_catalog_integer(filters.get("next_key_id"), field="next_key_id", minimum=0, maximum=9_223_372_036_854_775_807)
     _validate_catalog_integer(filters.get("next_key_time"), field="next_key_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    if (filters.get("next_key_id") in (None, "")) != (filters.get("next_key_time") in (None, "")):
+        raise ValueError("next_key_id and next_key_time must be provided together.")
+    _validate_catalog_integer(filters.get("after"), field="after", minimum=0, maximum=9_223_372_036_854_775_807)
+    _validate_catalog_integer(filters.get("before"), field="before", minimum=0, maximum=9_223_372_036_854_775_807)
     if filters.get("limit") not in (None, ""):
         maximum = {
             ("spot", "account"): 100,
@@ -1109,9 +1181,17 @@ def _validate_time_range(
     *,
     maximum_span_ms: int | None = None,
     require_pair: bool = False,
+    minimum: int = 0,
+    allow_zero_pair: bool = False,
 ) -> None:
-    start = _validate_catalog_integer(filters.get("start_time"), field="start_time", minimum=0, maximum=9_223_372_036_854_775_807)
-    end = _validate_catalog_integer(filters.get("end_time"), field="end_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    if (
+        allow_zero_pair
+        and str(filters.get("start_time")) == "0"
+        and str(filters.get("end_time")) == "0"
+    ):
+        return
+    start = _validate_catalog_integer(filters.get("start_time"), field="start_time", minimum=minimum, maximum=9_223_372_036_854_775_807)
+    end = _validate_catalog_integer(filters.get("end_time"), field="end_time", minimum=minimum, maximum=9_223_372_036_854_775_807)
     if require_pair and (start is None) != (end is None):
         raise ValueError("start_time and end_time must be provided together.")
     if start is not None and end is not None and start > end:
@@ -1147,8 +1227,8 @@ def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -
         mapping = (
             ("coin_id", "coinId"),
             ("biz_type", "bizType"),
-            ("start_time", "after"),
-            ("end_time", "before"),
+            ("after", "after"),
+            ("before", "before"),
             ("limit", "limit"),
         )
     elif market == "spot" and bill_type == "funding":
@@ -1185,5 +1265,39 @@ def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -
         value = filters.get(source)
         if source == "symbol" and value not in (None, ""):
             value = _normalize_symbol(str(value))
+        elif source in _BILL_INTEGER_FIELDS and value not in (None, ""):
+            value = int(str(value))
         _put_if_present(body, target, value)
     return body
+
+
+def _require_single_order_identity(
+    value: Any,
+    *,
+    filters: dict[str, Any],
+    payload: Any,
+) -> None:
+    if not isinstance(value, dict):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX single-order response was not an object.",
+            payload=payload,
+        )
+    requested_order_id = filters.get("order_id")
+    requested_client_id = filters.get("client_order_id")
+    if requested_order_id not in (None, ""):
+        response_identity = value.get("orderId", value.get("order_id"))
+        expected_identity = str(requested_order_id)
+    else:
+        response_identity = value.get("clientOrderId", value.get("client_order_id"))
+        expected_identity = str(requested_client_id)
+    if (
+        isinstance(response_identity, bool)
+        or response_identity in (None, "")
+        or str(response_identity) != expected_identity
+    ):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX single-order response identity did not match the request.",
+            payload=payload,
+        )

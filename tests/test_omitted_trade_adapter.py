@@ -201,12 +201,19 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             ),
         ]
 
+        summaries = {}
         for action, arguments, endpoint, binding in cases:
             with self.subTest(action=action):
                 preview = adapter.preview_mutation(action=action, arguments=arguments, **common)
                 self.assertEqual(preview["summary"]["action"], action)
                 self.assertEqual(preview["summary"]["endpoint"], endpoint)
                 self.assertIn(binding, preview["summary"])
+                summaries[action] = preview["summary"]
+
+        self.assertEqual(summaries["batch_cancel"]["request_body"]["orderIdList"], [1, 2])
+        self.assertEqual(summaries["close_positions"]["request_body"]["positionId"], 7)
+        self.assertEqual(summaries["position_margin"]["request_body"]["isolatedPositionId"], 7)
+        self.assertEqual(summaries["auto_append_margin"]["request_body"]["positionId"], 7)
 
         self.assertEqual(
             [call["url"].split("?", 1)[0] for call in calls],
@@ -327,15 +334,15 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             [
                 {"orderList": [{"newClientOrderId": "a"}], "symbol": "BTCUSDT"},
                 {"batchOrders": [{"newClientOrderId": "a"}]},
-                {"orderIdList": ["1"]},
+                {"orderIdList": [1]},
                 None,
                 {"clientAlgoId": "a"},
                 None,
                 {"clientAlgoId": "a"},
-                {"orderId": "1"},
-                {"positionId": "7"},
-                {"amount": "1", "isolatedPositionId": "7", "type": 1},
-                {"autoAppendMargin": True, "positionId": "7"},
+                {"orderId": 1},
+                {"positionId": 7},
+                {"amount": "1", "isolatedPositionId": 7, "type": 1},
+                {"autoAppendMargin": True, "positionId": 7},
             ],
         )
         self.assertIn("symbol=BTCUSDT", write_calls[3]["url"])
@@ -488,7 +495,70 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         self.assertTrue(result["success"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["method"], "DELETE")
-        self.assertEqual(json.loads(calls[0]["data"]), {"orderIdList": ["1"]})
+        self.assertEqual(json.loads(calls[0]["data"]), {"orderIdList": [1]})
+
+    def test_spot_batch_cancel_order_ids_serialize_as_json_longs(self):
+        from weex_mcp.trade_execution import TradeExecution
+
+        calls = []
+
+        def transport(prepared, _timeout):
+            calls.append(prepared)
+            return json.dumps(
+                {
+                    "orderList": [
+                        {"orderId": "1", "status": "CANCELED"},
+                        {"orderId": "2", "status": "CANCELED"},
+                    ]
+                }
+            ).encode()
+
+        adapter, provider = self._adapter(transport)
+        result = adapter.confirm_mutation(
+            execution=TradeExecution(
+                action="batch_cancel",
+                market="spot",
+                trading_mode="live",
+                summary={
+                    "action": "batch_cancel",
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "endpoint": "/api/v3/order/batch",
+                    "request_body": {"orderIds": ["1", "2"]},
+                },
+                risk={"status": "review_required"},
+                risk_signature="risk",
+            ),
+            credential=self._resolved(provider, self._context()),
+            context=self._context(),
+        )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(json.loads(calls[0]["data"]), {"orderIds": [1, 2]})
+
+    def test_json_long_ids_reject_noncanonical_or_out_of_range_before_transport(self):
+        calls = []
+        adapter, provider = self._adapter(
+            lambda prepared, _timeout: calls.append(prepared) or b"[]"
+        )
+        common = {
+            "credential": self._resolved(provider, self._context()),
+            "context": self._context(),
+        }
+
+        for order_id in ("0", "01", " 1", "-1", "9223372036854775808"):
+            with self.subTest(order_id=order_id):
+                with self.assertRaises(ValueError):
+                    adapter.preview_mutation(
+                        action="batch_cancel",
+                        arguments={
+                            "market": "futures",
+                            "trading_mode": "live",
+                            "order_ids": [order_id],
+                        },
+                        **common,
+                    )
+        self.assertEqual(calls, [])
 
     def test_spot_batch_cancel_accepts_client_id_only_items_with_exact_coverage(self):
         from weex_mcp.trade_execution import TradeExecution

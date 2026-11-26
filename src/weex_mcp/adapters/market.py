@@ -52,6 +52,7 @@ SPOT_KLINE_INTERVALS = {"1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", 
 FUTURES_KLINE_INTERVALS = {"1m", "5m", "15m", "30m", "1h", "4h", "12h", "1d", "1w"}
 _DAY_MS = 24 * 60 * 60 * 1000
 _LONG_MAX = 9_223_372_036_854_775_807
+_MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
 
 
 class MarketPriceAdapter(Protocol):
@@ -337,8 +338,8 @@ class WeexMarketRestAdapter:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX market response contained an invalid price.", payload=raw) from None
         if not price.strip() or not price_number.is_finite() or price_number <= 0:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX market response contained an invalid price.", payload=raw)
-        response_symbol = _extract_symbol(raw, fallback=normalized_symbol)
-        if response_symbol != normalized_symbol:
+        response_symbol = _extract_symbol(raw)
+        if response_symbol is None or response_symbol != normalized_symbol:
             raise WeexRestBusinessError(
                 code="invalid_response",
                 message="WEEX market response symbol did not match the requested symbol.",
@@ -363,13 +364,29 @@ class WeexMarketRestAdapter:
         raw = self._public_get(market=normalized_market, path=path, query=query)
         payload = _extract_payload(raw)
         mapping = _first_mapping(payload)
-        if mapping is None or not isinstance(mapping.get("bids"), list) or not isinstance(mapping.get("asks"), list):
+        if mapping is None:
             raise WeexRestBusinessError(
                 code="invalid_response",
                 message="WEEX depth response did not contain bids and asks lists.",
                 payload=raw,
             )
-        if not _valid_depth_levels(mapping["bids"]) or not _valid_depth_levels(mapping["asks"]):
+        bids = mapping.get("bids")
+        asks = mapping.get("asks")
+        if (
+            "bids" in mapping
+            and "asks" in mapping
+            and bids is None
+            and asks is None
+        ):
+            bids = []
+            asks = []
+        elif not isinstance(bids, list) or not isinstance(asks, list):
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX depth response did not contain bids and asks lists.",
+                payload=raw,
+            )
+        if not _valid_depth_levels(bids) or not _valid_depth_levels(asks):
             raise WeexRestBusinessError(
                 code="invalid_response",
                 message="WEEX depth response contained an invalid price level.",
@@ -378,8 +395,8 @@ class WeexMarketRestAdapter:
         return _market_result({
             "market": normalized_market,
             "symbol": normalized_symbol,
-            "bids": mapping.get("bids", []),
-            "asks": mapping.get("asks", []),
+            "bids": bids,
+            "asks": asks,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_depth_data" if normalized_market == "spot" else "market.get_depth_data",
         }, raw)
@@ -599,9 +616,10 @@ class WeexMarketRestAdapter:
             payload=raw,
             allow_zero=False,
         )
-        _require_requested_symbol(items, normalized_symbol, payload=raw)
-        if normalized_symbols is not None:
-            _require_exact_symbol_coverage(items, normalized_symbols, payload=raw)
+        if items:
+            _require_requested_symbol(items, normalized_symbol, payload=raw)
+            if normalized_symbols is not None:
+                _require_exact_symbol_coverage(items, normalized_symbols, payload=raw)
         result: dict[str, Any] = {
             "market": normalized_market,
             "symbol": normalized_symbol,
@@ -659,7 +677,25 @@ class WeexMarketRestAdapter:
         else:
             if normalized_symbol is None:
                 raise ValueError("symbol is required for funding-rate history.")
-            start, end = _normalize_time_range(start_time, end_time, maximum_span_ms=7 * _DAY_MS)
+            start, end = _normalize_time_range(
+                start_time,
+                end_time,
+                minimum=_MILLISECOND_TIMESTAMP_MIN,
+                maximum_span_ms=7 * _DAY_MS,
+                require_pair=False,
+                allow_zero_pair=True,
+            )
+            if start is None and end is not None:
+                raise ValueError("Funding history end_time requires start_time.")
+            if start not in (None, "0"):
+                now_ms = int(self.time_func() * 1000)
+                if int(start) < now_ms - 365 * _DAY_MS:
+                    raise ValueError("Funding history cannot query more than 365 days in the past.")
+                effective_end = now_ms if end is None else int(end)
+                if int(start) > effective_end:
+                    raise ValueError("start_time must be less than or equal to end_time.")
+                if effective_end - int(start) > 7 * _DAY_MS:
+                    raise ValueError("Funding history time range must not exceed 7 days.")
             path = FUTURES_FUNDING_HISTORY_PATH
             _put_if_present(query, "symbol", normalized_symbol)
             _put_if_present(query, "startTime", start)
@@ -865,7 +901,7 @@ def _normalize_price_type(market: str, price_type: str | None) -> str | None:
         raise ValueError("spot symbol price does not support price_type.")
     if normalized not in {"INDEX", "MARK"}:
         raise ValueError("futures price_type must be INDEX or MARK.")
-    return normalized
+    return "3" if normalized == "MARK" else normalized
 
 
 def _normalize_depth_limit(limit: str | None) -> str | None:
@@ -916,11 +952,11 @@ def _first_mapping(value: Any) -> dict[str, Any] | None:
     return None
 
 
-def _extract_symbol(raw: Any, *, fallback: str) -> str:
+def _extract_symbol(raw: Any) -> str | None:
     payload = _first_mapping(_extract_payload(raw))
     if payload is None:
-        return fallback
-    return str(payload.get("symbol") or payload.get("s") or fallback).upper()
+        return None
+    return _safe_normalize_response_symbol(payload.get("symbol") or payload.get("s"))
 
 
 def _extract_price(raw: Any) -> str | None:
@@ -1010,12 +1046,17 @@ def _normalize_time_range(
     start_time: Any,
     end_time: Any,
     *,
+    minimum: int = 0,
     maximum_span_ms: int | None = None,
+    require_pair: bool = True,
+    allow_zero_pair: bool = False,
 ) -> tuple[str | None, str | None]:
-    if (start_time in (None, "")) != (end_time in (None, "")):
+    if require_pair and (start_time in (None, "")) != (end_time in (None, "")):
         raise ValueError("start_time and end_time must be provided together.")
-    start = _normalize_integer_range(start_time, field="start_time", minimum=0, maximum=9_223_372_036_854_775_807)
-    end = _normalize_integer_range(end_time, field="end_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    if allow_zero_pair and str(start_time) == "0" and str(end_time) == "0":
+        return "0", "0"
+    start = _normalize_integer_range(start_time, field="start_time", minimum=minimum, maximum=9_223_372_036_854_775_807)
+    end = _normalize_integer_range(end_time, field="end_time", minimum=minimum, maximum=9_223_372_036_854_775_807)
     if start is not None and end is not None:
         if int(start) > int(end):
             raise ValueError("start_time must be less than or equal to end_time.")

@@ -522,7 +522,15 @@ class WeexTradeRestAdapter:
             raw_binding = execution.summary.get(binding_field)
             if not isinstance(raw_binding, dict):
                 raise ValueError("Execution request binding is invalid.")
-            binding = raw_binding
+            binding = (
+                _normalize_json_long_binding(
+                    action=action,
+                    market=execution.market,
+                    binding=raw_binding,
+                )
+                if binding_field == "request_body"
+                else raw_binding
+            )
             mutation_details = _mutation_identity_details(action=action, request_binding=binding)
             credential = self._credential_for_request(credential, context)
         except Exception as exc:
@@ -847,7 +855,7 @@ class WeexTradeRestAdapter:
         if adjustment not in {"increase", "decrease"}:
             raise ValueError("adjustment must be increase or decrease.")
         body = {
-            "isolatedPositionId": position_id,
+            "isolatedPositionId": _normalize_json_long(position_id),
             "amount": _positive_decimal(arguments.get("amount"), "amount"),
             "type": 1 if adjustment == "increase" else 2,
         }
@@ -886,7 +894,7 @@ class WeexTradeRestAdapter:
             market=market,
             trading_mode=trading_mode,
             endpoint=FUTURES_AUTO_APPEND_MARGIN_PATH,
-            body={"positionId": position_id, "autoAppendMargin": enabled},
+            body={"positionId": _normalize_json_long(position_id), "autoAppendMargin": enabled},
             risk_alerts=["auto_append_margin_requires_confirmation", f"enabled:{str(enabled).lower()}"],
         )
 
@@ -2483,8 +2491,9 @@ def build_trade_request_binding(
                 raise ValueError(
                     "Batch cancellation accepts between 1 and 10 identifiers."
                 )
+            normalized: list[int] | list[str]
             if order_ids is not None:
-                normalized = [_normalize_order_id(value) for value in order_ids]
+                normalized = [_normalize_json_long(value) for value in order_ids]
                 field = "orderIds" if market == "spot" else "orderIdList"
             else:
                 assert isinstance(client_ids, list)
@@ -2572,7 +2581,7 @@ def build_trade_request_binding(
                 raise ValueError("Position close only supports futures.")
             scope = str(arguments.get("scope") or "").strip().lower()
             if scope == "position":
-                body["positionId"] = _normalize_order_id(
+                body["positionId"] = _normalize_json_long(
                     arguments.get("position_id")
                 )
                 if arguments.get("symbol") not in (None, ""):
@@ -2601,7 +2610,7 @@ def build_trade_request_binding(
             if adjustment not in {"increase", "decrease"}:
                 raise ValueError("adjustment must be increase or decrease.")
             body = {
-                "isolatedPositionId": _normalize_order_id(
+                "isolatedPositionId": _normalize_json_long(
                     arguments.get("isolated_position_id")
                 ),
                 "amount": _positive_decimal(arguments.get("amount"), "amount"),
@@ -2615,7 +2624,7 @@ def build_trade_request_binding(
             if not isinstance(enabled, bool):
                 raise ValueError("enabled must be a boolean.")
             body = {
-                "positionId": _normalize_order_id(arguments.get("position_id")),
+                "positionId": _normalize_json_long(arguments.get("position_id")),
                 "autoAppendMargin": enabled,
             }
             path = FUTURES_AUTO_APPEND_MARGIN_PATH
@@ -2732,11 +2741,62 @@ _ORDER_ID_RE = re.compile(r"^[0-9]+$")
 
 
 def _normalize_order_id(value: Any) -> str:
-    normalized = str(value or "").strip()
-    if not normalized or not _ORDER_ID_RE.fullmatch(normalized):
+    if isinstance(value, bool):
         raise ValueError("order_id must be a numeric WEEX order ID.")
+    if isinstance(value, int):
+        normalized = str(value)
+    elif isinstance(value, str):
+        normalized = value
+    else:
+        raise ValueError("order_id must be a numeric WEEX order ID.")
+    if (
+        not normalized
+        or normalized != normalized.strip()
+        or not _ORDER_ID_RE.fullmatch(normalized)
+        or normalized.startswith("0")
+    ):
+        raise ValueError("order_id must be a canonical positive WEEX order ID.")
     if int(normalized) > 9223372036854775807:
         raise ValueError("order_id is outside the WEEX Long range.")
+    return normalized
+
+
+def _normalize_json_long(value: Any) -> int:
+    return int(_normalize_order_id(value))
+
+
+def _normalize_json_long_binding(
+    *,
+    action: str,
+    market: str,
+    binding: dict[str, Any],
+) -> dict[str, Any]:
+    normalized = dict(binding)
+    if action == "batch_cancel":
+        field = "orderIds" if market == "spot" else "orderIdList"
+        values = normalized.get(field)
+        client_field = (
+            "origClientOrderIds"
+            if market == "spot"
+            else "origClientOrderIdList"
+        )
+        if values is None and isinstance(normalized.get(client_field), list):
+            return normalized
+        if not isinstance(values, list):
+            raise ValueError("Batch cancellation order IDs must be an array.")
+        normalized[field] = [_normalize_json_long(value) for value in values]
+    elif action == "tp_sl" and "orderId" in normalized:
+        normalized["orderId"] = _normalize_json_long(normalized["orderId"])
+    elif action == "close_positions" and "positionId" in normalized:
+        normalized["positionId"] = _normalize_json_long(normalized["positionId"])
+    elif action == "position_margin":
+        normalized["isolatedPositionId"] = _normalize_json_long(
+            normalized.get("isolatedPositionId")
+        )
+    elif action == "auto_append_margin":
+        normalized["positionId"] = _normalize_json_long(
+            normalized.get("positionId")
+        )
     return normalized
 
 
@@ -2821,7 +2881,7 @@ def _build_tp_sl_place_body(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _build_tp_sl_modify_body(arguments: dict[str, Any]) -> dict[str, Any]:
     body: dict[str, Any] = {
-        "orderId": _normalize_order_id(arguments.get("order_id")),
+        "orderId": _normalize_json_long(arguments.get("order_id")),
         "triggerPrice": _positive_decimal(arguments.get("trigger_price"), "trigger_price"),
     }
     if arguments.get("execute_price") not in (None, ""):

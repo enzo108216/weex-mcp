@@ -78,6 +78,84 @@ class AccountAdapterTests(unittest.TestCase):
 
         self.assertEqual(len(requests), 1)
 
+    def test_futures_trade_history_accepts_each_single_time_bound(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        now_ms = 1_800_000_000_000
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "context": authenticated_context(),
+        }
+
+        adapter.get_trades(start_time=str(now_ms - 24 * 60 * 60 * 1000), **common)
+        adapter.get_trades(end_time=str(now_ms), **common)
+        self.assertEqual(requests[0]["query"], {"startTime": str(now_ms - 24 * 60 * 60 * 1000)})
+        self.assertEqual(requests[1]["query"], {"endTime": str(now_ms)})
+        with self.assertRaises(ValueError):
+            adapter.get_trades(end_time="1", **common)
+        self.assertEqual(len(requests), 2)
+        future_end = now_ms + 24 * 60 * 60 * 1000
+        adapter.get_trades(end_time=str(future_end), **common)
+        self.assertEqual(requests[2]["query"], {"endTime": str(future_end)})
+
+    def test_futures_income_accepts_single_time_bounds_and_requires_cursor_pair(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or b'{"items":[]}',
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "bill_type": "income",
+            "context": authenticated_context(),
+        }
+
+        adapter.get_bills(start_time="1700000000000", **common)
+        adapter.get_bills(end_time="1700000001000", **common)
+        self.assertEqual(requests[0]["body"], {"startTime": 1700000000000})
+        self.assertEqual(requests[1]["body"], {"endTime": 1700000001000})
+
+        for cursor in ({"next_key_id": "1"}, {"next_key_time": "2"}):
+            with self.subTest(cursor=cursor):
+                with self.assertRaises(ValueError):
+                    adapter.get_bills(**cursor, **common)
+
+    def test_spot_account_bill_uses_bill_id_cursors_without_time_semantics(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
+        )
+        common = {
+            "market": "spot",
+            "trading_mode": "live",
+            "bill_type": "account",
+            "context": authenticated_context(),
+        }
+
+        adapter.get_bills(after="900", before="100", **common)
+        self.assertEqual(requests[0]["body"], {"after": 900, "before": 100})
+        with self.assertRaises(ValueError):
+            adapter.get_bills(start_time="100", end_time="200", **common)
+
     def test_spot_tax_rejects_invalid_month_before_transport(self):
         from tests.context_helpers import authenticated_context
 
@@ -96,12 +174,36 @@ class AccountAdapterTests(unittest.TestCase):
         }
 
         adapter.get_bills(month="2026-08", **common)
-        for month in ("2026-8", "2026-00", "2026-13", "not-a-month"):
+        for month in ("2020-12", "2026-8", "2026-00", "2026-13", "not-a-month"):
             with self.subTest(month=month):
                 with self.assertRaises(ValueError):
                     adapter.get_bills(month=month, **common)
 
         self.assertEqual(len(requests), 1)
+
+    def test_futures_income_rejects_unknown_income_type_before_transport(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or b'{"items":[]}',
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "bill_type": "income",
+            "context": authenticated_context(),
+        }
+
+        adapter.get_bills(income_type="POSITION_FUNDING", **common)
+        with self.assertRaises(ValueError):
+            adapter.get_bills(income_type="not_a_real_income_type", **common)
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["body"], {"incomeType": "position_funding"})
 
     def test_account_adapter_rejects_invalid_catalog_numeric_filters_before_transport(self):
         from tests.context_helpers import authenticated_context
@@ -350,6 +452,62 @@ class AccountAdapterTests(unittest.TestCase):
         self.assertEqual(captured["url"], "https://api-spot.weex.com/api/v3/order?origClientOrderId=client-1")
         self.assertEqual(captured["query"], {"origClientOrderId": "client-1"})
 
+    def test_single_order_requires_exact_response_identity(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        cases = (
+            (
+                "spot",
+                {"order_id": "7"},
+                {"orderId": "8", "status": "FILLED"},
+            ),
+            (
+                "spot",
+                {"client_order_id": "client-7"},
+                {"clientOrderId": "client-8", "status": "FILLED"},
+            ),
+            (
+                "futures",
+                {"order_id": "7"},
+                {"orderId": 8, "status": "FILLED"},
+            ),
+            (
+                "spot",
+                {"order_id": "7"},
+                {"clientOrderId": "client-7", "status": "FILLED"},
+            ),
+        )
+        for market, filters, response in cases:
+            with self.subTest(market=market, filters=filters, response=response):
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=lambda _prepared, _timeout, response=response: json.dumps(response).encode(),
+                )
+                with self.assertRaises(WeexRestBusinessError) as raised:
+                    adapter.get_orders(
+                        market=market,
+                        trading_mode="live",
+                        status="single",
+                        context=authenticated_context(),
+                        **filters,
+                    )
+                self.assertEqual(raised.exception.code, "invalid_response")
+
+        matching = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda _prepared, _timeout: b'{"orderId":"7","status":"FILLED"}',
+        ).get_orders(
+            market="futures",
+            trading_mode="live",
+            status="single",
+            order_id="7",
+            context=authenticated_context(),
+        )
+        self.assertEqual(matching["orders"]["orderId"], "7")
+
     def test_order_history_uses_catalog_fields_and_includes_page(self):
         from tests.context_helpers import authenticated_context
 
@@ -429,19 +587,19 @@ class AccountAdapterTests(unittest.TestCase):
                 "spot",
                 "account",
                 "/api/v3/account/bills",
-                {"coinId": "7", "bizType": "trade_out", "after": "100", "before": "200", "limit": "10"},
+                {"coinId": 7, "bizType": "trade_out", "after": 100, "before": 200, "limit": 10},
             ),
             (
                 "spot",
                 "funding",
                 "/api/v3/account/fundingBills",
-                {"coinId": "7", "bizType": "trade_out", "startTime": "100", "endTime": "200", "pageIndex": "2", "pageSize": "10"},
+                {"coinId": 7, "bizType": "trade_out", "startTime": 100, "endTime": 200, "pageIndex": 2, "pageSize": 10},
             ),
             (
                 "spot",
                 "tax",
                 "/api/v3/tax/income",
-                {"coin": "USDT", "bizType": "trade_out", "month": "2026-08", "limit": "10", "page": "2"},
+                {"coin": "USDT", "bizType": "trade_out", "month": "2026-08", "limit": 10, "page": 2},
             ),
             (
                 "futures",
@@ -451,11 +609,11 @@ class AccountAdapterTests(unittest.TestCase):
                     "asset": "USDT",
                     "symbol": "BTCUSDT",
                     "incomeType": "position_funding",
-                    "startTime": "100",
-                    "endTime": "200",
-                    "limit": "10",
-                    "nextKeyId": "99",
-                    "nextKeyTime": "88",
+                    "startTime": 100,
+                    "endTime": 200,
+                    "limit": 10,
+                    "nextKeyId": 99,
+                    "nextKeyTime": 88,
                 },
             ),
         )
@@ -469,7 +627,7 @@ class AccountAdapterTests(unittest.TestCase):
 
                 adapter = WeexAccountRestAdapter(secret_provider=FakeSecretProvider(), transport=fake_transport)
                 bill_filters = {
-                    ("spot", "account"): {"coin_id": "7", "biz_type": "trade_out", "start_time": "100", "end_time": "200", "limit": "10"},
+                    ("spot", "account"): {"coin_id": "7", "biz_type": "trade_out", "after": "100", "before": "200", "limit": "10"},
                     ("spot", "funding"): {"coin_id": "7", "biz_type": "trade_out", "start_time": "100", "end_time": "200", "page": "2", "limit": "10"},
                     ("spot", "tax"): {"asset": "USDT", "biz_type": "trade_out", "month": "2026-08", "limit": "10", "page": "2"},
                     ("futures", "income"): {"asset": "USDT", "symbol": "BTCUSDT", "income_type": "position_funding", "start_time": "100", "end_time": "200", "limit": "10", "next_key_id": "99", "next_key_time": "88"},
@@ -493,7 +651,8 @@ class AccountAdapterTests(unittest.TestCase):
         requests = []
         adapter = WeexAccountRestAdapter(
             secret_provider=FakeSecretProvider(),
-            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            transport=lambda prepared, timeout: requests.append(prepared)
+            or b'{"orderId":"1","status":"FILLED"}',
         )
         common = {
             "trading_mode": "live",
@@ -503,6 +662,13 @@ class AccountAdapterTests(unittest.TestCase):
         calls = (
             lambda: adapter.get_orders(market="spot", status="history", **common),
             lambda: adapter.get_orders(market="spot", status="single", **common),
+            lambda: adapter.get_orders(
+                market="spot",
+                status="single",
+                order_id="1",
+                client_order_id="client-1",
+                **common,
+            ),
             lambda: adapter.get_orders(market="futures", status="single", **common),
             lambda: adapter.get_trades(market="spot", **common),
         )

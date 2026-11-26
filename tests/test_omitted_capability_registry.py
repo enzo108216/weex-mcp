@@ -69,8 +69,8 @@ class OmittedCapabilityRegistryTests(unittest.TestCase):
                 "market": "futures",
                 "mode": "history",
                 "symbol": "BTCUSDT",
-                "start_time": "1000",
-                "end_time": "2000",
+                "start_time": "1700000000000",
+                "end_time": "1700000001000",
                 "limit": "100",
             },
             "market_get_open_interest": {"market": "futures", "symbol": "BTCUSDT"},
@@ -113,15 +113,10 @@ class OmittedCapabilityRegistryTests(unittest.TestCase):
             with self.subTest(name=name):
                 validate_tool_arguments(arguments, self._tools()[name]["inputSchema"])
 
-    def test_new_account_time_ranges_require_both_bounds(self):
+    def test_conditional_order_time_ranges_require_both_bounds(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
 
         invalid = {
-            "account_get_trades": {
-                "market": "futures",
-                "trading_mode": "live",
-                "start_time": "1000",
-            },
             "account_get_conditional_orders": {
                 "market": "futures",
                 "trading_mode": "live",
