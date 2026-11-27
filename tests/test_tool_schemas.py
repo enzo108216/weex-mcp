@@ -109,7 +109,7 @@ class ToolSchemaTests(unittest.TestCase):
         ):
             self.assertIn(field, bills)
         transfer = tools["account_get_transfer_records"]["inputSchema"]["properties"]
-        self.assertEqual(bills["after"]["description"], "Spot account-bill after cursor ID.")
+        self.assertEqual(bills["after"]["description"], "Inclusive start of Spot account-bill creation time in Unix milliseconds.")
         self.assertEqual(
             transfer["after"]["description"],
             "Inclusive lower bound in Unix milliseconds.",
@@ -319,6 +319,23 @@ class ToolSchemaTests(unittest.TestCase):
                 with self.assertRaises(SchemaValidationError):
                     validate_tool_arguments(arguments, tools[tool_name]["inputSchema"])
 
+    def test_spot_bill_schema_describes_inclusive_after_and_exclusive_before(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        schemas = {
+            tool["name"]: tool["inputSchema"]["properties"]
+            for tool in build_default_registry().list_tools()
+            if tool["name"] in {"account_get_bills", "account_get_transfer_records"}
+        }
+        bills = schemas["account_get_bills"]
+        self.assertIn("inclusive", bills["after"]["description"].lower())
+        self.assertIn("exclusive", bills["before"]["description"].lower())
+        for field in ("after", "before"):
+            self.assertIn("Unix milliseconds", bills[field]["description"])
+        self.assertIn(
+            "inclusive", schemas["account_get_transfer_records"]["before"]["description"].lower(),
+        )
+
     def test_account_schemas_follow_openapi_cursor_enum_and_single_time_contracts(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
         from weex_mcp.tool_registry import build_default_registry
@@ -347,8 +364,8 @@ class ToolSchemaTests(unittest.TestCase):
                     "market": "spot",
                     "trading_mode": "live",
                     "bill_type": "account",
-                    "after": "900",
-                    "before": "100",
+                    "after": "1700000000000",
+                    "before": "1700000001000",
                 },
             ),
             (

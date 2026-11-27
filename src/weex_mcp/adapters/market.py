@@ -302,7 +302,7 @@ class WeexMarketRestAdapter:
                 payload=raw,
             )
             _require_numeric_fields(
-                prices,
+                [item for item in prices if item["price"] != "0"],
                 fields=("price",),
                 resource="symbol prices",
                 payload=raw,
@@ -312,7 +312,7 @@ class WeexMarketRestAdapter:
                 _require_unique_symbol_identities(prices, payload=raw)
             else:
                 _require_exact_symbol_coverage(prices, normalized_symbols, payload=raw)
-            result = {
+            result: dict[str, Any] = {
                 "market": "spot",
                 "prices": prices,
                 "source": "weex_public_rest",
@@ -329,6 +329,7 @@ class WeexMarketRestAdapter:
             price_type=normalized_price_type,
         )
         raw = decode_json_transport(self._transport_get(url))
+        ticker = _first_mapping(_extract_payload(raw))
         price = _extract_price(raw)
         if price is None:
             raise WeexRestBusinessError(code="missing_price", message="WEEX market response did not contain a price.", payload=raw)
@@ -336,7 +337,8 @@ class WeexMarketRestAdapter:
             price_number = Decimal(price)
         except (InvalidOperation, ValueError):
             raise WeexRestBusinessError(code="invalid_response", message="WEEX market response contained an invalid price.", payload=raw) from None
-        if not price.strip() or not price_number.is_finite() or price_number <= 0:
+        spot_no_data = normalized_market == "spot" and ticker is not None and ticker.get("price") == "0"
+        if not price.strip() or not price_number.is_finite() or (price_number <= 0 and not spot_no_data):
             raise WeexRestBusinessError(code="invalid_response", message="WEEX market response contained an invalid price.", payload=raw)
         response_symbol = _extract_symbol(raw)
         if response_symbol is None or response_symbol != normalized_symbol:
@@ -345,13 +347,16 @@ class WeexMarketRestAdapter:
                 message="WEEX market response symbol did not match the requested symbol.",
                 payload=raw,
             )
-        return _market_result({
+        result = {
             "market": normalized_market,
             "symbol": response_symbol,
             "price": price,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_ticker_info" if normalized_market == "spot" else "market.get_symbol_price",
-        }, raw)
+        }
+        if normalized_market == "futures" and ticker is not None and ticker.get("time") is not None:
+            result["time"] = _normalize_response_int64(ticker["time"], payload=raw, field="time")
+        return _market_result(result, raw)
 
     def get_depth(self, *, market: str, symbol: str, limit: str | None = None) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
@@ -392,14 +397,17 @@ class WeexMarketRestAdapter:
                 message="WEEX depth response contained an invalid price level.",
                 payload=raw,
             )
-        return _market_result({
+        result: dict[str, Any] = {
             "market": normalized_market,
             "symbol": normalized_symbol,
             "bids": bids,
             "asks": asks,
             "source": "weex_public_rest",
             "endpoint": "spot.market.get_depth_data" if normalized_market == "spot" else "market.get_depth_data",
-        }, raw)
+        }
+        if mapping.get("lastUpdateId") is not None:
+            result["lastUpdateId"] = _normalize_response_int64(mapping["lastUpdateId"], payload=raw, field="lastUpdateId")
+        return _market_result(result, raw)
 
     def get_klines(
         self,
@@ -499,13 +507,49 @@ class WeexMarketRestAdapter:
                 message="WEEX exchange-info response did not match symbol_status.",
                 payload=raw,
             )
-        result = {
+        result: dict[str, Any] = {
             "market": normalized_market,
             "symbol": normalized_symbol,
             "symbols": response_symbols,
             "source": "weex_public_rest",
             "endpoint": "spot.config.get_product_info" if normalized_market == "spot" else "market.get_contract_info",
         }
+        if isinstance(payload, dict):
+            limits = payload.get("rateLimits")
+            if isinstance(limits, list) and all(
+                isinstance(row, dict)
+                and isinstance(row.get("rateLimitType"), str)
+                and isinstance(row.get("interval"), str)
+                and _valid_integer(row.get("intervalNum"), allow_zero=False)
+                and _valid_integer(row.get("limit"), allow_zero=False)
+                for row in limits
+            ):
+                result["rateLimits"] = [
+                    {
+                        "rateLimitType": row["rateLimitType"],
+                        "interval": row["interval"],
+                        "intervalNum": int(row["intervalNum"]),
+                        "limit": int(row["limit"]),
+                    }
+                    for row in limits
+                ]
+            if normalized_market == "spot":
+                if isinstance(payload.get("timezone"), str):
+                    result["timezone"] = payload["timezone"]
+                if payload.get("serverTime") is not None:
+                    result["serverTime"] = _normalize_response_int64(payload["serverTime"], payload=raw)
+            else:
+                assets = payload.get("assets")
+                if isinstance(assets, list) and all(
+                    isinstance(row, dict)
+                    and isinstance(row.get("asset"), str)
+                    and isinstance(row.get("marginAvailable"), bool)
+                    for row in assets
+                ):
+                    result["assets"] = [
+                        {"asset": row["asset"], "marginAvailable": row["marginAvailable"]}
+                        for row in assets
+                    ]
         if normalized_status is not None:
             result["symbol_status"] = normalized_status
         return _market_result(result, raw)
@@ -603,15 +647,19 @@ class WeexMarketRestAdapter:
             query["symbols"] = _compact_json_array(normalized_symbols)
         raw = self._public_get(market=normalized_market, path=path, query=query)
         items = _mapping_items(_extract_payload(raw), resource="book ticker", payload=raw)
+        book_fields = ("bidPrice", "bidQty", "askPrice", "askQty")
         _require_mapping_fields(
             items,
-            fields=("symbol", "bidPrice", "bidQty", "askPrice", "askQty"),
+            fields=("symbol", *book_fields),
             resource="book ticker",
             payload=raw,
         )
+        # Spot encodes a missing book as four zero strings, never a partial book.
         _require_numeric_fields(
-            items,
-            fields=("bidPrice", "bidQty", "askPrice", "askQty"),
+            [item for item in items if not (
+                normalized_market == "spot" and all(item[field] == "0" for field in book_fields)
+            )],
+            fields=book_fields,
             resource="book ticker",
             payload=raw,
             allow_zero=False,
@@ -1192,7 +1240,7 @@ def _safe_normalize_response_symbol(value: Any) -> str | None:
         return None
 
 
-def _normalize_response_int64(value: Any, *, payload: Any) -> int:
+def _normalize_response_int64(value: Any, *, payload: Any, field: str = "serverTime") -> int:
     if isinstance(value, bool):
         parsed = -1
     elif isinstance(value, int):
@@ -1209,7 +1257,7 @@ def _normalize_response_int64(value: Any, *, payload: Any) -> int:
     if parsed < 0 or parsed > _LONG_MAX:
         raise WeexRestBusinessError(
             code="invalid_response",
-            message="WEEX server-time response contained an invalid serverTime.",
+            message=f"WEEX market response contained an invalid {field}.",
             payload=payload,
         )
     return parsed

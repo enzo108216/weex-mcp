@@ -134,7 +134,7 @@ class AccountAdapterTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     adapter.get_bills(**cursor, **common)
 
-    def test_spot_account_bill_uses_bill_id_cursors_without_time_semantics(self):
+    def test_spot_account_bill_forwards_inclusive_start_and_exclusive_end(self):
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -151,10 +151,20 @@ class AccountAdapterTests(unittest.TestCase):
             "context": authenticated_context(),
         }
 
-        adapter.get_bills(after="900", before="100", **common)
-        self.assertEqual(requests[0]["body"], {"after": 900, "before": 100})
+        for filters, expected in (
+            ({"after": "1700000000000", "before": "1700000001000"}, {"after": 1700000000000, "before": 1700000001000}),
+            ({"after": "0"}, {"after": 0}),
+            ({"before": "1700000001000"}, {"before": 1700000001000}),
+        ):
+            with self.subTest(filters=filters):
+                adapter.get_bills(**filters, **common)
+                self.assertEqual(requests[-1]["url"], "https://api-spot.weex.com/api/v3/account/bills")
+                self.assertEqual(requests[-1]["body"], expected)
         with self.assertRaises(ValueError):
             adapter.get_bills(start_time="100", end_time="200", **common)
+        with self.assertRaises(ValueError):
+            adapter.get_bills(next_key_id="123", next_key_time="1700000000000", **common)
+        self.assertEqual(len(requests), 3)
 
     def test_spot_tax_rejects_invalid_month_before_transport(self):
         from tests.context_helpers import authenticated_context
@@ -1005,6 +1015,115 @@ class AccountAdapterTests(unittest.TestCase):
         self.assertEqual(captured["headers"]["ACCESS-TIMESTAMP"], "1234567")
         self.assertIn("ACCESS-SIGN", captured["headers"])
         self.assertEqual(captured["timeout_seconds"], 3.0)
+
+    def test_spot_balance_retains_only_observed_typed_account_fields(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.service import build_default_service
+
+        typed = {
+            "accountType": "SPOT",
+            "balances": [{"asset": "USDT", "free": "1", "locked": "0"}],
+            "canTrade": False,
+            "canDeposit": True,
+            "canWithdraw": False,
+            "makerCommission": 0,
+            "takerCommission": 8,
+            "commissionRates": {"maker": "0.00000000", "taker": "0.00080000"},
+            "permissions": ["SPOT"],
+            "symbolCommissions": {"BTCUSDT": {"makerCommission": "0.0001", "takerCommission": "0.0002"}},
+            "uid": 9_007_199_254_740_993,
+            "updateTime": 1_751_234_567_890,
+        }
+        upstream = {
+            **typed,
+            "commissionRates": {**typed["commissionRates"], "unknown": "omit"},
+            "symbolCommissions": {
+                "BTCUSDT": {**typed["symbolCommissions"]["BTCUSDT"], "unknown": "omit"},
+                "ETHUSDT": {"unrecognized": "omit"},
+            },
+            "brokered": False,
+            "requireSelfTradePrevention": True,
+            "preventSor": False,
+            "unrecognized": "omit",
+        }
+        service = build_default_service(account_adapter=WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda _prepared, _timeout: json.dumps({"data": upstream}).encode(),
+        ))
+        response = service.handle_jsonrpc({
+            "jsonrpc": "2.0", "id": "typed-spot-account", "method": "tools/call",
+            "params": {
+                "name": "account_get_balance", "arguments": {"market": "spot", "trading_mode": "live"},
+            },
+        }, context=authenticated_context())
+
+        self.assertTrue(response["result"]["ok"], response)
+        self.assertEqual(response["result"]["structuredContent"]["data"], {
+            "market": "spot", "trading_mode": "live", "source": "weex_private_rest", **typed,
+        })
+
+    def test_spot_balance_does_not_copy_malformed_optional_account_fields(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        upstream = {
+            "balances": [],
+            "canTrade": "true",
+            "makerCommission": False,
+            "permissions": [{"unexpected": "omit"}],
+            "updateTime": "1751234567890",
+            "commissionRates": {"maker": None, "taker": "0.0002"},
+        }
+        result = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda _prepared, _timeout: json.dumps(upstream).encode(),
+        ).get_balance(market="spot", trading_mode="live", context=authenticated_context())
+
+        self.assertEqual(result, {
+            "market": "spot", "trading_mode": "live", "source": "weex_private_rest",
+            "balances": [], "commissionRates": {"taker": "0.0002"},
+        })
+
+    def test_spot_balance_published_schema_describes_typed_optional_fields(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        tool = next(
+            entry for entry in build_default_registry().list_tools() if entry["name"] == "account_get_balance"
+        )
+        data = tool["outputSchema"]["properties"]["data"]
+        fields = data.get("properties", {})
+
+        self.assertEqual(fields.get("canTrade"), {"type": "boolean"})
+        self.assertEqual(fields.get("makerCommission"), {"type": "integer"})
+        self.assertEqual(fields.get("permissions"), {"type": "array", "items": {"type": "string"}})
+        self.assertEqual(fields["commissionRates"]["properties"]["maker"], {"type": "string"})
+        self.assertEqual(
+            fields["symbolCommissions"]["additionalProperties"]["properties"]["takerCommission"],
+            {"type": "string"},
+        )
+        self.assertNotIn("canTrade", data.get("required", []))
+        self.assertNotIn("brokered", fields)
+
+    def test_futures_commission_keeps_absent_manual_rates_absent(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        for partial in ({}, {"makerCommissionRate": "0"}, {"takerCommissionRate": "0.0002"}):
+            with self.subTest(partial=partial):
+                upstream = {"symbol": "BTCUSDT", **partial}
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=lambda _prepared, _timeout, upstream=upstream: json.dumps(upstream).encode(),
+                )
+                result = adapter.get_commission_rate(
+                    market="futures", trading_mode="live", symbol="BTCUSDT", context=authenticated_context(),
+                )
+
+                self.assertEqual(result["commission_rate"], upstream)
 
     def test_weex_account_adapter_uses_sim_balance_endpoint_for_futures_demo(self):
         from tests.context_helpers import authenticated_context

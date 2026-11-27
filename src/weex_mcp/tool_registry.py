@@ -74,6 +74,37 @@ _MCP_TOOL_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 
+def _account_balance_output_schema() -> dict[str, Any]:
+    schema = deepcopy(_MCP_TOOL_OUTPUT_SCHEMA)
+    schema["properties"]["data"] = {
+        "type": "object",
+        "description": "Account balances and optional fields returned by the Spot account endpoint.",
+        "properties": {
+            "market": {"enum": ["spot", "futures"]},
+            "trading_mode": {"enum": ["live", "demo"]},
+            "balances": {"type": "array", "items": {"type": "object"}},
+            "accountType": {"type": "string"},
+            **{field: {"type": "boolean"} for field in ("canTrade", "canDeposit", "canWithdraw")},
+            **{field: {"type": "integer"} for field in ("makerCommission", "takerCommission", "uid", "updateTime")},
+            "permissions": {"type": "array", "items": {"type": "string"}},
+            "commissionRates": {
+                "type": "object",
+                "properties": {field: {"type": "string"} for field in ("maker", "taker")},
+                "additionalProperties": False,
+            },
+            "symbolCommissions": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {field: {"type": "string"} for field in ("makerCommission", "takerCommission")},
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+    return schema
+
+
 _TOOL_TITLES = {
     "market_get_symbol_price": "Get symbol price",
     "market_get_server_time": "Get server time",
@@ -147,8 +178,8 @@ _FIELD_DESCRIPTIONS = {
     "next_key_id": "Futures income pagination cursor identifier.",
     "next_key_time": "Futures income pagination cursor timestamp.",
     "from_type": "Source account type filter for Spot transfer records.",
-    "after": "Spot account-bill after cursor ID.",
-    "before": "Spot account-bill before cursor ID.",
+    "after": "Inclusive start of Spot account-bill creation time in Unix milliseconds.",
+    "before": "Exclusive end of Spot account-bill creation time in Unix milliseconds.",
     "mode": "Operation mode selected by this typed tool.",
     "kind": "Typed endpoint variant selected by this tool.",
     "catalog": "Catalog family to return: coins or API-tradable symbols.",
@@ -493,7 +524,7 @@ def _direct_result_schema(tool_name: str) -> dict[str, Any]:
     if tool_name == 'trade_place_conditional_order':
         return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['client_algo_id']), 'symbol': _direct_nonempty_string_schema(), 'upstream_order_id': _direct_canonical_id_schema()}, required=['request_identity', 'symbol'])
     if tool_name == 'trade_cancel_conditional_order':
-        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['order_id']), 'final_order_status': _direct_nonempty_string_schema()}, required=['request_identity'])
+        return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['order_id']), 'upstream_order_id': _direct_canonical_id_schema(), 'final_order_status': _direct_nonempty_string_schema()}, required=['request_identity'])
     if tool_name == 'trade_place_tp_sl':
         return _direct_object_schema({**common, 'request_identity': _direct_request_identity_schema(required=['client_algo_id']), 'symbol': _direct_nonempty_string_schema(), 'plan_type': {'type': 'string', 'enum': ['TAKE_PROFIT', 'STOP_LOSS']}, 'quantity_mode': {'type': 'string', 'enum': ['exact', 'full_position']}, 'quantity': _direct_decimal_schema(positive=True), 'upstream_order_id': _direct_canonical_id_schema(), 'items': {'type': 'array', 'minItems': 1, 'items': _direct_specialized_batch_item_schema(tool_name)}, 'counts': _direct_counts_schema()}, required=['request_identity', 'symbol', 'plan_type', 'quantity_mode', 'items', 'counts'])
     if tool_name == 'trade_modify_tp_sl':
@@ -1443,6 +1474,7 @@ def build_default_registry(
                 permission="USER_DATA",
                 description="Get account balances using the Host-bound authenticated context.",
                 input_schema=account_schema,
+                output_schema=_account_balance_output_schema(),
             ),
             ToolDefinition(
                 name="account_get_positions",

@@ -758,7 +758,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
 
         self.assertTrue(result["success"])
-        self.assertEqual(result["items"], [{"ok": True, "order_id": "1"}])
+        self.assertEqual(result["items"], [{"ok": True, "order_id": "1", "final_order_status": "CANCELED"}])
 
     def test_spot_scope_cancel_does_not_inherit_batch_client_id_relaxation(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError

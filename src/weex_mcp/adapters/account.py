@@ -512,7 +512,8 @@ class WeexAccountRestAdapter:
         )
         rate = _extract_object_payload(payload, resource="commission rate")
         if _normalize_upstream_symbol(rate.get("symbol"), payload=payload) != normalized_symbol or any(
-            rate.get(field) in (None, "") for field in ("makerCommissionRate", "takerCommissionRate")
+            field in rate and rate[field] in (None, "")
+            for field in ("makerCommissionRate", "takerCommissionRate")
         ):
             raise WeexRestBusinessError(code="invalid_response", message="WEEX commission-rate response was invalid.", payload=payload)
         return add_http_status({
@@ -851,12 +852,52 @@ def _normalize_balance_response(*, market: str, trading_mode: str, payload: Any)
             payload=payload,
         )
     _require_object_items(balances, resource="balances", payload=payload)
-    return add_http_status({
+    result = {
         "market": market,
         "trading_mode": trading_mode,
         "balances": balances,
         "source": "weex_private_rest",
-    }, payload)
+    }
+    if market == "spot" and isinstance(data, dict):
+        result.update(_spot_account_details(data))
+    return add_http_status(result, payload)
+
+
+def _spot_account_details(data: dict[str, Any]) -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    for field in ("canTrade", "canDeposit", "canWithdraw"):
+        value = data.get(field)
+        if isinstance(value, bool):
+            details[field] = value
+    for field in ("makerCommission", "takerCommission", "uid", "updateTime"):
+        value = data.get(field)
+        if isinstance(value, int) and not isinstance(value, bool):
+            details[field] = value
+    account_type = data.get("accountType")
+    if isinstance(account_type, str) and account_type:
+        details["accountType"] = account_type
+    permissions = data.get("permissions")
+    if isinstance(permissions, list) and all(isinstance(value, str) for value in permissions):
+        details["permissions"] = permissions
+    rates = _spot_commission_fields(data.get("commissionRates"), "maker", "taker")
+    if rates:
+        details["commissionRates"] = rates
+    symbol_commissions = data.get("symbolCommissions")
+    if isinstance(symbol_commissions, dict):
+        projected = {}
+        for symbol, value in symbol_commissions.items():
+            fields = _spot_commission_fields(value, "makerCommission", "takerCommission")
+            if fields:
+                projected[symbol] = fields
+        if projected:
+            details["symbolCommissions"] = projected
+    return details
+
+
+def _spot_commission_fields(data: Any, *fields: str) -> dict[str, str]:
+    if not isinstance(data, dict):
+        return {}
+    return {field: data[field] for field in fields if isinstance(data.get(field), str) and data[field]}
 
 
 def _extract_object_payload(payload: Any, *, resource: str) -> dict[str, Any]:
@@ -1224,6 +1265,7 @@ def _reject_unsupported_filters(*, filters: dict[str, Any], supported: set[str],
 def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -> dict[str, Any]:
     mapping: tuple[tuple[str, str], ...]
     if market == "spot" and bill_type == "account":
+        # OpenAPI maps these two names directly to the inclusive start and exclusive end.
         mapping = (
             ("coin_id", "coinId"),
             ("biz_type", "bizType"),

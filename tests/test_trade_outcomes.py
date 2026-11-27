@@ -296,6 +296,185 @@ class TradeRestOutcomeTests(unittest.TestCase):
         self.assertNotIn("client_order_id", leverage["_outcome"])
         self.assertNotIn("operation_reference", leverage["_outcome"])
 
+    def test_typed_placement_projects_proven_upstream_order_id(self):
+        from weex_mcp.response import direct_tool_response
+        from weex_mcp.trade_execution import TradeExecution
+
+        cases = (
+            (
+                "trade_place_order",
+                {"symbol": "BTCUSDT", "market": "futures", "client_order_id": "rest-order-1"},
+                self._confirm_order(
+                    lambda _prepared, _timeout: b'{"success":true,"orderId":"42","clientOrderId":"rest-order-1"}'
+                ),
+                "42",
+            ),
+        )
+        for tool_name, action, endpoint, api_payload, extra_arguments, order_id in (
+            (
+                "trade_place_conditional_order", "conditional_order", "/capi/v3/algoOrder",
+                {"success": True, "orderId": "43", "clientOrderId": "algo-1"}, {}, "43",
+            ),
+            (
+                "trade_place_tp_sl", "tp_sl", "/capi/v3/placeTpSlOrder",
+                [{"success": True, "orderId": 44}],
+                {"plan_type": "STOP_LOSS", "quantity_mode": "exact", "quantity": "1"}, "44",
+            ),
+        ):
+            adapter, credential, context = self._components(
+                lambda _prepared, _timeout, api_payload=api_payload: json.dumps(api_payload).encode()
+            )
+            result = adapter.confirm_mutation(
+                execution=TradeExecution(
+                    action=action,
+                    market="futures",
+                    trading_mode="live",
+                    summary={"action": action, "endpoint": endpoint, "request_body": {"clientAlgoId": "algo-1"}},
+                    risk={"status": "review_required"},
+                    risk_signature="risk",
+                ),
+                credential=credential,
+                context=context,
+            )
+            cases += ((tool_name, {"symbol": "BTCUSDT", "client_algo_id": "algo-1", **extra_arguments}, result, order_id),)
+
+        for tool_name, arguments, result, order_id in cases:
+            with self.subTest(tool_name=tool_name):
+                payload = direct_tool_response(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    outcome={"class": "accepted", "write_attempted": True, "grant_disposition": "accepted"},
+                    reconciliation_template=None,
+                    adapter_result=result,
+                    adapter_outcome=result["_outcome"],
+                )
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["result"].get("upstream_order_id"), order_id)
+                if tool_name == "trade_place_tp_sl":
+                    self.assertEqual(payload["result"]["items"][0].get("upstream_order_id"), order_id)
+
+    def test_typed_placement_does_not_project_unbound_or_invalid_upstream_order_id(self):
+        from weex_mcp.response import direct_tool_response
+
+        for client_id, order_id in (("unrelated", "42"), ("order-1", "not-an-id")):
+            with self.subTest(client_id=client_id, order_id=order_id):
+                payload = direct_tool_response(
+                    tool_name="trade_place_order",
+                    arguments={"symbol": "BTCUSDT", "market": "futures", "client_order_id": "order-1"},
+                    outcome={"class": "accepted", "write_attempted": True, "grant_disposition": "accepted"},
+                    reconciliation_template=None,
+                    adapter_result={"exchange_order_id": order_id, "client_order_id": client_id},
+                    adapter_outcome={
+                        "class": "accepted", "write_attempted": True, "action": "order",
+                        "client_order_id": client_id, "operation_reference": order_id,
+                    },
+                )
+                self.assertTrue(payload["ok"])
+                self.assertNotIn("upstream_order_id", payload["result"])
+
+    def _typed_rest_mutation(self, *, tool, arguments, action, market, path, request, response, query=False):
+        from weex_mcp.response import direct_tool_response
+        from weex_mcp.trade_execution import TradeExecution
+
+        adapter, credential, context = self._components(lambda _prepared, _timeout: json.dumps(response).encode())
+        confirm = {
+            "order": adapter.confirm_order,
+            "cancel_order": adapter.confirm_cancel_order,
+        }.get(action, adapter.confirm_mutation)
+        result = confirm(
+            execution=TradeExecution(
+                action=action,
+                market=market,
+                trading_mode="live",
+                summary={"action": action, "endpoint": path, "request_query" if query else "request_body": request},
+                risk={"status": "review_required"},
+                risk_signature="risk",
+            ),
+            credential=credential,
+            context=context,
+        )
+        outcome_class = result["_outcome"]["class"]
+        return direct_tool_response(
+            tool_name=tool,
+            arguments=arguments,
+            outcome={
+                "class": outcome_class,
+                "write_attempted": True,
+                "grant_disposition": "review_required" if outcome_class == "partial" else outcome_class,
+            },
+            reconciliation_template={"strategy": "per_item"},
+            adapter_result=result,
+            adapter_outcome=result["_outcome"],
+        )
+
+    def test_observed_spot_placement_metadata_follows_the_correct_leg(self):
+        timestamp = 1_750_000_000_000
+        payload = self._typed_rest_mutation(
+            tool="trade_place_order",
+            arguments={"market": "spot", "symbol": "BTCUSDT", "client_order_id": "one"},
+            action="order", market="spot", path="/api/v3/order",
+            request={"symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "1", "newClientOrderId": "one"},
+            response={"symbol": "BTCUSDT", "orderId": 41, "clientOrderId": "one", "transactTime": timestamp},
+        )
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["result"].get("compatibility"), {"transact_time": timestamp})
+
+        payload = self._typed_rest_mutation(
+            tool="trade_place_batch_orders",
+            arguments={"market": "spot", "orders": [{"symbol": "BTCUSDT", "client_order_id": key} for key in ("a", "b")]},
+            action="batch_order", market="spot", path="/api/v3/order/batch",
+            request={"symbol": "BTCUSDT", "orderList": [{"newClientOrderId": key} for key in ("a", "b")]},
+            response={"orderList": [
+                {"symbol": "BTCUSDT", "clientOrderId": "b", "errorCode": "E", "transactTime": timestamp + 1},
+                {"symbol": "BTCUSDT", "clientOrderId": "a", "orderId": 42, "transactTime": timestamp},
+            ]},
+        )
+        self.assertEqual(payload["outcome"]["class"], "partial")
+        accepted, rejected = payload["result"]["items"]
+        for item, key, expected in ((accepted, "a", timestamp), (rejected, "b", timestamp + 1)):
+            with self.subTest(client_id=key):
+                self.assertEqual(item["request_identity"], {"client_order_id": key, "symbol": "BTCUSDT"})
+                self.assertEqual(item.get("compatibility"), {"transact_time": expected})
+
+    def test_observed_cancel_id_and_state_only_follow_witnessed_response(self):
+        for arguments, request, response, expected in (
+            ({"market": "spot", "order_id": "17"}, {"orderId": "17"}, {"orderId": 17, "status": "CANCELED"}, {"upstream_order_id": "17", "final_order_status": "CANCELED"}),
+            ({"market": "spot", "client_order_id": "client-17"}, {"origClientOrderId": "client-17"}, {"origClientOrderId": "client-17", "status": "CANCELED"}, {"final_order_status": "CANCELED"}),
+            ({"market": "spot", "client_order_id": "client-17"}, {"origClientOrderId": "client-17"}, {"orderId": 17, "status": "CANCELED"}, {}),
+        ):
+            with self.subTest(request=request):
+                payload = self._typed_rest_mutation(
+                    tool="trade_cancel_order", arguments=arguments, action="cancel_order", market="spot",
+                    path="/api/v3/order", request=request, response=response, query=True,
+                )
+                self.assertTrue(payload["ok"])
+                self.assertEqual({key: value for key, value in payload["result"].items() if key in {"upstream_order_id", "final_order_status"}}, expected)
+
+        payload = self._typed_rest_mutation(
+            tool="trade_cancel_batch_orders", arguments={"market": "spot", "order_ids": ["17"]},
+            action="batch_cancel", market="spot", path="/api/v3/order/batch", request={"orderIds": [17]},
+            response={"orderList": [{"orderId": 17, "status": "CANCELED"}]},
+        )
+        item = payload["result"]["items"][0]
+        self.assertEqual((item.get("upstream_order_id"), item.get("final_order_status")), ("17", "CANCELED"))
+
+        payload = self._typed_rest_mutation(
+            tool="trade_cancel_open_orders",
+            arguments={"market": "spot", "symbol": "BTCUSDT", "scope": "symbol", "order_kind": "normal"},
+            action="cancel_scope", market="spot", path="/api/v3/openOrders", request={"symbol": "BTCUSDT"},
+            response=[{"orderId": 17, "status": "CANCELED"}], query=True,
+        )
+        item = payload["result"]["items"][0]
+        self.assertEqual((item.get("upstream_order_id"), item.get("final_order_status")), ("17", "CANCELED"))
+
+        payload = self._typed_rest_mutation(
+            tool="trade_cancel_conditional_order", arguments={"market": "futures", "order_id": "17"},
+            action="conditional_cancel", market="futures", path="/capi/v3/algoOrder", request={"orderId": "17"},
+            response={"success": True, "orderId": "17"}, query=True,
+        )
+        self.assertEqual(payload["result"].get("upstream_order_id"), "17")
+        self.assertNotIn("final_order_status", payload["result"])
+
     def test_position_pre_read_is_not_sent_but_post_read_failure_is_unknown(self):
         from weex_mcp.trade_execution import TradeExecution
 
@@ -433,6 +612,7 @@ class TradeRestOutcomeTests(unittest.TestCase):
         self.assertNotIn("items", unreliable.details)
 
     def test_batch_identity_mapping_supports_reordering_and_rejects_missing_or_duplicate_identity(self):
+        from weex_mcp.response import direct_tool_response
         from weex_mcp.trade_execution import TradeExecution
 
         execution = TradeExecution(
@@ -495,6 +675,20 @@ class TradeRestOutcomeTests(unittest.TestCase):
             [item["class"] for item in reordered["_outcome"]["items"]],
             ["definitive_rejection", "accepted"],
         )
+        payload = direct_tool_response(
+            tool_name="trade_place_batch_orders",
+            arguments={"orders": [{"client_order_id": "batch-a"}, {"client_order_id": "batch-b"}]},
+            outcome={"class": "partial", "write_attempted": True, "grant_disposition": "review_required"},
+            reconciliation_template={"strategy": "per_item"},
+            adapter_result=reordered,
+            adapter_outcome=reordered["_outcome"],
+        )
+        rejected, accepted = payload["result"]["items"]
+        self.assertEqual(rejected["request_identity"], {"client_order_id": "batch-a"})
+        self.assertNotIn("upstream_order_id", rejected)
+        self.assertEqual(accepted["request_identity"], {"client_order_id": "batch-b"})
+        self.assertEqual(accepted.get("upstream_order_id"), "2")
+        self.assertEqual(payload["outcome"]["class"], "partial")
         for _case in ("missing", "duplicate"):
             with self.subTest(case=_case):
                 error = self._capture_mutation_error(lambda: adapter.confirm_mutation(**common))

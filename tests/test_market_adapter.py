@@ -315,6 +315,59 @@ class MarketAdapterTests(unittest.TestCase):
         self.assertEqual(result["book_tickers"], [])
         self.assertEqual(result["symbol"], "BTCUSDT")
 
+    def test_spot_zero_no_data_price_is_preserved_only_for_the_pinned_shape(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        unavailable = {"symbol": "BTCUSDT", "price": "0"}
+        available = {"symbol": "ETHUSDT", "price": "42.1"}
+        for arguments, api_payload, response_key, expected in (
+            ({"symbol": "BTCUSDT"}, unavailable, "price", "0"),
+            ({"symbols": ["BTCUSDT", "ETHUSDT"]}, [unavailable, available], "prices", [unavailable, available]),
+            ({}, [unavailable], "prices", [unavailable]),
+        ):
+            with self.subTest(arguments=arguments):
+                adapter = WeexMarketRestAdapter(transport=lambda _url, _timeout, api_payload=api_payload: json.dumps(api_payload).encode())
+                self.assertEqual(adapter.get_symbol_price(market="spot", **arguments)[response_key], expected)
+
+        for market, api_payload in (
+            ("futures", unavailable),
+            ("spot", {"symbol": "BTCUSDT", "price": 0}),
+            ("spot", {"symbol": "BTCUSDT", "price": "0.0"}),
+            ("spot", {"symbol": "BTCUSDT", "lastPrice": "0"}),
+            ("spot", {"symbol": "ETHUSDT", "price": "0"}),
+        ):
+            with self.subTest(market=market, api_payload=api_payload):
+                adapter = WeexMarketRestAdapter(transport=lambda _url, _timeout, api_payload=api_payload: json.dumps(api_payload).encode())
+                with self.assertRaises(WeexRestBusinessError):
+                    adapter.get_symbol_price(market=market, symbol="BTCUSDT")
+
+    def test_spot_zero_no_data_book_preserves_all_zero_rows_but_rejects_mixed_rows(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        absent = {"symbol": "BTCUSDT", "bidPrice": "0", "bidQty": "0", "askPrice": "0", "askQty": "0"}
+        present = {"symbol": "ETHUSDT", "bidPrice": "1", "bidQty": "2", "askPrice": "3", "askQty": "4"}
+        for arguments, api_payload, expected in (
+            ({"symbol": "BTCUSDT"}, absent, [absent]),
+            ({"symbols": ["BTCUSDT", "ETHUSDT"]}, [present, absent], [present, absent]),
+        ):
+            with self.subTest(arguments=arguments):
+                adapter = WeexMarketRestAdapter(transport=lambda _url, _timeout, api_payload=api_payload: json.dumps(api_payload).encode())
+                self.assertEqual(adapter.get_book_ticker(market="spot", **arguments)["book_tickers"], expected)
+
+        for market, api_payload in (
+            ("futures", [absent]),
+            ("spot", {**absent, "bidPrice": "1"}),
+            ("spot", {**absent, "bidQty": False}),
+            ("spot", {**absent, "askQty": 0}),
+            ("spot", {**absent, "symbol": "ETHUSDT"}),
+        ):
+            with self.subTest(market=market, api_payload=api_payload):
+                adapter = WeexMarketRestAdapter(transport=lambda _url, _timeout, api_payload=api_payload: json.dumps(api_payload).encode())
+                with self.assertRaises(WeexRestBusinessError):
+                    adapter.get_book_ticker(market=market, symbol="BTCUSDT")
+
     def test_funding_history_accepts_recent_start_only_and_preserves_wire(self):
         from urllib.parse import parse_qs, urlsplit
 
@@ -446,6 +499,40 @@ class MarketAdapterTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "invalid_response")
         with self.assertRaises(ValueError):
             adapter.ping(market="futures")
+
+    def test_fixed_market_response_retains_documented_typed_metadata(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.service import build_default_service
+
+        rate_limits = [{"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 100}]
+        exchange = {"symbols": [{"symbol": "BTCUSDT"}], "rateLimits": rate_limits}
+        cases = [
+            ("market_get_symbol_price", {"market": "futures", "symbol": "BTCUSDT"},
+             {"symbol": "BTCUSDT", "price": "11", "time": 1_700_000_000_001},
+             {"time": 1_700_000_000_001}),
+            ("market_get_depth", {"market": "spot", "symbol": "BTCUSDT"},
+             {"bids": [], "asks": [], "lastUpdateId": 17}, {"lastUpdateId": 17}),
+            ("market_get_exchange_info", {"market": "futures"},
+             {**exchange, "assets": [{"asset": "USDT", "marginAvailable": True}]},
+             {"rateLimits": rate_limits, "assets": [{"asset": "USDT", "marginAvailable": True}]}),
+            ("market_get_exchange_info", {"market": "spot"},
+             {**exchange, "timezone": "UTC", "serverTime": 1_700_000_000_002},
+             {"rateLimits": rate_limits, "timezone": "UTC", "serverTime": 1_700_000_000_002}),
+        ]
+        for tool, arguments, upstream, expected in cases:
+            with self.subTest(tool=tool, market=arguments["market"]):
+                adapter = WeexMarketRestAdapter(
+                    transport=lambda _url, _timeout, upstream=upstream: json.dumps({**upstream, "unrelated": {"opaque": True}}).encode(),
+                )
+                service = build_default_service(market_adapter=adapter)
+                reply = service.handle_jsonrpc({
+                    "jsonrpc": "2.0", "id": "market", "method": "tools/call",
+                    "params": {"name": tool, "arguments": arguments},
+                })
+                data = reply["result"]["structuredContent"]["data"]
+                self.assertEqual({field: data.get(field) for field in expected}, expected)
+                self.assertNotIn("unrelated", data)
+                self.assertNotIn("raw", data)
 
     def test_spot_exchange_info_maps_typed_filters_and_requires_response_coverage(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
@@ -596,7 +683,7 @@ class MarketAdapterTests(unittest.TestCase):
             b'[{"price":"1"}]',
             b'[{"symbol":true,"price":"1"}]',
             b'[{"symbol":123,"price":"1"}]',
-            b'[{"symbol":"BTCUSDT","price":"0"}]',
+            b'[{"symbol":"BTCUSDT","price":"0.0"}]',
             b'[{"symbol":"BTCUSDT","price":"1"},"ETHUSDT"]',
         )
         for body in invalid_bodies:

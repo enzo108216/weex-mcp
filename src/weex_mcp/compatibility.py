@@ -8,7 +8,7 @@ MANIFEST_VERSION = 2
 TOOL_CONTRACT_VERSION = "2"
 _RUNTIME_PROFILES = frozenset({"default", "local_user"})
 _BOUNDARY_CANDIDATE_VERSIONS = {
-    "package": "0.3.2",
+    "package": "0.3.3",
     "tool_contract": "2",
     "manifest": "2",
     "output": "1",
@@ -28,14 +28,14 @@ _SOURCE_CATALOG_DIGESTS = {
 BOUNDARY_CONTRACT_CANDIDATE = {
     "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
     "schema_version": 2,
-    "boundary_contract_digest": "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
-    "direct_tools_digest": "sha256:7a25945e4f879fa21d5442fd8741c1d0331d510b1f2b7a38a204cb36eee2831f",
+    "boundary_contract_digest": "sha256:23c0fa218f2dcb3024b3067f8456d17e3f968ca63a7d9409e7b5a36ed9b0fc53",
+    "direct_tools_digest": "sha256:d9395d33b42b795fe160fedf3a39dc3bddcc36237791ba2d65274bf7bedf964a",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
     "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
-    "matrix_digest": "sha256:cf98b6645eb3712522d08af1871b50ab5803e18b5b4eea586c691eca50a865b8",
+    "matrix_digest": "sha256:4ad74cc1d4f097b32568fb357244f74ccae72a82f3cc9b6269e411c2a2da36de",
     "replacement_change_ids": ["BC-ERR-001", "BC-PARTNER-001"],
-    "source_skill_baseline_commit": "650303cfc7264bc83b7c71569745e6852c5c2e71",
-    "source_mcp_baseline_commit": "e684b575bb7b7c44edd4f2a897137d020a79b4fb",
+    "source_skill_baseline_commit": "0613fc9bb7593c5465780d795b6bf589f82944e7",
+    "source_mcp_baseline_commit": "45c7bf5ae63db360cf6ec0e18d92806d3f416391",
     "source_openapi_main": "cc9b95b9db6e61c7e10176b5b70fb05b05b0146c",
 }
 

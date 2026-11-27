@@ -3069,12 +3069,19 @@ def _normalize_order_confirm_result(
             message="WEEX order response did not match the requested client order ID.",
             payload=payload,
         )
+    transact_time = _spot_transact_time(result_payload) if market == "spot" else None
     return {
         "exchange_order_id": order_id,
         "client_order_id": returned_client_order_id or requested_client_order_id,
         "status": "accepted",
         "success": True,
+        **({"transact_time": transact_time} if transact_time is not None else {}),
     }
+
+
+def _spot_transact_time(item: dict[str, Any]) -> int | None:
+    value = item.get("transactTime")
+    return value if type(value) is int and 0 <= value <= 9_223_372_036_854_775_807 else None
 
 
 def _normalize_cancel_confirm_result(
@@ -3133,6 +3140,11 @@ def _normalize_cancel_confirm_result(
         "client_order_id": returned_client_order_id or requested_client_order_id,
         "status": "canceled",
         "success": True,
+        **(
+            {"final_order_status": status}
+            if market == "spot" and (requested_order_id or returned_client_order_id)
+            else {}
+        ),
     }
 
 
@@ -3418,6 +3430,16 @@ def _normalize_mutation_result(
             item_result[
                 "requested_order_id" if identity_kind == "order_id" else "client_order_id"
             ] = requested_identifier
+            if market == "spot":
+                if action == "batch_order":
+                    symbol = item.get("symbol")
+                    if isinstance(symbol, str) and symbol and symbol == request_binding.get("symbol"):
+                        item_result["symbol"] = symbol
+                    transact_time = _spot_transact_time(item)
+                    if transact_time is not None:
+                        item_result["transact_time"] = transact_time
+                elif success:
+                    item_result["final_order_status"] = str(item["status"]).upper()
             normalized.append(item_result)
         return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
@@ -3436,7 +3458,10 @@ def _normalize_mutation_result(
             )
             if market == "futures" and item.get("success") not in {True, False}:
                 raise WeexRestBusinessError(code="invalid_response", message="WEEX scope-cancel item lacked a success boolean.", payload=payload)
-            normalized.append(_normalized_item_result(item, success=success))
+            item_result = _normalized_item_result(item, success=success)
+            if market == "spot" and success:
+                item_result["final_order_status"] = str(item["status"]).upper()
+            normalized.append(item_result)
         return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action in {"conditional_order", "conditional_cancel"}:

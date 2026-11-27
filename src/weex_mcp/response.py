@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
 from .audit import redact_secrets
@@ -313,6 +314,7 @@ def _direct_result(
             tool_name=tool_name,
             arguments=arguments,
             outcome_class=outcome_class,
+            adapter_result=adapter_result,
             adapter_outcome=adapter_outcome,
         )
         result["items"] = items
@@ -330,6 +332,8 @@ def _direct_result(
             )
             if "quantity" in arguments:
                 result["quantity"] = arguments["quantity"]
+            if len(items) == 1 and "upstream_order_id" in items[0]:
+                result["upstream_order_id"] = items[0]["upstream_order_id"]
     elif tool_name == "trade_cancel_open_orders":
         identity = {
             "scope": arguments["scope"],
@@ -426,6 +430,42 @@ def _direct_result(
         )
     else:
         raise ValueError("unknown direct tool")
+    if outcome_class == "accepted" and tool_name in {"trade_place_order", "trade_place_conditional_order"}:
+        single = tool_name == "trade_place_order"
+        order_id = _accepted_placement_order_id(
+            adapter_result,
+            adapter_outcome,
+            client_order_id=arguments["client_order_id" if single else "client_algo_id"],
+            order_id_field="exchange_order_id" if single else "order_id",
+        )
+        if order_id is not None:
+            result["upstream_order_id"] = order_id
+            if single and arguments.get("market") == "spot":
+                _copy_spot_transact_time(result, adapter_result)
+    elif outcome_class == "accepted" and tool_name in {"trade_cancel_order", "trade_cancel_conditional_order"}:
+        conditional = tool_name == "trade_cancel_conditional_order"
+        spot = not conditional and arguments.get("market") == "spot"
+        witnessed_status = isinstance(adapter_result, dict) and adapter_result.get("final_order_status") in (
+            "CANCELED", "CANCELLED",
+        )
+        # The Spot adapter supplies final status only when the response verifies
+        # the requested identity, not when a client ID is filled from the request.
+        order_id = (
+            _accepted_cancel_order_id(
+                adapter_result,
+                adapter_outcome,
+                identity=result["request_identity"],
+                order_id_field="order_id" if conditional else "exchange_order_id",
+            )
+            if not spot or witnessed_status else None
+        )
+        if order_id is not None:
+            result["upstream_order_id"] = order_id
+        if spot and witnessed_status and (
+            order_id is not None
+            or _matches_accepted_cancel_client(adapter_result, adapter_outcome, result["request_identity"])
+        ):
+            _copy_final_cancel_status(result, adapter_result)
     return result
 
 
@@ -445,6 +485,7 @@ def _direct_items(
     tool_name: str,
     arguments: dict[str, Any],
     outcome_class: str,
+    adapter_result: dict[str, Any] | None,
     adapter_outcome: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
     identities: list[dict[str, Any]]
@@ -468,8 +509,9 @@ def _direct_items(
     items = []
     for index, identity in enumerate(identities):
         item_class = outcome_class
-        if index < len(adapter_items) and isinstance(adapter_items[index], dict):
-            candidate = adapter_items[index].get("class")
+        adapter_item = adapter_items[index] if index < len(adapter_items) else None
+        if isinstance(adapter_item, dict):
+            candidate = adapter_item.get("class")
             if candidate in {"accepted", "definitive_rejection", "unknown"}:
                 item_class = candidate
         if item_class not in {"accepted", "definitive_rejection", "unknown"}:
@@ -480,6 +522,23 @@ def _direct_items(
             "outcome": {"class": item_class, "write_attempted": True},
             "status": item_class,
         }
+        if tool_name in {"trade_place_batch_orders", "trade_cancel_batch_orders"}:
+            _copy_batch_exchange_evidence(
+                item, adapter_result, adapter_item, placement=tool_name == "trade_place_batch_orders",
+                spot=arguments.get("market") == "spot",
+            )
+        elif tool_name == "trade_place_tp_sl" and item_class == "accepted" and len(adapter_items) == 1:
+            result_items = adapter_result.get("items") if isinstance(adapter_result, dict) else None
+            # The TP/SL endpoint confirms a singleton without echoing the client ID.
+            if isinstance(result_items, list) and len(result_items) == 1:
+                row = result_items[0]
+                if isinstance(row, dict) and row.get("ok") is True:
+                    order_id = _accepted_placement_order_id(
+                        row, adapter_item, client_order_id=identity["client_algo_id"],
+                        order_id_field="order_id", allow_missing_client_id=True,
+                    )
+                    if order_id is not None:
+                        item["upstream_order_id"] = order_id
         if item_class != "accepted":
             item["error"] = _direct_error(
                 "definitive_rejection"
@@ -496,6 +555,126 @@ def _direct_items(
             }
         items.append(item)
     return items
+
+
+def _copy_batch_exchange_evidence(
+    item: dict[str, Any],
+    adapter_result: dict[str, Any] | None,
+    adapter_item: Any,
+    *,
+    placement: bool,
+    spot: bool,
+) -> None:
+    item_class = item["status"]
+    if not isinstance(adapter_item, dict) or item_class not in {"accepted", "definitive_rejection"}:
+        return
+    accepted = item_class == "accepted"
+    identity = item["request_identity"]
+    identity_field, identity_value = next(iter(identity.items()))
+    outcome_field = "operation_reference" if identity_field == "order_id" else identity_field
+    if adapter_item.get(outcome_field) != identity_value:
+        return
+    result_items = adapter_result.get("items") if isinstance(adapter_result, dict) else None
+    if not isinstance(result_items, list):
+        return
+    match_field = "requested_order_id" if identity_field == "order_id" else identity_field
+    matches = [row for row in result_items if isinstance(row, dict) and row.get(match_field) == identity_value]
+    if len(matches) != 1 or matches[0].get("ok") is not accepted:
+        return
+    matched = matches[0]
+    if placement:
+        if spot:
+            symbol = matched.get("symbol")
+            if isinstance(symbol, str) and symbol:
+                identity["symbol"] = symbol
+            _copy_spot_transact_time(item, matched)
+        order_id = _accepted_placement_order_id(
+            matched, adapter_item, client_order_id=identity_value, order_id_field="order_id",
+        )
+    elif accepted:
+        if spot:
+            _copy_final_cancel_status(item, matched)
+        order_id = _accepted_cancel_order_id(matched, adapter_item, identity=identity, order_id_field="order_id")
+    else:
+        order_id = None
+    if order_id is not None:
+        item["upstream_order_id"] = order_id
+
+
+def _accepted_placement_order_id(
+    adapter_result: dict[str, Any] | None,
+    adapter_outcome: Any,
+    *,
+    client_order_id: str,
+    order_id_field: str,
+    allow_missing_client_id: bool = False,
+) -> str | None:
+    if (
+        not isinstance(adapter_result, dict)
+        or not isinstance(adapter_outcome, dict)
+        or adapter_outcome.get("class") != "accepted"
+        or adapter_outcome.get("write_attempted") is not True
+    ):
+        return None
+    for evidence in (adapter_result, adapter_outcome):
+        observed_id = evidence.get("client_order_id")
+        if observed_id != client_order_id and not (observed_id is None and allow_missing_client_id):
+            return None
+    return _bound_exchange_order_id(adapter_result.get(order_id_field), adapter_outcome)
+
+
+def _accepted_cancel_order_id(
+    adapter_result: dict[str, Any] | None,
+    adapter_outcome: dict[str, Any] | None,
+    *,
+    identity: dict[str, str],
+    order_id_field: str,
+) -> str | None:
+    if "client_order_id" in identity:
+        return _accepted_placement_order_id(
+            adapter_result, adapter_outcome,
+            client_order_id=identity["client_order_id"], order_id_field=order_id_field,
+        )
+    if not isinstance(adapter_result, dict) or not isinstance(adapter_outcome, dict):
+        return None
+    if adapter_outcome.get("class") != "accepted" or adapter_outcome.get("write_attempted") is not True:
+        return None
+    order_id = adapter_result.get(order_id_field)
+    return _bound_exchange_order_id(order_id, adapter_outcome) if order_id == identity.get("order_id") else None
+
+
+def _bound_exchange_order_id(value: Any, adapter_outcome: dict[str, Any]) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]*", value) and adapter_outcome.get("operation_reference") == value:
+        return value
+    return None
+
+
+def _matches_accepted_cancel_client(
+    adapter_result: dict[str, Any] | None,
+    adapter_outcome: dict[str, Any] | None,
+    identity: dict[str, str],
+) -> bool:
+    client_id = identity.get("client_order_id")
+    return (
+        client_id is not None
+        and isinstance(adapter_result, dict)
+        and isinstance(adapter_outcome, dict)
+        and adapter_outcome.get("class") == "accepted"
+        and adapter_outcome.get("write_attempted") is True
+        and adapter_result.get("client_order_id") == adapter_outcome.get("client_order_id") == client_id
+    )
+
+
+def _copy_spot_transact_time(output: dict[str, Any], evidence: dict[str, Any] | None) -> None:
+    value = evidence.get("transact_time") if isinstance(evidence, dict) else None
+    if type(value) is int and 0 <= value <= 9_223_372_036_854_775_807:
+        output["compatibility"] = {"transact_time": value}
+
+
+def _copy_final_cancel_status(output: dict[str, Any], evidence: dict[str, Any] | None) -> None:
+    status = evidence.get("final_order_status") if isinstance(evidence, dict) else None
+    if status in ("CANCELED", "CANCELLED"):
+        output["final_order_status"] = status
 
 
 def _item_counts(items: list[dict[str, Any]]) -> dict[str, int]:
@@ -566,6 +745,15 @@ def _scope_items(
             upstream_order_id = raw_item.get("operation_reference")
         if isinstance(upstream_order_id, str) and upstream_order_id:
             item["upstream_order_id"] = upstream_order_id
+            if (
+                tool_name == "trade_cancel_open_orders"
+                and arguments.get("market") == "spot"
+                and item_class == "accepted"
+                and isinstance(result_item, dict)
+                and result_item.get("ok") is True
+                and result_item.get("order_id") == upstream_order_id
+            ):
+                _copy_final_cancel_status(item, result_item)
         if item_class != "accepted":
             item["error"] = _direct_error(
                 "definitive_rejection"
