@@ -18,8 +18,10 @@ from .compatibility import (
     build_compatibility_manifest,
 )
 from .execution_authorization import (
+    ExecutionGrant,
     FailClosedGrantConsumer,
     GrantConsumer,
+    GrantRecovery,
 )
 from .invocation_context import AuthenticatedInvocationContext
 from .response import (
@@ -168,6 +170,55 @@ class McpService:
             write=write,
             now=active_now,
         )
+
+    def recover_mutation(
+        self,
+        *,
+        tool_name: str,
+        invocation_context: AuthenticatedInvocationContext,
+        now_ms: int | None = None,
+    ) -> GrantRecovery:
+        if not isinstance(tool_name, str) or not tool_name:
+            raise ValueError("tool_name must be a non-empty string.")
+        if (
+            not isinstance(invocation_context, AuthenticatedInvocationContext)
+            or invocation_context.account_binding is None
+            or invocation_context.credential_binding is None
+            or not isinstance(invocation_context.execution_grant, ExecutionGrant)
+        ):
+            raise ValueError("A claimed authenticated invocation context is required.")
+        grant = invocation_context.execution_grant
+        if (
+            grant.state != "CLAIMED"
+            or grant.tool_name != tool_name
+            or grant.principal_id != invocation_context.principal.principal_id
+            or grant.account_binding_id
+            != invocation_context.account_binding.account_binding_id
+            or grant.credential_fingerprint
+            != invocation_context.credential_binding.credential_fingerprint
+        ):
+            raise ValueError("The claimed execution grant does not match the invocation context.")
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        if (
+            isinstance(active_now, bool)
+            or not isinstance(active_now, int)
+            or active_now < 0
+        ):
+            raise ValueError("now_ms must be a non-negative Unix millisecond value.")
+        recovered = self.grant_consumer.recover(
+            grant_id=grant.grant_id,
+            principal_id=grant.principal_id,
+            account_binding_id=grant.account_binding_id,
+            tool_name=grant.tool_name,
+            now=active_now,
+        )
+        if (
+            not isinstance(recovered, GrantRecovery)
+            or recovered.grant_id != grant.grant_id
+            or recovered.recovered_at != active_now
+        ):
+            raise ValueError("Grant consumer returned an invalid recovery result.")
+        return recovered
 
     def _effective_tools(self) -> list[dict[str, Any]]:
         return [

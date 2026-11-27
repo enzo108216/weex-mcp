@@ -4,10 +4,11 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`.
+`sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9`.
 That historical proposal marker is not active runtime behavior. This source
-branch contains MCP Core T5-T9A and the approved local `0.3.0` T10 source
-candidate. Its active static manifest status is
+branch contains MCP Core T5-T11 and the approved local `0.3.1` grant-v2 source
+candidate. Boundary v1 and package `0.3.0` are `SUPERSEDED`, not rejected or
+published. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; artifact, cross-version, staging, and release
 gates remain separate. The candidate is unpublished, and T18, production,
 push, tag, and publish remain not authorized.
@@ -169,10 +170,11 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.3.0` is unpublished.
+Version `0.3.1` is unpublished; `0.3.0` remains an unpublished superseded
+candidate.
 
 1. Fix an exact commit and contract pair.
-2. From the fixed T10 source commit, build one candidate artifact set outside
+2. From the fixed grant-v2 source commit, build one candidate artifact set outside
    the checkout.
 3. Record wheel/sdist hashes plus every manifest digest.
 4. Run full source, sdist, wheel, local startup, Registry-schema, Compose, and

@@ -413,6 +413,94 @@ class DirectTradeCatalogTests(unittest.TestCase):
         self.assertEqual(consumer.claim_calls, 0)
         self.assertEqual(adapter.calls, [])
 
+    def test_terminal_claim_receipt_returns_typed_not_sent_without_adapter_call(self) -> None:
+        from unittest.mock import patch
+
+        from jsonschema import Draft202012Validator
+        from tests.context_helpers import authenticated_context
+        from tests.test_execution_grant import ExecutionGrantModelTests
+
+        from weex_mcp.execution_authorization import (
+            NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+            ExecutionGrant,
+            GrantTerminalReceipt,
+            IssuedGrant,
+        )
+        from weex_mcp.service import build_default_service
+        from weex_mcp.settings import Settings
+
+        prepared = ExecutionGrantModelTests()._prepared()
+        base_context = authenticated_context(credential_fingerprint="fp_credential")
+        grant = ExecutionGrant(
+            grant_id="grant-expired",
+            state="ISSUED",
+            principal_id=base_context.principal.principal_id,
+            account_binding_id=base_context.account_binding.account_binding_id,
+            credential_fingerprint="fp_credential",
+            tool_name="trade_place_order",
+            prepared_artifact_digest=prepared.prepared_artifact_digest,
+            execution_binding_digest=prepared.execution_binding_digest,
+            issued_at=1_800_000_000_000,
+            expires_at=prepared.expires_at,
+        )
+
+        class Consumer:
+            def load(self, **_kwargs):
+                return IssuedGrant(grant, prepared, 1_800_000_000_100)
+
+            def claim(self, **kwargs):
+                return GrantTerminalReceipt(
+                    grant_id=kwargs["grant_id"],
+                    state="NOT_SENT_TERMINAL",
+                    terminal_state="NOT_SENT_TERMINAL",
+                    resolved_at=kwargs["now"],
+                    reason="grant_expired",
+                    outcome_digest=NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+                )
+
+            def finalize(self, **_kwargs):
+                raise AssertionError("terminal receipt must not finalize")
+
+            def recover(self, **_kwargs):
+                raise AssertionError("terminal receipt must not recover")
+
+        class Adapter:
+            def __getattr__(self, name):
+                raise AssertionError(f"terminal receipt must not call adapter: {name}")
+
+        service = build_default_service(
+            settings=Settings(trade_enabled=True),
+            registry=self._registry(),
+            trade_adapter=Adapter(),
+            grant_consumer=Consumer(),
+        )
+        clock = patch("weex_mcp.service.time.time", return_value=1_800_000_000.2)
+        clock.start()
+        self.addCleanup(clock.stop)
+        response = service.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": "expired-receipt",
+                "method": "tools/call",
+                "params": {
+                    "name": "trade_place_order",
+                    "arguments": prepared.canonical_arguments,
+                },
+            },
+            context=authenticated_context(
+                credential_fingerprint="fp_credential",
+                execution_grant=grant,
+            ),
+        )
+        payload = response["result"]["structuredContent"]
+
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["outcome"]["class"], "not_sent")
+        self.assertEqual(payload["outcome"]["grant_disposition"], "not_sent_terminal")
+        Draft202012Validator(
+            service.registry.get_tool("trade_place_order").output_schema
+        ).validate(payload)
+
     def test_public_finalize_failure_after_final_prepare_error_returns_unknown(self) -> None:
         from unittest.mock import patch
 

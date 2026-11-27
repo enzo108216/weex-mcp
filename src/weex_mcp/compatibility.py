@@ -8,14 +8,14 @@ MANIFEST_VERSION = 2
 TOOL_CONTRACT_VERSION = "2"
 _RUNTIME_PROFILES = frozenset({"default", "local_user"})
 _BOUNDARY_CANDIDATE_VERSIONS = {
-    "package": "0.3.0",
+    "package": "0.3.1",
     "tool_contract": "2",
     "manifest": "2",
     "output": "1",
     "prepare": "1",
     "request_description": "2",
     "transport_meta": "1",
-    "grant": "1",
+    "grant": "2",
 }
 _SOURCE_CATALOG_DIGESTS = {
     "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
@@ -27,15 +27,23 @@ _SOURCE_CATALOG_DIGESTS = {
 # This is deliberately excluded from the active v2 compatibility manifest.
 BOUNDARY_CONTRACT_CANDIDATE = {
     "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
-    "schema_version": 1,
-    "boundary_contract_digest": "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
+    "schema_version": 2,
+    "boundary_contract_digest": "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
     "direct_tools_digest": "sha256:7a25945e4f879fa21d5442fd8741c1d0331d510b1f2b7a38a204cb36eee2831f",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
     "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
     "matrix_digest": "sha256:cf98b6645eb3712522d08af1871b50ab5803e18b5b4eea586c691eca50a865b8",
     "replacement_change_ids": ["BC-ERR-001", "BC-PARTNER-001"],
-    "source_skill_baseline_commit": "a5f2cdaf506adb7b75de706701116bcdb09166d0",
+    "source_skill_baseline_commit": "0ddb737754252220d025b298abd81b3b9e6e12e2",
     "source_openapi_main": "cc9b95b9db6e61c7e10176b5b70fb05b05b0146c",
+}
+
+SUPERSEDED_BOUNDARY_CONTRACT = {
+    "schema_version": 1,
+    "boundary_contract_digest": "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
+    "package_version": "0.3.0",
+    "grant_version": "1",
+    "status": "SUPERSEDED",
 }
 
 
@@ -176,7 +184,7 @@ def build_boundary_static_manifest(
         "matrix_digest": BOUNDARY_CONTRACT_CANDIDATE["matrix_digest"],
         "source_catalog_digests": dict(_SOURCE_CATALOG_DIGESTS),
         "credential_binding_version": 1,
-        "grant_consumer_version": 1,
+        "grant_consumer_version": 2,
     }
     manifest["manifest_digest"] = _digest(manifest)
     return manifest

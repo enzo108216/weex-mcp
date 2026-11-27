@@ -5,6 +5,7 @@ import inspect
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from typing import get_type_hints
 
 
 class ExecutionGrantModelTests(unittest.TestCase):
@@ -74,9 +75,11 @@ class ExecutionGrantModelTests(unittest.TestCase):
 
     def test_models_are_frozen_and_validate_state_specific_fields(self) -> None:
         from weex_mcp.execution_authorization import (
+            NOT_SENT_TERMINAL_OUTCOME_DIGEST,
             ExecutionGrant,
             GrantClaim,
             GrantRecovery,
+            GrantTerminalReceipt,
             IssuedGrant,
         )
 
@@ -98,12 +101,43 @@ class ExecutionGrantModelTests(unittest.TestCase):
             recovered_at=1_800_000_000_300,
             reason="unfinalized_claim",
         )
+        terminal = GrantTerminalReceipt(
+            grant_id="grant-1",
+            state="NOT_SENT_TERMINAL",
+            terminal_state="NOT_SENT_TERMINAL",
+            resolved_at=1_800_000_000_250,
+            reason="grant_expired",
+            outcome_digest=NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+        )
 
         with self.assertRaises(dataclasses.FrozenInstanceError):
             grant.state = "CLAIMED"
         self.assertEqual(issued.grant.state, "ISSUED")
         self.assertEqual(claim.state, "CLAIMED")
         self.assertEqual(recovery.state, "REVIEW_REQUIRED")
+        self.assertEqual(terminal.state, "NOT_SENT_TERMINAL")
+        self.assertEqual(
+            terminal.outcome_digest,
+            "sha256:8f587cdbad0e314e82c20fefe6edf4379243e56eb154cb8ca47b198db2198027",
+        )
+        with self.assertRaises(ValueError):
+            GrantTerminalReceipt(
+                "grant-1",
+                "NOT_SENT_TERMINAL",
+                "NOT_SENT_TERMINAL",
+                1,
+                "unknown",
+                NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+            )
+        with self.assertRaises(ValueError):
+            GrantTerminalReceipt(
+                "grant-1",
+                "NOT_SENT_TERMINAL",
+                "NOT_SENT_TERMINAL",
+                1,
+                "revoked",
+                "sha256:" + "0" * 64,
+            )
         with self.assertRaises(ValueError):
             ExecutionGrant(
                 **{
@@ -121,7 +155,11 @@ class ExecutionGrantModelTests(unittest.TestCase):
             GrantRecovery(123, "REVIEW_REQUIRED", 1, "unfinalized_claim")
 
     def test_grant_consumer_signatures_match_tracked_contract(self) -> None:
-        from weex_mcp.execution_authorization import GrantConsumer
+        from weex_mcp.execution_authorization import (
+            GrantClaim,
+            GrantConsumer,
+            GrantTerminalReceipt,
+        )
 
         expected = {
             "load": ("self", "grant_id", "principal_id", "account_binding_id", "tool_name"),
@@ -158,6 +196,10 @@ class ExecutionGrantModelTests(unittest.TestCase):
             with self.subTest(method=method_name):
                 signature = inspect.signature(getattr(GrantConsumer, method_name))
                 self.assertEqual(tuple(signature.parameters), parameter_names)
+        self.assertEqual(
+            get_type_hints(GrantConsumer.claim)["return"],
+            GrantClaim | GrantTerminalReceipt,
+        )
 
     def test_fail_closed_consumer_never_fabricates_grant_state(self) -> None:
         from weex_mcp.execution_authorization import (
@@ -360,19 +402,18 @@ class GrantExecutionCoordinatorTests(unittest.TestCase):
             "NOT_SENT_TERMINAL",
         )
 
-    def test_stored_grant_expiry_is_authoritative_before_write(self) -> None:
-        from weex_mcp.execution_authorization import IssuedGrant
+    def test_credential_expiry_shortening_is_checked_after_claim_before_write(self) -> None:
+        from tests.context_helpers import authenticated_context
 
         context, issued = self._fixture()
-        stored_grant = dataclasses.replace(
-            issued.grant,
-            expires_at=1_800_000_000_100,
+        context = authenticated_context(
+            credential_fingerprint="fp_credential",
+            valid_until=1_800_000_000_250,
+            execution_grant=issued.grant,
         )
-        consumer = self._consumer(
-            IssuedGrant(stored_grant, issued.prepared_mutation, issued.confirmed_at)
-        )
+        consumer = self._consumer(issued)
         writes = []
-        times = iter((1_800_000_000_050, 1_800_000_000_150))
+        times = iter((1_800_000_000_200, 1_800_000_000_300))
 
         result = self._execute(
             consumer=consumer,
@@ -381,10 +422,109 @@ class GrantExecutionCoordinatorTests(unittest.TestCase):
             now=lambda: next(times),
         )
 
-        self.assertEqual(result["class"], "invocation_rejected")
+        self.assertEqual(result["class"], "not_sent")
+        self.assertEqual(consumer.claim_calls, 1)
         self.assertEqual(writes, [])
-        self.assertEqual(consumer.claim_calls, 0)
+        self.assertEqual(
+            consumer.finalize_calls[-1]["terminal_state"],
+            "NOT_SENT_TERMINAL",
+        )
+
+    def test_stored_grant_expiry_is_terminalized_by_claim_without_write(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.execution_authorization import (
+            NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+            GrantTerminalReceipt,
+            IssuedGrant,
+        )
+
+        context, issued = self._fixture()
+        stored_grant = dataclasses.replace(
+            issued.grant,
+            expires_at=1_800_000_000_100,
+        )
+        context = authenticated_context(
+            credential_fingerprint="fp_credential",
+            valid_until=1_800_000_400_000,
+            execution_grant=stored_grant,
+        )
+        consumer = self._consumer(
+            IssuedGrant(stored_grant, issued.prepared_mutation, issued.confirmed_at)
+        )
+        original_claim = consumer.claim
+
+        def terminal_claim(**kwargs):
+            if kwargs["now"] >= stored_grant.expires_at:
+                consumer.claim_calls += 1
+                return GrantTerminalReceipt(
+                    grant_id=kwargs["grant_id"],
+                    state="NOT_SENT_TERMINAL",
+                    terminal_state="NOT_SENT_TERMINAL",
+                    resolved_at=kwargs["now"],
+                    reason="grant_expired",
+                    outcome_digest=NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+                )
+            return original_claim(**kwargs)
+
+        consumer.claim = terminal_claim
+        writes = []
+
+        result = self._execute(
+            consumer=consumer,
+            context=context,
+            write=lambda prepared: writes.append(prepared),
+            now=lambda: 1_800_000_000_150,
+        )
+
+        self.assertEqual(result["class"], "not_sent")
+        self.assertEqual(result["grant_disposition"], "not_sent_terminal")
+        self.assertEqual(writes, [])
+        self.assertEqual(consumer.claim_calls, 1)
         self.assertEqual(consumer.finalize_calls, [])
+        self.assertEqual(consumer.recover_calls, 0)
+
+    def test_terminal_claim_receipt_for_expired_or_revoked_grant_is_zero_write(self) -> None:
+        from weex_mcp.execution_authorization import (
+            NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+            GrantTerminalReceipt,
+        )
+
+        for reason in ("grant_expired", "prepared_expired", "revoked"):
+            with self.subTest(reason=reason):
+                context, issued = self._fixture()
+                consumer = self._consumer(issued)
+
+                def terminal_claim(
+                    *,
+                    _consumer=consumer,
+                    _reason=reason,
+                    **kwargs,
+                ):
+                    _consumer.claim_calls += 1
+                    return GrantTerminalReceipt(
+                        grant_id=kwargs["grant_id"],
+                        state="NOT_SENT_TERMINAL",
+                        terminal_state="NOT_SENT_TERMINAL",
+                        resolved_at=kwargs["now"],
+                        reason=_reason,
+                        outcome_digest=NOT_SENT_TERMINAL_OUTCOME_DIGEST,
+                    )
+
+                consumer.claim = terminal_claim
+                writes = []
+                result = self._execute(
+                    consumer=consumer,
+                    context=context,
+                    write=lambda prepared, target=writes: target.append(prepared),
+                )
+
+                self.assertEqual(result["class"], "not_sent")
+                self.assertEqual(result["write_attempted"], False)
+                self.assertEqual(result["grant_disposition"], "not_sent_terminal")
+                self.assertEqual(writes, [])
+                self.assertEqual(consumer.finalize_calls, [])
+                self.assertEqual(consumer.recover_calls, 0)
 
     def test_concurrent_replay_allows_only_one_write(self) -> None:
         context, issued = self._fixture()
@@ -601,6 +741,78 @@ class GrantExecutionCoordinatorTests(unittest.TestCase):
         names = {tool["name"] for tool in listed["result"]["tools"]}
         self.assertIn("trade_place_order", names)
         self.assertNotIn("execute_mutation", names)
+
+    def test_service_restart_recovery_is_host_private_and_requires_claimed_grant(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.trade_guard import FailClosedTradeAdapter
+        from weex_mcp.execution_authorization import GrantRecovery
+        from weex_mcp.service import build_default_service
+        from weex_mcp.settings import Settings
+
+        context, issued = self._fixture()
+        claimed_grant = dataclasses.replace(
+            issued.grant,
+            state="CLAIMED",
+            claim_id="claim-1",
+        )
+        claimed_context = authenticated_context(
+            credential_fingerprint="fp_credential",
+            valid_until=1_800_000_400_000,
+            execution_grant=claimed_grant,
+        )
+
+        class Consumer:
+            def __init__(self):
+                self.calls = []
+
+            def recover(self, **kwargs):
+                self.calls.append(kwargs)
+                return GrantRecovery(
+                    grant_id=kwargs["grant_id"],
+                    state="REVIEW_REQUIRED",
+                    recovered_at=kwargs["now"],
+                    reason="unfinalized_claim",
+                )
+
+        consumer = Consumer()
+        service = build_default_service(
+            settings=Settings(trade_enabled=True),
+            trade_adapter=FailClosedTradeAdapter(),
+            grant_consumer=consumer,
+        )
+        recovered = service.recover_mutation(
+            tool_name="trade_place_order",
+            invocation_context=claimed_context,
+            now_ms=1_800_000_000_300,
+        )
+
+        self.assertEqual(recovered.state, "REVIEW_REQUIRED")
+        self.assertEqual(consumer.calls[0]["grant_id"], "grant-1")
+        with self.assertRaises(ValueError):
+            service.recover_mutation(
+                tool_name="trade_cancel_order",
+                invocation_context=claimed_context,
+                now_ms=1_800_000_000_300,
+            )
+        with self.assertRaises(ValueError):
+            service.recover_mutation(
+                tool_name="trade_place_order",
+                invocation_context=context,
+                now_ms=1_800_000_000_300,
+            )
+        consumer.recover = lambda **_kwargs: {"state": "REVIEW_REQUIRED"}
+        with self.assertRaises(ValueError):
+            service.recover_mutation(
+                tool_name="trade_place_order",
+                invocation_context=claimed_context,
+                now_ms=1_800_000_000_300,
+            )
+        listed = service.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": "list", "method": "tools/list", "params": {}}
+        )
+        names = {tool["name"] for tool in listed["result"]["tools"]}
+        self.assertNotIn("recover_mutation", names)
 
 
 if __name__ == "__main__":

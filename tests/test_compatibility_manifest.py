@@ -36,6 +36,7 @@ class CompatibilityManifestTests(unittest.TestCase):
     def test_boundary_contract_candidate_metadata_is_pinned_but_not_active(self):
         from weex_mcp.compatibility import (
             BOUNDARY_CONTRACT_CANDIDATE,
+            SUPERSEDED_BOUNDARY_CONTRACT,
             build_compatibility_manifest,
         )
         from weex_mcp.tool_registry import build_default_registry
@@ -44,15 +45,25 @@ class CompatibilityManifestTests(unittest.TestCase):
             BOUNDARY_CONTRACT_CANDIDATE,
             {
                 "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
-                "schema_version": 1,
-                "boundary_contract_digest": "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
+                "schema_version": 2,
+                "boundary_contract_digest": "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
                 "direct_tools_digest": "sha256:7a25945e4f879fa21d5442fd8741c1d0331d510b1f2b7a38a204cb36eee2831f",
                 "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
                 "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
                 "matrix_digest": "sha256:cf98b6645eb3712522d08af1871b50ab5803e18b5b4eea586c691eca50a865b8",
                 "replacement_change_ids": ["BC-ERR-001", "BC-PARTNER-001"],
-                "source_skill_baseline_commit": "a5f2cdaf506adb7b75de706701116bcdb09166d0",
+                "source_skill_baseline_commit": "0ddb737754252220d025b298abd81b3b9e6e12e2",
                 "source_openapi_main": "cc9b95b9db6e61c7e10176b5b70fb05b05b0146c",
+            },
+        )
+        self.assertEqual(
+            SUPERSEDED_BOUNDARY_CONTRACT,
+            {
+                "schema_version": 1,
+                "boundary_contract_digest": "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
+                "package_version": "0.3.0",
+                "grant_version": "1",
+                "status": "SUPERSEDED",
             },
         )
         active = build_compatibility_manifest(
@@ -264,7 +275,7 @@ class CompatibilityManifestTests(unittest.TestCase):
         from weex_mcp import __version__
 
         server = json.loads((ROOT / "server.json").read_text())
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
         self.assertEqual(server["version"], __version__)
         self.assertEqual(server["packages"][0]["version"], __version__)
         self.assertTrue((ROOT / "src" / "weex_mcp" / "compatibility.py").is_file())
@@ -287,7 +298,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             with self.subTest(document="README", required=required):
                 self.assertIn(required, readme)
         for required in (
-            "0.3.0",
+            "0.3.1",
             "unpublished",
             "manifest_digest",
             "tool_set_digest",

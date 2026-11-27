@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any, NoReturn, Protocol, runtime_checkable
 
@@ -23,6 +25,23 @@ _TERMINAL_GRANT_STATES = frozenset(
         "REVIEW_REQUIRED",
     }
 )
+_TERMINAL_RECEIPT_REASONS = frozenset(
+    {"grant_expired", "prepared_expired", "revoked"}
+)
+_NOT_SENT_TERMINAL_OUTCOME = {
+    "class": "not_sent",
+    "grant_disposition": "not_sent_terminal",
+    "write_attempted": False,
+}
+NOT_SENT_TERMINAL_OUTCOME_DIGEST = "sha256:" + hashlib.sha256(
+    json.dumps(
+        _NOT_SENT_TERMINAL_OUTCOME,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+).hexdigest()
 
 
 class GrantConsumerError(ValueError):
@@ -128,6 +147,34 @@ class GrantClaim:
 
 
 @dataclass(frozen=True)
+class GrantTerminalReceipt:
+    grant_id: str
+    state: str
+    terminal_state: str
+    resolved_at: int
+    reason: str
+    outcome_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.grant_id, str) or not self.grant_id:
+            raise ValueError("grant_id is required.")
+        if self.state != "NOT_SENT_TERMINAL":
+            raise ValueError("terminal receipt state must be NOT_SENT_TERMINAL.")
+        if self.terminal_state != "NOT_SENT_TERMINAL":
+            raise ValueError("terminal receipt terminal_state must be NOT_SENT_TERMINAL.")
+        if (
+            isinstance(self.resolved_at, bool)
+            or not isinstance(self.resolved_at, int)
+            or self.resolved_at < 0
+        ):
+            raise ValueError("resolved_at must be a non-negative integer.")
+        if self.reason not in _TERMINAL_RECEIPT_REASONS:
+            raise ValueError("terminal receipt reason is invalid.")
+        if self.outcome_digest != NOT_SENT_TERMINAL_OUTCOME_DIGEST:
+            raise ValueError("terminal receipt outcome digest is invalid.")
+
+
+@dataclass(frozen=True)
 class GrantRecovery:
     grant_id: str
     state: str
@@ -176,7 +223,7 @@ class GrantConsumer(Protocol):
         prepared_artifact_digest: str,
         execution_binding_digest: str,
         now: int,
-    ) -> GrantClaim: ...
+    ) -> GrantClaim | GrantTerminalReceipt: ...
 
     def finalize(
         self,
@@ -211,7 +258,7 @@ class FailClosedGrantConsumer:
     def load(self, **_kwargs: Any) -> IssuedGrant:
         self._raise()
 
-    def claim(self, **_kwargs: Any) -> GrantClaim:
+    def claim(self, **_kwargs: Any) -> GrantClaim | GrantTerminalReceipt:
         self._raise()
 
     def finalize(self, **_kwargs: Any) -> None:
@@ -238,5 +285,7 @@ __all__ = [
     "GrantConsumer",
     "GrantConsumerError",
     "GrantRecovery",
+    "GrantTerminalReceipt",
     "IssuedGrant",
+    "NOT_SENT_TERMINAL_OUTCOME_DIGEST",
 ]

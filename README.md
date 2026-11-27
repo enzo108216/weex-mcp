@@ -6,10 +6,11 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-The approved local `0.3.0` source candidate is still unpublished. This branch
-implements the revised MCP/Skill boundary locally; it is not a release, staging
-validation, or production-readiness claim. T18, production, push, tag, and
-publish remain not authorized.
+The approved local `0.3.1` source candidate is still unpublished and supersedes
+the unpublished `0.3.0` candidate. This branch implements the revised MCP/Skill
+boundary locally; it is not a release, staging validation, or
+production-readiness claim. T18 and production remain not authorized; push,
+tag, and publish are also outside this candidate.
 
 ## Contents
 
@@ -50,13 +51,15 @@ publish remain not authorized.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`.
+`sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9`.
 That historical proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
-does not authorize publication. This source branch implements T5-T9A and the
-T10 source candidate, while artifact, cross-version, staging, and release gates
-remain separate.
+does not authorize publication. Boundary v1
+`sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`
+and package `0.3.0` are `SUPERSEDED`, not rejected or published. This source
+branch implements T5-T11 plus the grant-v2 contract correction; artifact,
+cross-version, staging, and release gates remain separate.
 
 The reviewed narrowing policies include `BC-ERR-001` and
 `BC-PARTNER-001`. The machine contract and 79-capability field-source

@@ -150,7 +150,9 @@ class McpContractionTests(unittest.TestCase):
                 "GrantConsumer",
                 "GrantConsumerError",
                 "GrantRecovery",
+                "GrantTerminalReceipt",
                 "IssuedGrant",
+                "NOT_SENT_TERMINAL_OUTCOME_DIGEST",
             },
         )
         for name in (

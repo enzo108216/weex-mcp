@@ -278,8 +278,10 @@ def execute_granted_mutation(
     on_load: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     from .execution_authorization import (
+        NOT_SENT_TERMINAL_OUTCOME_DIGEST,
         ExecutionGrant,
         GrantClaim,
+        GrantTerminalReceipt,
         IssuedGrant,
     )
     from .invocation_context import AuthenticatedInvocationContext
@@ -316,13 +318,12 @@ def execute_granted_mutation(
             tool_name=tool_name,
             arguments=arguments,
             invocation_context=invocation_context,
-            now=current_time,
         )
     except Exception:
         return _execution_outcome("invocation_rejected", False, "unchanged")
 
     try:
-        claim = grant_consumer.claim(
+        claim_result = grant_consumer.claim(
             grant_id=active_grant.grant_id,
             principal_id=principal_id,
             account_binding_id=account_binding_id,
@@ -331,6 +332,26 @@ def execute_granted_mutation(
             execution_binding_digest=issued.prepared_mutation.execution_binding_digest,
             now=current_time,
         )
+        if isinstance(claim_result, GrantTerminalReceipt):
+            if (
+                claim_result.grant_id != active_grant.grant_id
+                or claim_result.outcome_digest
+                != NOT_SENT_TERMINAL_OUTCOME_DIGEST
+            ):
+                raise PreparedMutationError(
+                    "grant consumer returned an invalid terminal receipt"
+                )
+            outcome = _execution_outcome(
+                "not_sent",
+                False,
+                "not_sent_terminal",
+            )
+            if _plain_digest(outcome) != NOT_SENT_TERMINAL_OUTCOME_DIGEST:
+                raise PreparedMutationError(
+                    "not-sent terminal outcome digest is invalid"
+                )
+            return outcome
+        claim = claim_result
         if (
             not isinstance(claim, GrantClaim)
             or claim.state != "CLAIMED"
@@ -426,7 +447,6 @@ def _verify_static_grant_binding(
     tool_name: str,
     arguments: dict[str, Any],
     invocation_context: Any,
-    now: int,
 ) -> None:
     stored_grant = issued.grant
     prepared = issued.prepared_mutation
@@ -454,12 +474,6 @@ def _verify_static_grant_binding(
         != invocation_context.credential_binding.credential_fingerprint
         or canonical_arguments_digest(arguments)
         != prepared.canonical_arguments_digest
-        or stored_grant.expires_at <= now
-        or prepared.expires_at <= now
-        or (
-            invocation_context.credential_binding.valid_until is not None
-            and invocation_context.credential_binding.valid_until <= now
-        )
     ):
         raise PreparedMutationError("grant binding mismatch")
 
