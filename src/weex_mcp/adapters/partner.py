@@ -342,15 +342,13 @@ class WeexPartnerRestAdapter:
             normalized_start: str | None = None
             normalized_end: str | None = None
         else:
-            normalized_start = _integer_string(start_time, field="start_time", minimum=0)
-            normalized_end = _integer_string(end_time, field="end_time", minimum=0)
-            assert normalized_end is not None
-            if int(normalized_start) > int(normalized_end):
-                raise ValueError("start_time must be less than or equal to end_time.")
+            normalized_start, normalized_end = _date_range(start_time, end_time)
+            if normalized_start == normalized_end:
+                raise ValueError("start_time must be before end_time.")
         body: dict[str, Any] = {}
         _put_if_present(body, "subUid", int(normalized_sub_uid) if normalized_sub_uid is not None else None)
-        body["startTime"] = int(normalized_start) if normalized_start is not None else None
-        body["endTime"] = int(normalized_end) if normalized_end is not None else None
+        body["startTime"] = normalized_start
+        body["endTime"] = normalized_end
         body["productType"] = normalized_product
         _put_if_present(body, "pageNum", int(normalized_page) if normalized_page is not None else None)
         _put_if_present(body, "pageSize", int(normalized_size) if normalized_size is not None else None)

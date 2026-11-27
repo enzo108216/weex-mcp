@@ -2315,7 +2315,7 @@ def _build_order_body(arguments: dict[str, Any], *, market: str, trading_mode: s
         raise ValueError("position_side is only supported for futures orders.")
     if order_type == "LIMIT":
         body["price"] = _positive_decimal(arguments.get("price"), "price")
-        body["timeInForce"] = _normalize_enum(arguments.get("time_in_force"), {"GTC", "IOC", "FOK", "POST_ONLY"} if market == "futures" else {"GTC", "IOC", "FOK"}, "time_in_force")
+        body["timeInForce"] = _normalize_enum(arguments.get("time_in_force"), {"GTC", "IOC", "FOK", "POST_ONLY"}, "time_in_force")
     elif arguments.get("price") or arguments.get("time_in_force"):
         raise ValueError("price and time_in_force must be omitted when order_type=MARKET.")
     trigger_pairs = (

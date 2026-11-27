@@ -6,7 +6,7 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-The approved local `0.3.3` source candidate is still unpublished. It preserves the
+The approved local `0.3.4` source candidate is still unpublished. It preserves the
 `0.3.2` artifact as the previous baseline; `0.3.1` remains rejected and
 `0.3.0` remains superseded. This branch implements the revised MCP/Skill boundary
 locally; it is not a release, staging validation, or
@@ -52,7 +52,7 @@ tag, and publish are also outside this candidate.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:23c0fa218f2dcb3024b3067f8456d17e3f968ca63a7d9409e7b5a36ed9b0fc53`.
+`sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38`.
 That proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and

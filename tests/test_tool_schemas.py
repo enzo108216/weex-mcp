@@ -772,8 +772,8 @@ class ToolSchemaTests(unittest.TestCase):
         validate_tool_arguments(
             {
                 "product_type": "SPOT",
-                "start_time": "0",
-                "end_time": "1",
+                "start_time": "2026-01-01",
+                "end_time": "2026-01-02",
             },
             sub_channel,
         )
@@ -786,8 +786,9 @@ class ToolSchemaTests(unittest.TestCase):
             sub_channel,
         )
         for arguments in (
-            {"product_type": "SPOT", "start_time": None, "end_time": "1"},
-            {"product_type": "SPOT", "start_time": "1", "end_time": None},
+            {"product_type": "SPOT", "start_time": None, "end_time": "2026-01-02"},
+            {"product_type": "SPOT", "start_time": "2026-01-01", "end_time": None},
+            {"product_type": "SPOT", "start_time": "1735689600000", "end_time": "1735776000000"},
         ):
             with self.assertRaises(SchemaValidationError):
                 validate_tool_arguments(arguments, sub_channel)

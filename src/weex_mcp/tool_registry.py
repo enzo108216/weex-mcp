@@ -404,7 +404,6 @@ def _direct_place_order_leg_schema(market: str) -> dict[str, Any]:
     required = ['symbol', 'side', 'order_type', 'quantity', 'client_order_id']
     market_rules: list[dict[str, Any]] = []
     if market == 'spot':
-        properties['time_in_force'] = {'type': 'string', 'enum': ['GTC', 'IOC', 'FOK']}
         market_rules.append(_direct_forbidden_properties('position_side', 'tp_trigger_price', 'sl_trigger_price', 'tp_working_type', 'sl_working_type'))
     else:
         required.append('position_side')
@@ -415,7 +414,7 @@ def _direct_place_order_leg_schema(market: str) -> dict[str, Any]:
 def _direct_input_schema(tool_name: str) -> dict[str, Any]:
     if tool_name == 'trade_place_order':
         properties = _direct_place_order_fields(include_market_mode=True)
-        return _direct_object_schema(properties, required=['market', 'trading_mode', 'symbol', 'side', 'order_type', 'quantity', 'client_order_id'], allOf=[{'if': {'properties': {'market': {'const': 'spot'}}, 'required': ['market']}, 'then': {'properties': {'trading_mode': {'const': 'live'}, 'time_in_force': {'type': 'string', 'enum': ['GTC', 'IOC', 'FOK']}}, **_direct_forbidden_properties('position_side', 'tp_trigger_price', 'sl_trigger_price', 'tp_working_type', 'sl_working_type')}}, {'if': {'properties': {'market': {'const': 'futures'}}, 'required': ['market']}, 'then': {'required': ['position_side']}}, {'oneOf': [{'properties': {'order_type': {'const': 'MARKET'}}, 'required': ['order_type'], **_direct_forbidden_properties('price', 'time_in_force')}, {'properties': {'order_type': {'const': 'LIMIT'}}, 'required': ['order_type', 'price', 'time_in_force']}]}, {'if': {'required': ['tp_working_type']}, 'then': {'required': ['tp_trigger_price']}}, {'if': {'required': ['sl_working_type']}, 'then': {'required': ['sl_trigger_price']}}])
+        return _direct_object_schema(properties, required=['market', 'trading_mode', 'symbol', 'side', 'order_type', 'quantity', 'client_order_id'], allOf=[{'if': {'properties': {'market': {'const': 'spot'}}, 'required': ['market']}, 'then': {'properties': {'trading_mode': {'const': 'live'}}, **_direct_forbidden_properties('position_side', 'tp_trigger_price', 'sl_trigger_price', 'tp_working_type', 'sl_working_type')}}, {'if': {'properties': {'market': {'const': 'futures'}}, 'required': ['market']}, 'then': {'required': ['position_side']}}, {'oneOf': [{'properties': {'order_type': {'const': 'MARKET'}}, 'required': ['order_type'], **_direct_forbidden_properties('price', 'time_in_force')}, {'properties': {'order_type': {'const': 'LIMIT'}}, 'required': ['order_type', 'price', 'time_in_force']}]}, {'if': {'required': ['tp_working_type']}, 'then': {'required': ['tp_trigger_price']}}, {'if': {'required': ['sl_working_type']}, 'then': {'required': ['sl_trigger_price']}}])
     if tool_name == 'trade_cancel_order':
         return _direct_object_schema({**_direct_market_mode_properties(markets=['spot', 'futures'], modes=['live']), 'order_id': _direct_canonical_id_schema(), 'client_order_id': _direct_nonempty_string_schema()}, required=['market', 'trading_mode'], oneOf=[{'required': ['order_id'], **_direct_forbidden_properties('client_order_id')}, {'required': ['client_order_id'], **_direct_forbidden_properties('order_id')}])
     if tool_name == 'trade_update_leverage':
@@ -957,8 +956,9 @@ def build_default_registry(
             "product_type": {"type": "string", "enum": ["SPOT", "FUTURES"]},
         }
     )
-    nullable_partner_millisecond_schema = {
-        "oneOf": [partner_millisecond_schema, {"enum": [None]}],
+    nullable_sub_channel_date_schema = {
+        "description": "Use YYYY-MM-DD instead of milliseconds; null is available only for the paired test default.",
+        "oneOf": [partner_date_schema, {"enum": [None]}],
     }
     partner_sub_channel_schema: dict[str, Any] = {
         "type": "object",
@@ -966,8 +966,8 @@ def build_default_registry(
         "required": ["product_type", "start_time", "end_time"],
         "properties": {
             "sub_uid": partner_uid_schema,
-            "start_time": nullable_partner_millisecond_schema,
-            "end_time": nullable_partner_millisecond_schema,
+            "start_time": nullable_sub_channel_date_schema,
+            "end_time": nullable_sub_channel_date_schema,
             "product_type": {"type": "string", "enum": ["SPOT", "FUTURES"]},
             "page_num": partner_page_schema,
             "page_size": partner_page_size_schema,
@@ -977,8 +977,8 @@ def build_default_registry(
                 "required": ["product_type", "start_time", "end_time"],
                 "properties": {
                     "product_type": {"enum": ["SPOT", "FUTURES"]},
-                    "start_time": partner_millisecond_schema,
-                    "end_time": partner_millisecond_schema,
+                    "start_time": partner_date_schema,
+                    "end_time": partner_date_schema,
                 },
             },
             {

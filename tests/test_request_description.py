@@ -88,6 +88,26 @@ class RequestDescriptionTests(unittest.TestCase):
         self.assertEqual(trade["headers"]["User-Agent"], "weex-mcp/0.1 trade")
         self.assertEqual(trade["headers"]["ACCESS-SIGN"], "***")
 
+    def test_spot_post_only_uses_the_limit_order_wire_value_for_single_and_batch(self):
+        from weex_mcp.local import describe_request
+
+        order = {
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "quantity": "1",
+            "price": "100",
+            "time_in_force": "POST_ONLY",
+            "client_order_id": "post-only",
+        }
+        mode = {"market": "spot", "trading_mode": "live"}
+        single = describe_request(settings=self.settings(), name="trade_place_order", arguments={**mode, **order})
+        batch = describe_request(
+            settings=self.settings(), name="trade_place_batch_orders", arguments={**mode, "orders": [order]},
+        )
+        self.assertEqual(single["body"]["timeInForce"], "POST_ONLY")
+        self.assertEqual(batch["body"]["orderList"][0]["timeInForce"], "POST_ONLY")
+
     def test_description_rejects_sensitive_and_non_request_tools(self):
         from weex_mcp.local import describe_request
         from weex_mcp.request_description import RequestDescriptionError

@@ -63,11 +63,11 @@ FORBIDDEN_PUBLIC_ARGUMENTS = {
 }
 
 DIRECT_SCHEMA_DIGESTS = {
-    "trade_place_order": ("sha256:eba9e7f823fbd0fd59e4cdfea0688c1d8d6d87ed213f38c860faf6f56fcf252c", "sha256:f715ca8109e4f33824d3d83e50a539a828b9e0264801f573d1aceda6b2294724"),
+    "trade_place_order": ("sha256:f1f2693bd66169452726fd4e35dafa191fc868d6f92688d012f068ec914dd9c9", "sha256:f715ca8109e4f33824d3d83e50a539a828b9e0264801f573d1aceda6b2294724"),
     "trade_cancel_order": ("sha256:9b0a8f8ea994a815a1dabe372cb203a30b4b06c0067365bb3c2b2d72b60a8411", "sha256:b993df7df8a68d09a42b700ea3b78521f8fa02ce635af913e6ae76c6a5eb4e34"),
     "trade_update_leverage": ("sha256:eaee1636d827f04c17a5f8ab53db231e4b14a2a1357a8395f2fe6703a9b3224e", "sha256:230fa5fa4a4bc7df9995fd22a84f4b2069f112697a7b1e0b7fbbc29e352a18f3"),
     "trade_set_margin_mode": ("sha256:3a25d8b52fb77e95ff9a3dbfcd87f641889f616b98d51d64f62ab42ceba2ab41", "sha256:aac8e81a530cff6d7f275c5203ecacee2f4481f6150b2eb765da8f31a1feaf73"),
-    "trade_place_batch_orders": ("sha256:78f946918511e30ee41698e363da60ca916d87ec60719eff96dcd39a86a05336", "sha256:e20192ec60035eebda31116e0f791a1ea6fd7a8cefad14d7d919a9459e909b55"),
+    "trade_place_batch_orders": ("sha256:bdad70717be9bccfd777539208d88ddb828b4bf32f72aee1be822c8abf558ccd", "sha256:e20192ec60035eebda31116e0f791a1ea6fd7a8cefad14d7d919a9459e909b55"),
     "trade_cancel_batch_orders": ("sha256:5c88e8b148a7a984c10e10eacd5a93ada14235d360d224d7505e4cc165032132", "sha256:38dd476bcf159361cfac066ad02603d21098f74b6afeda8858cfbc1ad484807d"),
     "trade_cancel_open_orders": ("sha256:84394cbeb3445837c2633bb4fc17acf0868addafe66f8cbe1fbf403dffbea237", "sha256:dba40078169b6f9a1fe73d2da94c9442010ecfc1ec34ef4afbe619061e21a64a"),
     "trade_place_conditional_order": ("sha256:2776392cbb6fd323fe948c5273024d41786ec73f7ef5a3dbf61a82d259eac144", "sha256:13216af0474601e45aec7550d91c9b871ee636826c329678043dbf4febf50d98"),

@@ -842,10 +842,7 @@ def _validate_direct_order(
     elif "price" not in order or "time_in_force" not in order:
         raise PreparedMutationError("limit order requires price and time_in_force")
     if "time_in_force" in order:
-        values = {"GTC", "IOC", "FOK"}
-        if market == "futures":
-            values.add("POST_ONLY")
-        _require_direct_enum(order, "time_in_force", values)
+        _require_direct_enum(order, "time_in_force", {"GTC", "IOC", "FOK", "POST_ONLY"})
     _require_companion(order, "tp_working_type", "tp_trigger_price")
     _require_companion(order, "sl_working_type", "sl_trigger_price")
 

@@ -78,8 +78,8 @@ class PartnerAdapterTests(unittest.TestCase):
             ),
             adapter.query_sub_channel_transactions(
                 sub_uid="4",
-                start_time="1000",
-                end_time="2000",
+                start_time="2026-01-01",
+                end_time="2026-01-02",
                 product_type="FUTURES",
                 page_num="4",
                 page_size="10",
@@ -128,8 +128,8 @@ class PartnerAdapterTests(unittest.TestCase):
                 "",
                 {
                     "subUid": 4,
-                    "startTime": 1000,
-                    "endTime": 2000,
+                    "startTime": "2026-01-01",
+                    "endTime": "2026-01-02",
                     "productType": "FUTURES",
                     "pageNum": 4,
                     "pageSize": 10,
