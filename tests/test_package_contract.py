@@ -39,6 +39,7 @@ class PackageContractTests(unittest.TestCase):
 
         self.assertEqual(__version__, "0.3.0")
         self.assertEqual(registry["name"], "io.github.weex-labs/weex-mcp")
+        self.assertLessEqual(len(registry["description"]), 100)
         self.assertIn(f'<!-- mcp-name: {registry["name"]} -->', readme)
         self.assertEqual(registry["version"], __version__)
         self.assertEqual(registry["packages"][0]["registryType"], "pypi")
