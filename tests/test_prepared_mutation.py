@@ -1420,6 +1420,150 @@ class RealAdapterPrepareTests(unittest.TestCase):
                         "CANCELED",
                     )
 
+    def _captured_direct_prepared_mutations(self):
+        from unittest.mock import patch
+
+        from weex_mcp.service import McpService
+
+        captured = {}
+        original = McpService.prepare_mutation
+
+        def capture(service, *args, **kwargs):
+            prepared = original(service, *args, **kwargs)
+            captured[prepared.tool_name] = prepared
+            return prepared
+
+        with patch.object(McpService, "prepare_mutation", capture):
+            self.test_all_direct_actions_prepare_contract_facts_with_real_adapter()
+        self.assertEqual(len(captured), 14)
+        return captured
+
+    def test_prepare_detail_validator_rejects_invalid_nested_schema_values(self) -> None:
+        from weex_mcp.tools.trade import _validate_direct_prepare_details
+        from weex_mcp.trade_execution import PreparedMutationError
+
+        prepared_by_tool = self._captured_direct_prepared_mutations()
+
+        def set_path(value, path, replacement):
+            target = value
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = replacement
+
+        mutations = (
+            ("observed_at_bool", "trade_cancel_order", "facts", ("observed_at",), True),
+            ("selector_digest", "trade_cancel_open_orders", "facts", ("selector_digest",), "sha256:bad"),
+            ("request_identity", "trade_cancel_order", "facts", ("request_identity", "order_id"), "01"),
+            ("snapshot_id", "trade_set_auto_append_margin", "facts", ("position_snapshot", "position_id"), "01"),
+            ("snapshot_symbol", "trade_set_auto_append_margin", "facts", ("position_snapshot", "symbol"), ""),
+            ("snapshot_side", "trade_set_auto_append_margin", "facts", ("position_snapshot", "position_side"), "BUY"),
+            ("snapshot_size", "trade_set_auto_append_margin", "facts", ("position_snapshot", "size"), "-1"),
+            ("snapshot_margin", "trade_set_auto_append_margin", "facts", ("position_snapshot", "margin"), "-1"),
+            ("snapshot_enabled", "trade_set_auto_append_margin", "facts", ("position_snapshot", "enabled"), "true"),
+            ("batch_items_empty", "trade_place_batch_orders", "risk", ("items",), []),
+            ("batch_item_extra", "trade_place_batch_orders", "risk", ("items", 0, "unexpected"), "value"),
+            ("batch_status", "trade_cancel_batch_orders", "facts", ("items", 0, "status"), ""),
+            ("leverage_target", "trade_update_leverage", "risk", ("target", "cross_leverage"), "0"),
+            ("margin_target", "trade_set_margin_mode", "risk", ("target", "margin_mode"), "INVALID"),
+            ("boolean_target", "trade_set_auto_append_margin", "risk", ("target", "enabled"), "true"),
+            ("dynamic_count", "trade_cancel_open_orders", "risk", ("observed_count",), True),
+            ("dynamic_scope", "trade_cancel_open_orders", "risk", ("dynamic_scope",), False),
+            ("positive_risk", "trade_place_conditional_order", "risk", ("trigger_price",), "0"),
+        )
+
+        for name, tool_name, section, path, replacement in mutations:
+            with self.subTest(name=name):
+                prepared = prepared_by_tool[tool_name]
+                facts = copy.deepcopy(prepared.precondition.facts)
+                risk_facts = copy.deepcopy(prepared.risk_facts)
+                set_path(facts if section == "facts" else risk_facts, path, replacement)
+                with self.assertRaises(PreparedMutationError):
+                    _validate_direct_prepare_details(
+                        tool_name=tool_name,
+                        arguments=prepared.canonical_arguments,
+                        policy=prepared.precondition.policy,
+                        facts=facts,
+                        risk_facts=risk_facts,
+                    )
+
+    def test_prepare_detail_validator_binds_all_tools_to_canonical_arguments(self) -> None:
+        from weex_mcp.tools.trade import _validate_direct_prepare_details
+        from weex_mcp.trade_execution import PreparedMutationError
+
+        prepared_by_tool = self._captured_direct_prepared_mutations()
+
+        def set_path(value, path, replacement):
+            target = value
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = replacement
+
+        mutations = (
+            ("trade_place_order", "risk", ("quantity",), "2"),
+            ("trade_cancel_order", "risk", ("request_identity", "order_id"), "2"),
+            ("trade_update_leverage", "risk", ("target", "cross_leverage"), "7"),
+            ("trade_set_margin_mode", "risk", ("target", "margin_mode"), "ISOLATED"),
+            ("trade_place_batch_orders", "risk", ("items", 0, "quantity"), "2"),
+            ("trade_cancel_batch_orders", "risk", ("items", 0, "request_identity", "order_id"), "2"),
+            ("trade_cancel_open_orders", "risk", ("observed_count",), 1),
+            ("trade_place_conditional_order", "risk", ("trigger_price",), "101"),
+            ("trade_cancel_conditional_order", "risk", ("request_identity", "order_id"), "3"),
+            ("trade_place_tp_sl", "risk", ("trigger_price",), "101"),
+            ("trade_modify_tp_sl", "risk", ("trigger_price",), "102"),
+            ("trade_close_positions", "risk", ("request_identity", "position_id"), "8"),
+            ("trade_adjust_position_margin", "risk", ("amount",), "2"),
+            ("trade_set_auto_append_margin", "risk", ("target", "enabled"), False),
+        )
+
+        for tool_name, section, path, replacement in mutations:
+            with self.subTest(tool_name=tool_name):
+                prepared = prepared_by_tool[tool_name]
+                facts = copy.deepcopy(prepared.precondition.facts)
+                risk_facts = copy.deepcopy(prepared.risk_facts)
+                set_path(facts if section == "facts" else risk_facts, path, replacement)
+                with self.assertRaises(PreparedMutationError):
+                    _validate_direct_prepare_details(
+                        tool_name=tool_name,
+                        arguments=prepared.canonical_arguments,
+                        policy=prepared.precondition.policy,
+                        facts=facts,
+                        risk_facts=risk_facts,
+                    )
+
+    def test_prepare_detail_validator_binds_close_scope_to_policy(self) -> None:
+        from weex_mcp.tools.trade import _validate_direct_prepare_details
+        from weex_mcp.trade_execution import (
+            PreparedMutationError,
+            canonical_object_digest,
+        )
+
+        prepared = self._captured_direct_prepared_mutations()[
+            "trade_close_positions"
+        ]
+        observed_at = prepared.precondition.facts["observed_at"]
+        facts = {
+            "observed_at": observed_at,
+            "observed_count": 0,
+            "selector_digest": canonical_object_digest(
+                {"market": "futures", "scope": "position"}
+            ),
+        }
+        risk_facts = {
+            "scope": "position",
+            "observed_at": observed_at,
+            "observed_count": 0,
+            "dynamic_scope": True,
+        }
+
+        with self.assertRaises(PreparedMutationError):
+            _validate_direct_prepare_details(
+                tool_name=prepared.tool_name,
+                arguments=prepared.canonical_arguments,
+                policy="DYNAMIC_EXECUTION_SET",
+                facts=facts,
+                risk_facts=risk_facts,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

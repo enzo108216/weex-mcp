@@ -4,11 +4,12 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9`.
-That historical proposal marker is not active runtime behavior. This source
-branch contains MCP Core T5-T11 and the approved local `0.3.1` grant-v2 source
-candidate. Boundary v1 and package `0.3.0` are `SUPERSEDED`, not rejected or
-published. The active static manifest status is
+`sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10`.
+That proposal marker is not active runtime behavior. This source branch
+contains MCP Core T5-T11 and the approved local `0.3.2` grant-v2 and
+Host-private reconciliation source candidate. Boundary v1 and package `0.3.0`
+are `SUPERSEDED`; package `0.3.1` is a rejected unpublished artifact candidate.
+The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; artifact, cross-version, staging, and release
 gates remain separate. The candidate is unpublished, and T18, production,
 push, tag, and publish remain not authorized.
@@ -115,6 +116,10 @@ For Direct mutations:
 3. The Host issues a durable one-shot grant.
 4. MCP dispatch performs final prepare, atomically claims the grant, invokes at
    most one write boundary, and finalizes the typed outcome.
+5. For unknown or partial outcomes, the Host may call the library-only
+   reconciler with the original PreparedMutation. MCP performs only typed
+   Account reads and seals safe evidence; it does not expose a reconciliation
+   tool or infer rejection/non-delivery from absence.
 
 MCP dispatch is the only grant consumer. An unknown or partial result enters
 review/reconciliation state and must not be blindly retried.
@@ -151,8 +156,9 @@ Private reads, permission probes, Broker adapter operations, and all mutation
 writes are never automatically retried by MCP Core.
 
 If a Direct write result is unknown, reconcile with the stable request
-identity before considering another write. The Skill/Host owns that workflow;
-MCP Core returns the typed outcome and reconciliation template.
+identity before considering another write. The Skill/Host owns the workflow,
+UX, and durable state. MCP Core returns the typed outcome/template and provides
+the Host-private read executor with an MCP-owned evidence digest.
 
 ## Verification levels
 
@@ -170,8 +176,8 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.3.1` is unpublished; `0.3.0` remains an unpublished superseded
-candidate.
+Version `0.3.2` is unpublished; `0.3.1` is a rejected unpublished artifact
+candidate and `0.3.0` remains an unpublished superseded candidate.
 
 1. Fix an exact commit and contract pair.
 2. From the fixed grant-v2 source commit, build one candidate artifact set outside

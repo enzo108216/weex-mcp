@@ -146,6 +146,7 @@ _NONNEGATIVE_DECIMAL_RE = re.compile(
     r"^(?:0|[1-9][0-9]*(?:\.[0-9]*[1-9])?|0\.[0-9]*[1-9])$"
 )
 _CANONICAL_ORDER_ID_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_CANONICAL_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DIRECT_REQUIRED_FIELDS = {
     "trade_place_order": {
         "market",
@@ -916,29 +917,774 @@ def _validate_direct_prepare_details(
         risk_required | risk_optional
     ):
         raise PreparedMutationError("risk facts do not match direct tool")
-    if tool_name == "trade_close_positions":
-        if policy == "POSITION_SNAPSHOT" and (
-            "position_snapshot" not in facts or "observed_count" in facts
-        ):
-            raise PreparedMutationError("exact close requires a position snapshot")
-        if policy == "DYNAMIC_EXECUTION_SET" and (
-            "observed_count" not in facts or "position_snapshot" in facts
-        ):
-            raise PreparedMutationError("dynamic close requires an observed count")
+    _validate_precondition_fact_values(tool_name=tool_name, facts=facts)
+    _validate_risk_fact_values(tool_name=tool_name, risk_facts=risk_facts)
+    _validate_prepare_fact_bindings(
+        tool_name=tool_name,
+        arguments=arguments,
+        policy=policy,
+        facts=facts,
+        risk_facts=risk_facts,
+    )
+
+
+def _validate_precondition_fact_values(
+    *,
+    tool_name: str,
+    facts: dict[str, Any],
+) -> None:
+    if "symbol" in facts:
+        _require_direct_string(facts, "symbol")
+    if "trading_mode" in facts:
+        _require_direct_enum(facts, "trading_mode", {"live", "demo"})
+    if "rules_version" in facts:
+        _require_direct_string(facts, "rules_version")
+    if "observed_at" in facts:
+        _require_nonnegative_integer(facts["observed_at"], "observed_at")
+    if "observed_count" in facts:
+        _require_nonnegative_integer(facts["observed_count"], "observed_count")
+    if "selector_digest" in facts:
+        _require_direct_pattern(facts, "selector_digest", _CANONICAL_SHA256_RE)
+    if "current_status" in facts:
+        _require_direct_string(facts, "current_status")
+    if "current_margin_mode" in facts:
+        _require_direct_enum(
+            facts,
+            "current_margin_mode",
+            {"CROSS", "ISOLATED"},
+        )
+    if "current_leverage" in facts:
+        _validate_leverage_values(
+            facts["current_leverage"],
+            name="current_leverage",
+        )
+    if "request_identity" in facts:
+        _validate_order_request_identity(
+            facts["request_identity"],
+            allow_client_id=tool_name == "trade_cancel_order",
+            name="precondition request_identity",
+        )
+    if "items" in facts:
+        _validate_batch_state_items(facts["items"], name="precondition items")
+    if "position_snapshot" in facts:
+        _validate_position_snapshot(facts["position_snapshot"])
+    if "current_margin" in facts:
+        _require_direct_pattern(
+            facts,
+            "current_margin",
+            _NONNEGATIVE_DECIMAL_RE,
+        )
+    if "current_enabled" in facts and not isinstance(
+        facts["current_enabled"],
+        bool,
+    ):
+        raise PreparedMutationError("current_enabled must be a boolean")
+
+
+def _validate_risk_fact_values(
+    *,
+    tool_name: str,
+    risk_facts: dict[str, Any],
+) -> None:
+    if "market" in risk_facts:
+        _require_direct_enum(risk_facts, "market", {"spot", "futures"})
+    if "trading_mode" in risk_facts:
+        _require_direct_enum(risk_facts, "trading_mode", {"live", "demo"})
+    if "symbol" in risk_facts:
+        _require_direct_string(risk_facts, "symbol")
+    for field, values in (
+        ("side", {"BUY", "SELL"}),
+        ("position_side", {"LONG", "SHORT"}),
+        ("order_type", {"MARKET", "LIMIT"}),
+        ("scope", {"position", "symbol", "all"}),
+        ("order_kind", {"normal", "conditional"}),
+        ("plan_type", {"TAKE_PROFIT", "STOP_LOSS"}),
+        ("quantity_mode", {"exact", "full_position"}),
+        ("adjustment", {"increase", "decrease"}),
+    ):
+        if field in risk_facts:
+            _require_direct_enum(risk_facts, field, values)
+    for field in ("quantity", "price", "trigger_price", "amount"):
+        if field in risk_facts:
+            _require_direct_pattern(risk_facts, field, _POSITIVE_DECIMAL_RE)
+    for field in ("observed_at", "observed_count"):
+        if field in risk_facts:
+            _require_nonnegative_integer(risk_facts[field], field)
+    if "dynamic_scope" in risk_facts and not isinstance(
+        risk_facts["dynamic_scope"],
+        bool,
+    ):
+        raise PreparedMutationError("dynamic_scope must be a boolean")
+    if "request_identity" in risk_facts:
+        if tool_name in {
+            "trade_close_positions",
+            "trade_adjust_position_margin",
+            "trade_set_auto_append_margin",
+        }:
+            _validate_position_request_identity(
+                risk_facts["request_identity"],
+                name="risk request_identity",
+            )
+        else:
+            _validate_order_request_identity(
+                risk_facts["request_identity"],
+                allow_client_id=tool_name == "trade_cancel_order",
+                name="risk request_identity",
+            )
+    if "target" in risk_facts:
+        if tool_name == "trade_update_leverage":
+            _validate_leverage_values(risk_facts["target"], name="risk target")
+        elif tool_name == "trade_set_margin_mode":
+            _validate_margin_mode_target(risk_facts["target"])
+        elif tool_name == "trade_set_auto_append_margin":
+            _validate_enabled_target(risk_facts["target"])
+        else:
+            raise PreparedMutationError("risk target is not allowed for tool")
+    if "items" in risk_facts:
+        _validate_batch_risk_items(risk_facts["items"])
+
+
+def _validate_prepare_fact_bindings(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    policy: str,
+    facts: dict[str, Any],
+    risk_facts: dict[str, Any],
+) -> None:
     if tool_name == "trade_place_order":
-        if arguments.get("market") == "futures" and "position_side" not in risk_facts:
-            raise PreparedMutationError("futures order risk lacks position_side")
-        if arguments.get("order_type") == "LIMIT" and "price" not in risk_facts:
-            raise PreparedMutationError("limit order risk lacks price")
+        _require_prepare_equal(
+            facts["symbol"],
+            _normalize_prepare_symbol(arguments["symbol"]),
+            "place-order fact symbol",
+        )
+        _require_prepare_equal(
+            facts["trading_mode"],
+            arguments["trading_mode"],
+            "place-order fact trading_mode",
+        )
+        expected_risk = _present_fields(
+            arguments,
+            (
+                "market",
+                "trading_mode",
+                "symbol",
+                "side",
+                "position_side",
+                "order_type",
+                "quantity",
+                "price",
+            ),
+        )
+        _require_prepare_equal(
+            risk_facts,
+            expected_risk,
+            "place-order risk facts",
+        )
+        return
+
+    if tool_name == "trade_cancel_order":
+        identity = _canonical_order_identity(arguments)
+        _require_prepare_equal(
+            facts["request_identity"],
+            identity,
+            "cancel-order precondition identity",
+        )
+        _require_prepare_equal(
+            risk_facts["request_identity"],
+            identity,
+            "cancel-order risk identity",
+        )
+        return
+
+    if tool_name == "trade_update_leverage":
+        symbol = _normalize_prepare_symbol(arguments["symbol"])
+        target = _present_fields(
+            arguments,
+            (
+                "margin_mode",
+                "position_side",
+                "leverage",
+                "cross_leverage",
+                "isolated_long_leverage",
+                "isolated_short_leverage",
+            ),
+        )
+        _require_prepare_equal(facts["symbol"], symbol, "leverage fact symbol")
+        _require_prepare_equal(
+            risk_facts,
+            {"symbol": symbol, "target": target},
+            "leverage risk facts",
+        )
+        return
+
+    if tool_name == "trade_set_margin_mode":
+        symbol = _normalize_prepare_symbol(arguments["symbol"])
+        target = _present_fields(arguments, ("margin_mode", "separated_type"))
+        _require_prepare_equal(
+            facts["symbol"],
+            symbol,
+            "margin-mode fact symbol",
+        )
+        _require_prepare_equal(
+            risk_facts,
+            {"symbol": symbol, "target": target},
+            "margin-mode risk facts",
+        )
+        return
+
+    if tool_name == "trade_place_batch_orders":
+        expected_items = []
+        for order in arguments["orders"]:
+            expected_items.append(
+                {
+                    "request_identity": {
+                        "client_order_id": order["client_order_id"]
+                    },
+                    **_present_fields(
+                        order,
+                        (
+                            "symbol",
+                            "side",
+                            "position_side",
+                            "order_type",
+                            "quantity",
+                            "price",
+                        ),
+                    ),
+                }
+            )
+        _require_prepare_equal(
+            facts["trading_mode"],
+            arguments["trading_mode"],
+            "batch-order fact trading_mode",
+        )
+        _require_prepare_equal(
+            risk_facts,
+            {
+                "market": arguments["market"],
+                "trading_mode": arguments["trading_mode"],
+                "items": expected_items,
+            },
+            "batch-order risk facts",
+        )
+        return
+
+    if tool_name == "trade_cancel_batch_orders":
+        identities = _canonical_batch_identities(arguments)
+        fact_identities = [item["request_identity"] for item in facts["items"]]
+        _require_prepare_equal(
+            fact_identities,
+            identities,
+            "batch-cancel precondition identities",
+        )
+        _require_prepare_equal(
+            risk_facts,
+            {"market": arguments["market"], "items": facts["items"]},
+            "batch-cancel risk facts",
+        )
+        return
+
+    if tool_name == "trade_cancel_open_orders":
+        selector = _canonical_dynamic_selector(arguments)
+        _require_prepare_equal(
+            facts["selector_digest"],
+            canonical_object_digest(selector),
+            "cancel-open selector digest",
+        )
+        expected_risk = {
+            "scope": arguments["scope"],
+            "order_kind": arguments["order_kind"],
+            "observed_count": facts["observed_count"],
+            "observed_at": facts["observed_at"],
+            "dynamic_scope": True,
+            **(
+                {"symbol": selector["symbol"]}
+                if "symbol" in selector
+                else {}
+            ),
+        }
+        _require_prepare_equal(
+            risk_facts,
+            expected_risk,
+            "cancel-open risk facts",
+        )
+        return
+
     if tool_name == "trade_place_conditional_order":
-        conditional_type = str(arguments.get("conditional_type") or "").upper()
-        if conditional_type in {"STOP", "TAKE_PROFIT"} and "price" not in risk_facts:
-            raise PreparedMutationError("conditional order risk lacks price")
+        _require_prepare_equal(
+            facts["symbol"],
+            _normalize_prepare_symbol(arguments["symbol"]),
+            "conditional-order fact symbol",
+        )
+        expected_risk = _present_fields(
+            arguments,
+            (
+                "symbol",
+                "side",
+                "position_side",
+                "quantity",
+                "trigger_price",
+                "price",
+            ),
+        )
+        _require_prepare_equal(
+            risk_facts,
+            expected_risk,
+            "conditional-order risk facts",
+        )
+        return
+
+    if tool_name in {"trade_cancel_conditional_order", "trade_modify_tp_sl"}:
+        identity = {"order_id": arguments["order_id"]}
+        _require_prepare_equal(
+            facts["request_identity"],
+            identity,
+            "conditional precondition identity",
+        )
+        conditional_risk: dict[str, Any] = {"request_identity": identity}
+        if tool_name == "trade_modify_tp_sl":
+            conditional_risk["trigger_price"] = arguments["trigger_price"]
+        _require_prepare_equal(
+            risk_facts,
+            conditional_risk,
+            "conditional risk facts",
+        )
+        return
+
     if tool_name == "trade_place_tp_sl":
-        if arguments.get("quantity_mode") == "exact" and "quantity" not in risk_facts:
-            raise PreparedMutationError("exact TP/SL risk lacks quantity")
-        if arguments.get("quantity_mode") == "full_position" and "quantity" in risk_facts:
-            raise PreparedMutationError("full-position TP/SL risk contains quantity")
+        snapshot = facts["position_snapshot"]
+        _require_prepare_equal(
+            snapshot["symbol"],
+            _normalize_prepare_symbol(arguments["symbol"]),
+            "TP/SL snapshot symbol",
+        )
+        _require_prepare_equal(
+            snapshot["position_side"],
+            arguments["position_side"],
+            "TP/SL snapshot side",
+        )
+        expected_risk = _present_fields(
+            arguments,
+            (
+                "symbol",
+                "position_side",
+                "trigger_price",
+                "plan_type",
+                "quantity_mode",
+                "quantity",
+            ),
+        )
+        _require_prepare_equal(
+            risk_facts,
+            expected_risk,
+            "TP/SL risk facts",
+        )
+        return
+
+    if tool_name == "trade_close_positions":
+        _validate_close_prepare_bindings(
+            arguments=arguments,
+            policy=policy,
+            facts=facts,
+            risk_facts=risk_facts,
+        )
+        return
+
+    if tool_name == "trade_adjust_position_margin":
+        snapshot = facts["position_snapshot"]
+        _require_prepare_equal(
+            snapshot["position_id"],
+            arguments["isolated_position_id"],
+            "position-margin snapshot identity",
+        )
+        _require_prepare_equal(
+            snapshot["observed_at"],
+            facts["observed_at"],
+            "position-margin snapshot observed_at",
+        )
+        if "margin" in snapshot:
+            _require_prepare_equal(
+                snapshot["margin"],
+                facts["current_margin"],
+                "position-margin current margin",
+            )
+        _require_prepare_equal(
+            risk_facts,
+            {
+                "request_identity": {
+                    "position_id": arguments["isolated_position_id"]
+                },
+                "adjustment": arguments["adjustment"],
+                "amount": arguments["amount"],
+            },
+            "position-margin risk facts",
+        )
+        return
+
+    if tool_name == "trade_set_auto_append_margin":
+        snapshot = facts["position_snapshot"]
+        _require_prepare_equal(
+            snapshot["position_id"],
+            arguments["position_id"],
+            "auto-append snapshot identity",
+        )
+        _require_prepare_equal(
+            snapshot["observed_at"],
+            facts["observed_at"],
+            "auto-append snapshot observed_at",
+        )
+        if "enabled" not in snapshot:
+            raise PreparedMutationError("auto-append snapshot lacks enabled state")
+        _require_prepare_equal(
+            snapshot["enabled"],
+            facts["current_enabled"],
+            "auto-append current state",
+        )
+        _require_prepare_equal(
+            risk_facts,
+            {
+                "request_identity": {"position_id": arguments["position_id"]},
+                "target": {"enabled": arguments["enabled"]},
+            },
+            "auto-append risk facts",
+        )
+        return
+
+    raise PreparedMutationError("prepare fact binding is not implemented for tool")
+
+
+def _validate_close_prepare_bindings(
+    *,
+    arguments: dict[str, Any],
+    policy: str,
+    facts: dict[str, Any],
+    risk_facts: dict[str, Any],
+) -> None:
+    scope = arguments["scope"]
+    expected_policy = (
+        "POSITION_SNAPSHOT" if scope == "position" else "DYNAMIC_EXECUTION_SET"
+    )
+    _require_prepare_equal(policy, expected_policy, "close-position policy")
+    selector = {
+        "market": "futures",
+        "scope": scope,
+        **(
+            {"symbol": _normalize_prepare_symbol(arguments["symbol"])}
+            if "symbol" in arguments
+            else {}
+        ),
+    }
+    _require_prepare_equal(
+        facts["selector_digest"],
+        canonical_object_digest(selector),
+        "close-position selector digest",
+    )
+    if scope == "position":
+        if "position_snapshot" not in facts or "observed_count" in facts:
+            raise PreparedMutationError("exact close requires a position snapshot")
+        snapshot = facts["position_snapshot"]
+        _require_prepare_equal(
+            snapshot["position_id"],
+            arguments["position_id"],
+            "close-position snapshot identity",
+        )
+        _require_prepare_equal(
+            snapshot["observed_at"],
+            facts["observed_at"],
+            "close-position snapshot observed_at",
+        )
+        if "symbol" in arguments:
+            _require_prepare_equal(
+                snapshot["symbol"],
+                selector["symbol"],
+                "close-position snapshot symbol",
+            )
+        expected_risk = {
+            "scope": "position",
+            "observed_at": facts["observed_at"],
+            "request_identity": {"position_id": arguments["position_id"]},
+        }
+    else:
+        if "observed_count" not in facts or "position_snapshot" in facts:
+            raise PreparedMutationError("dynamic close requires an observed count")
+        expected_risk = {
+            "scope": scope,
+            "observed_at": facts["observed_at"],
+            "observed_count": facts["observed_count"],
+            "dynamic_scope": True,
+            **(
+                {"symbol": selector["symbol"]}
+                if "symbol" in selector
+                else {}
+            ),
+        }
+    _require_prepare_equal(
+        risk_facts,
+        expected_risk,
+        "close-position risk facts",
+    )
+
+
+def _validate_leverage_values(value: Any, *, name: str) -> dict[str, Any]:
+    required: set[str] = set()
+    allowed = {
+        "margin_mode",
+        "position_side",
+        "leverage",
+        "cross_leverage",
+        "isolated_long_leverage",
+        "isolated_short_leverage",
+    }
+    result = _require_closed_object(value, required=required, optional=allowed, name=name)
+    leverage_fields = {
+        "leverage",
+        "cross_leverage",
+        "isolated_long_leverage",
+        "isolated_short_leverage",
+    }
+    if not leverage_fields.intersection(result):
+        raise PreparedMutationError(f"{name} lacks leverage state")
+    if "margin_mode" in result:
+        _require_direct_enum(result, "margin_mode", {"CROSS", "ISOLATED"})
+    if "position_side" in result:
+        _require_direct_enum(result, "position_side", {"LONG", "SHORT"})
+    for field in leverage_fields.intersection(result):
+        _require_direct_pattern(result, field, _POSITIVE_DECIMAL_RE)
+    return result
+
+
+def _validate_margin_mode_target(value: Any) -> dict[str, Any]:
+    result = _require_closed_object(
+        value,
+        required={"margin_mode"},
+        optional={"separated_type"},
+        name="margin-mode target",
+    )
+    _require_direct_enum(result, "margin_mode", {"CROSS", "ISOLATED"})
+    if "separated_type" in result:
+        _require_direct_enum(
+            result,
+            "separated_type",
+            {"COMBINED", "SEPARATED"},
+        )
+    return result
+
+
+def _validate_enabled_target(value: Any) -> dict[str, Any]:
+    result = _require_closed_object(
+        value,
+        required={"enabled"},
+        optional=set(),
+        name="enabled target",
+    )
+    if not isinstance(result["enabled"], bool):
+        raise PreparedMutationError("target enabled must be a boolean")
+    return result
+
+
+def _validate_order_request_identity(
+    value: Any,
+    *,
+    allow_client_id: bool,
+    name: str,
+) -> dict[str, Any]:
+    optional = {"client_order_id"} if allow_client_id else set()
+    required: set[str] = set() if allow_client_id else {"order_id"}
+    result = _require_closed_object(
+        value,
+        required=required,
+        optional={"order_id", *optional},
+        name=name,
+    )
+    if allow_client_id:
+        _require_exactly_one(result, "order_id", "client_order_id")
+    if "order_id" in result:
+        _require_direct_pattern(result, "order_id", _CANONICAL_ORDER_ID_RE)
+    if "client_order_id" in result:
+        _require_direct_string(result, "client_order_id")
+    return result
+
+
+def _validate_position_request_identity(value: Any, *, name: str) -> dict[str, Any]:
+    result = _require_closed_object(
+        value,
+        required={"position_id"},
+        optional=set(),
+        name=name,
+    )
+    _require_direct_pattern(result, "position_id", _CANONICAL_ORDER_ID_RE)
+    return result
+
+
+def _validate_position_snapshot(value: Any) -> dict[str, Any]:
+    result = _require_closed_object(
+        value,
+        required={
+            "position_id",
+            "symbol",
+            "position_side",
+            "size",
+            "observed_at",
+        },
+        optional={"margin", "margin_mode", "enabled"},
+        name="position snapshot",
+    )
+    _require_direct_pattern(result, "position_id", _CANONICAL_ORDER_ID_RE)
+    _require_direct_string(result, "symbol")
+    _require_direct_enum(result, "position_side", {"LONG", "SHORT"})
+    _require_direct_pattern(result, "size", _NONNEGATIVE_DECIMAL_RE)
+    _require_nonnegative_integer(result["observed_at"], "snapshot observed_at")
+    if "margin" in result:
+        _require_direct_pattern(result, "margin", _NONNEGATIVE_DECIMAL_RE)
+    if "margin_mode" in result:
+        _require_direct_enum(result, "margin_mode", {"CROSS", "ISOLATED"})
+    if "enabled" in result and not isinstance(result["enabled"], bool):
+        raise PreparedMutationError("snapshot enabled must be a boolean")
+    return result
+
+
+def _validate_batch_state_items(value: Any, *, name: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        raise PreparedMutationError(f"{name} must be a non-empty array")
+    result = []
+    for item in value:
+        validated = _require_closed_object(
+            item,
+            required={"request_identity", "status"},
+            optional=set(),
+            name=f"{name} item",
+        )
+        _validate_order_request_identity(
+            validated["request_identity"],
+            allow_client_id=True,
+            name=f"{name} request_identity",
+        )
+        _require_direct_string(validated, "status")
+        result.append(validated)
+    return result
+
+
+def _validate_batch_risk_items(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        raise PreparedMutationError("risk items must be a non-empty array")
+    allowed = {
+        "request_identity",
+        "symbol",
+        "side",
+        "position_side",
+        "order_type",
+        "quantity",
+        "price",
+        "status",
+    }
+    result = []
+    for item in value:
+        validated = _require_closed_object(
+            item,
+            required={"request_identity"},
+            optional=allowed - {"request_identity"},
+            name="risk item",
+        )
+        _validate_order_request_identity(
+            validated["request_identity"],
+            allow_client_id=True,
+            name="risk item request_identity",
+        )
+        if "symbol" in validated:
+            _require_direct_string(validated, "symbol")
+        for field, values in (
+            ("side", {"BUY", "SELL"}),
+            ("position_side", {"LONG", "SHORT"}),
+            ("order_type", {"MARKET", "LIMIT"}),
+        ):
+            if field in validated:
+                _require_direct_enum(validated, field, values)
+        for field in ("quantity", "price"):
+            if field in validated:
+                _require_direct_pattern(validated, field, _POSITIVE_DECIMAL_RE)
+        if "status" in validated:
+            _require_direct_string(validated, "status")
+        result.append(validated)
+    return result
+
+
+def _require_closed_object(
+    value: Any,
+    *,
+    required: set[str],
+    optional: set[str],
+    name: str,
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise PreparedMutationError(f"{name} must be an object")
+    if not required.issubset(value) or not set(value).issubset(required | optional):
+        raise PreparedMutationError(f"{name} fields are invalid")
+    return value
+
+
+def _require_nonnegative_integer(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PreparedMutationError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _normalize_prepare_symbol(value: Any) -> str:
+    normalized = (
+        str(value or "")
+        .strip()
+        .upper()
+        .replace("-", "")
+        .replace("/", "")
+        .replace(" ", "")
+        .replace("_", "")
+    )
+    if not normalized or not normalized.isalnum():
+        raise PreparedMutationError("prepared symbol is invalid")
+    return normalized
+
+
+def _present_fields(
+    value: dict[str, Any],
+    fields: tuple[str, ...],
+) -> dict[str, Any]:
+    return {
+        field: value[field]
+        for field in fields
+        if field in value and value[field] is not None
+    }
+
+
+def _canonical_order_identity(arguments: dict[str, Any]) -> dict[str, Any]:
+    if "order_id" in arguments:
+        return {"order_id": arguments["order_id"]}
+    return {"client_order_id": arguments["client_order_id"]}
+
+
+def _canonical_batch_identities(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    if "order_ids" in arguments:
+        return [{"order_id": value} for value in arguments["order_ids"]]
+    return [
+        {"client_order_id": value} for value in arguments["client_order_ids"]
+    ]
+
+
+def _canonical_dynamic_selector(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "market": arguments["market"],
+        "scope": arguments["scope"],
+        "order_kind": arguments["order_kind"],
+        **(
+            {"symbol": _normalize_prepare_symbol(arguments["symbol"])}
+            if "symbol" in arguments
+            else {}
+        ),
+    }
+
+
+def _require_prepare_equal(actual: Any, expected: Any, name: str) -> None:
+    if actual != expected:
+        raise PreparedMutationError(f"{name} does not match canonical arguments")
 
 
 def _legacy_prepare_arguments(

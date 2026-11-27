@@ -37,7 +37,7 @@ class PackageContractTests(unittest.TestCase):
         registry = json.loads((ROOT / "server.json").read_text())
         readme = (ROOT / "README.md").read_text()
 
-        self.assertEqual(__version__, "0.3.1")
+        self.assertEqual(__version__, "0.3.2")
         self.assertEqual(registry["name"], "io.github.weex-labs/weex-mcp")
         self.assertLessEqual(len(registry["description"]), 100)
         self.assertIn(f'<!-- mcp-name: {registry["name"]} -->', readme)
@@ -74,7 +74,7 @@ class PackageContractTests(unittest.TestCase):
             self.assertIn("BC-ERR-001", text)
             self.assertIn("BC-PARTNER-001", text)
             self.assertIn(
-                "sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9",
+                "sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10",
                 text,
             )
             self.assertIn("not active runtime behavior", text)

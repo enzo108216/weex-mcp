@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -24,6 +24,7 @@ from .execution_authorization import (
     GrantRecovery,
 )
 from .invocation_context import AuthenticatedInvocationContext
+from .reconciliation import ReconciliationResult, reconcile_prepared_mutation
 from .response import (
     build_transport_meta,
     error_response,
@@ -219,6 +220,21 @@ class McpService:
         ):
             raise ValueError("Grant consumer returned an invalid recovery result.")
         return recovered
+
+    def reconcile_mutation(
+        self,
+        *,
+        prepared_mutation: PreparedMutation | Mapping[str, Any],
+        invocation_context: AuthenticatedInvocationContext,
+        now_ms: int | None = None,
+    ) -> ReconciliationResult:
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        return reconcile_prepared_mutation(
+            prepared_mutation=prepared_mutation,
+            invocation_context=invocation_context,
+            now_ms=active_now,
+            account_adapter=self.account_adapter,
+        )
 
     def _effective_tools(self) -> list[dict[str, Any]]:
         return [

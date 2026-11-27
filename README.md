@@ -6,9 +6,10 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-The approved local `0.3.1` source candidate is still unpublished and supersedes
-the unpublished `0.3.0` candidate. This branch implements the revised MCP/Skill
-boundary locally; it is not a release, staging validation, or
+The approved local `0.3.2` source candidate is still unpublished. It replaces
+the rejected unpublished `0.3.1` artifact candidate; `0.3.0` remains an older
+superseded candidate. This branch implements the revised MCP/Skill boundary
+locally; it is not a release, staging validation, or
 production-readiness claim. T18 and production remain not authorized; push,
 tag, and publish are also outside this candidate.
 
@@ -51,15 +52,17 @@ tag, and publish are also outside this candidate.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:a6762cafe7b9338b658252e6048582c2be8fca0bc1b5c730223ff807868be9b9`.
-That historical proposal marker is excluded from active compatibility v2. It is
+`sha256:a08c5997ab1ef4698ad1bd37ff89378fedf340600dde668d0f9fc5fc256b7b10`.
+That proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
 does not authorize publication. Boundary v1
 `sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`
-and package `0.3.0` are `SUPERSEDED`, not rejected or published. This source
-branch implements T5-T11 plus the grant-v2 contract correction; artifact,
-cross-version, staging, and release gates remain separate.
+and package `0.3.0` are `SUPERSEDED`, not published. Package `0.3.1` is a
+rejected unpublished artifact candidate and must not be pinned or published.
+This source branch implements T5-T11, the grant-v2 correction, and the
+Host-private reconciliation boundary; artifact, cross-version, staging, and
+release gates remain separate.
 
 The reviewed narrowing policies include `BC-ERR-001` and
 `BC-PARTNER-001`. The machine contract and 79-capability field-source
@@ -206,7 +209,7 @@ boundary manifest. Hosts should validate tool names, `tool_set_digest`,
 | Market | 13 | Public reads |
 | Account | 11 | Trusted Host context and credential binding |
 | Partner | 7 | Local User read-only composition |
-| Trade | 14 | Direct mutation plus Host-private prepare and one-shot grant |
+| Trade | 14 | Direct mutation plus Host-private prepare/reconcile and one-shot grant |
 | Broker | 0 | Unavailable in MCP Core |
 
 The 14 Direct tools cover order placement/cancel, leverage, margin mode, batch
@@ -230,6 +233,11 @@ Trade execution follows this boundary:
    the grant, crosses at most one write boundary, and finalizes the terminal
    outcome.
 4. Unknown or partial results require reconciliation before another write.
+
+Host-private reconciliation consumes the original digest-bound
+`PreparedMutation`, performs only action-aware Account reads, and returns
+closed typed evidence with an MCP-owned evidence digest. It is a library API,
+not an MCP tool, and it never infers rejection or non-delivery from absence.
 
 MCP dispatch is the only grant consumer. The Skill owns policy, explanation,
 confirmation UX, intent state, and grant issuance; it does not claim grants or
@@ -278,11 +286,12 @@ Known external defects are recorded in
 ## Operational boundary
 
 MCP Core owns protocol handling, static contracts, trusted-context enforcement,
-prepare/digest construction, one-shot grant consumption, adapter invocation,
-typed outcome projection, transport metadata, and technical audit emission.
+prepare/digest construction, one-shot grant consumption, action-aware
+reconciliation reads and evidence digests, adapter invocation, typed outcome
+projection, transport metadata, and technical audit emission.
 
 The Host or Skill owns policy, user interaction, secret storage, grant
-issuance, reconciliation workflow, TLS, gateway policy, monitoring, rate
+issuance, reconciliation UX and durable state, TLS, gateway policy, monitoring, rate
 limiting, rollout, and release approval. This repository does not provide a
 Broker Host.
 

@@ -655,7 +655,10 @@ class DirectTradeCatalogTests(unittest.TestCase):
             _PRECONDITION_FACT_FIELDS,
             _RISK_FACT_FIELDS,
         )
-        from weex_mcp.trade_execution import DIRECT_PRECONDITION_POLICIES
+        from weex_mcp.trade_execution import (
+            DIRECT_PRECONDITION_POLICIES,
+            canonical_object_digest,
+        )
 
         class Adapter:
             def __init__(self):
@@ -736,6 +739,7 @@ class DirectTradeCatalogTests(unittest.TestCase):
 
             def prepare_direct_facts(self, **kwargs):
                 tool_name = kwargs["tool_name"]
+                arguments = kwargs["arguments"]
                 observed_at = kwargs["observed_at"]
                 policies = DIRECT_PRECONDITION_POLICIES[tool_name]
                 policy = (
@@ -749,14 +753,13 @@ class DirectTradeCatalogTests(unittest.TestCase):
                     "symbol": "BTCUSDT",
                     "trading_mode": "live",
                     "rules_version": "rules-v1",
-                    "request_identity": {"order_id": "1"},
+                    "request_identity": {"order_id": arguments.get("order_id", "1")},
                     "current_status": "NEW",
                     "observed_at": observed_at,
                     "current_margin_mode": "CROSS",
                     "current_leverage": {"cross_leverage": "3"},
                     "items": [{"request_identity": {"order_id": "1"}, "status": "NEW"}],
                     "observed_count": 0,
-                    "selector_digest": "sha256:" + "1" * 64,
                     "position_snapshot": {
                         "position_id": "7",
                         "symbol": "BTCUSDT",
@@ -771,7 +774,6 @@ class DirectTradeCatalogTests(unittest.TestCase):
                     "position_side": "LONG",
                     "order_type": "MARKET",
                     "quantity": "1",
-                    "target": {"value": "target"},
                     "scope": kwargs["arguments"].get("scope", "position"),
                     "order_kind": kwargs["arguments"].get("order_kind", "normal"),
                     "dynamic_scope": True,
@@ -781,6 +783,32 @@ class DirectTradeCatalogTests(unittest.TestCase):
                     "adjustment": kwargs["arguments"].get("adjustment", "increase"),
                     "amount": kwargs["arguments"].get("amount", "1"),
                 }
+                if tool_name == "trade_update_leverage":
+                    values["target"] = {"cross_leverage": arguments["cross_leverage"]}
+                elif tool_name == "trade_set_margin_mode":
+                    values["target"] = {"margin_mode": arguments["margin_mode"]}
+                elif tool_name == "trade_place_batch_orders":
+                    values["items"] = [
+                        {
+                            "request_identity": {"client_order_id": order["client_order_id"]},
+                            **{key: value for key, value in order.items() if key != "client_order_id"},
+                        }
+                        for order in arguments["orders"]
+                    ]
+                elif tool_name == "trade_cancel_open_orders":
+                    values["selector_digest"] = canonical_object_digest(
+                        {key: arguments[key] for key in ("market", "scope", "order_kind", "symbol")}
+                    )
+                elif tool_name == "trade_close_positions":
+                    values["selector_digest"] = canonical_object_digest(
+                        {"market": arguments["market"], "scope": arguments["scope"]}
+                    )
+                elif tool_name == "trade_adjust_position_margin":
+                    values["request_identity"] = {"position_id": arguments["isolated_position_id"]}
+                elif tool_name == "trade_set_auto_append_margin":
+                    values["request_identity"] = {"position_id": arguments["position_id"]}
+                    values["position_snapshot"]["enabled"] = values["current_enabled"]
+                    values["target"] = {"enabled": arguments["enabled"]}
                 facts = {field: values[field] for field in pre_required}
                 if tool_name == "trade_close_positions":
                     facts["position_snapshot"] = values["position_snapshot"]
@@ -789,6 +817,10 @@ class DirectTradeCatalogTests(unittest.TestCase):
                     risk["position_side"] = "LONG"
                 if tool_name == "trade_place_tp_sl":
                     risk["quantity"] = "1"
+                if tool_name == "trade_cancel_open_orders":
+                    risk["symbol"] = arguments["symbol"]
+                if tool_name == "trade_close_positions":
+                    risk["request_identity"] = {"position_id": arguments["position_id"]}
                 return {
                     "policy": policy,
                     "precondition_facts": facts,
