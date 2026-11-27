@@ -32,6 +32,7 @@ class DirectOutputContractTests(unittest.TestCase):
         self.assertEqual(accepted["class"], "accepted")
 
     def test_static_manifest_is_stable_while_runtime_readiness_changes(self) -> None:
+        from weex_mcp import __version__
         from weex_mcp.service import build_default_service
         from weex_mcp.settings import Settings
 
@@ -68,7 +69,25 @@ class DirectOutputContractTests(unittest.TestCase):
         self.assertEqual(first["boundaryStaticManifest"], second["boundaryStaticManifest"])
         manifest = first["boundaryStaticManifest"]
         self.assertEqual(manifest["status"], "CANDIDATE_NEEDS_RELEASE_OWNER")
-        self.assertEqual(manifest["versions"]["manifest"], "2")
+        self.assertEqual(
+            manifest["versions"],
+            {
+                "package": "0.3.0",
+                "tool_contract": "2",
+                "manifest": "2",
+                "output": "1",
+                "prepare": "1",
+                "request_description": "2",
+                "transport_meta": "1",
+                "grant": "1",
+            },
+        )
+        self.assertEqual(manifest["package_version"], __version__)
+        self.assertEqual(manifest["versions"]["package"], __version__)
+        self.assertEqual(
+            manifest["boundary_contract_digest"],
+            "sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1",
+        )
         self.assertRegex(manifest["manifest_digest"], r"^sha256:[0-9a-f]{64}$")
         self.assertNotIn("runtimeAvailability", manifest)
         self.assertFalse(first["runtimeAvailability"]["mutation_ready"])

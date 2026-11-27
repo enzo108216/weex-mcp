@@ -61,8 +61,8 @@ class CompatibilityManifestTests(unittest.TestCase):
             tools=build_default_registry(enabled_modules={"market"}).list_tools(),
         )
         self.assertNotIn("boundary_contract_candidate", active)
-        self.assertEqual(active["manifest_version"], 1)
-        self.assertEqual(active["tool_contract_version"], "1")
+        self.assertEqual(active["manifest_version"], 2)
+        self.assertEqual(active["tool_contract_version"], "2")
 
     def test_manifest_is_deterministic_and_only_schema_changes_schema_digest(self):
         from weex_mcp.compatibility import build_compatibility_manifest
@@ -84,8 +84,8 @@ class CompatibilityManifestTests(unittest.TestCase):
         )
 
         self.assertEqual(first, second)
-        self.assertEqual(first["manifest_version"], 1)
-        self.assertEqual(first["tool_contract_version"], "1")
+        self.assertEqual(first["manifest_version"], 2)
+        self.assertEqual(first["tool_contract_version"], "2")
         self.assertEqual(first["runtime_profile"], "default")
         self.assertEqual(first["credential_modes"], [])
         self.assertEqual(first["modules"], ["account", "market"])
@@ -264,7 +264,7 @@ class CompatibilityManifestTests(unittest.TestCase):
         from weex_mcp import __version__
 
         server = json.loads((ROOT / "server.json").read_text())
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
         self.assertEqual(server["version"], __version__)
         self.assertEqual(server["packages"][0]["version"], __version__)
         self.assertTrue((ROOT / "src" / "weex_mcp" / "compatibility.py").is_file())
@@ -287,7 +287,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             with self.subTest(document="README", required=required):
                 self.assertIn(required, readme)
         for required in (
-            "0.2.0",
+            "0.3.0",
             "unpublished",
             "manifest_digest",
             "tool_set_digest",

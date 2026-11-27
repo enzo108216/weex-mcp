@@ -5,9 +5,12 @@
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
 `sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`.
-That proposal marker is not active runtime behavior. This source branch
-implements MCP Core T5-T9, but T9A, immutable artifact, cross-version, staging,
-and release gates remain outside this implementation.
+That historical proposal marker is not active runtime behavior. This source
+branch contains MCP Core T5-T9A and the approved local `0.3.0` T10 source
+candidate. Its active static manifest status is
+`CANDIDATE_NEEDS_RELEASE_OWNER`; artifact, cross-version, staging, and release
+gates remain separate. The candidate is unpublished, and T18, production,
+push, tag, and publish remain not authorized.
 
 The reviewed narrowing policies are `BC-ERR-001` and `BC-PARTNER-001`.
 Old/new MCP and Trader combinations must fail closed; no request-level
@@ -137,7 +140,7 @@ Read `_meta["com.weex/mcp"].compatibility` and
 - `manifest_digest`;
 - input/output/annotation/tool-metadata digests in the static manifest.
 
-The active compatibility record remains v1. The static boundary manifest is
+The active compatibility record is v2. The static boundary manifest is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; that label does not authorize publication.
 
 ## Retry and reconciliation
@@ -161,15 +164,15 @@ Local evidence must be reported by level:
 5. sdist/wheel and installed-artifact checks;
 6. separately authorized staging integration.
 
-Lower levels do not imply higher levels. This T5-T9 branch does not claim T9A,
-T10, staging, or release completion.
+Lower levels do not imply higher levels. This source candidate does not claim
+artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.2.0` is unpublished.
+Version `0.3.0` is unpublished.
 
 1. Fix an exact commit and contract pair.
-2. After T9A and release-owner gates, build one candidate artifact set outside
+2. From the fixed T10 source commit, build one candidate artifact set outside
    the checkout.
 3. Record wheel/sdist hashes plus every manifest digest.
 4. Run full source, sdist, wheel, local startup, Registry-schema, Compose, and

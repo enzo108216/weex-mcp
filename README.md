@@ -6,9 +6,10 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-The package is still an unpublished `0.2.0` source candidate. This branch
+The approved local `0.3.0` source candidate is still unpublished. This branch
 implements the revised MCP/Skill boundary locally; it is not a release, staging
-validation, or production-readiness claim.
+validation, or production-readiness claim. T18, production, push, tag, and
+publish remain not authorized.
 
 ## Contents
 
@@ -50,9 +51,12 @@ validation, or production-readiness claim.
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
 `sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`.
-That proposal marker is excluded from active compatibility v1. It is not active runtime behavior.
-This source branch implements T5-T9, while immutable
-candidate, cross-version, staging, and release gates remain separate.
+That historical proposal marker is excluded from active compatibility v2. It is
+not active runtime behavior. The active static manifest status is
+`CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
+does not authorize publication. This source branch implements T5-T9A and the
+T10 source candidate, while artifact, cross-version, staging, and release gates
+remain separate.
 
 The reviewed narrowing policies include `BC-ERR-001` and
 `BC-PARTNER-001`. The machine contract and 79-capability field-source
@@ -188,7 +192,7 @@ connections require TLS and request-body log suppression.
 The service supports legacy initialize negotiation for `2025-06-18` and
 `2025-11-25`, plus the current `2026-07-28` stateless contract.
 
-`server/discover` includes active compatibility v1 and the candidate static
+`server/discover` includes active compatibility v2 and the candidate static
 boundary manifest. Hosts should validate tool names, `tool_set_digest`,
 `schema_digest`, and `manifest_digest`; a mismatch fails closed.
 

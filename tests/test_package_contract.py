@@ -37,6 +37,7 @@ class PackageContractTests(unittest.TestCase):
         registry = json.loads((ROOT / "server.json").read_text())
         readme = (ROOT / "README.md").read_text()
 
+        self.assertEqual(__version__, "0.3.0")
         self.assertEqual(registry["name"], "io.github.weex-labs/weex-mcp")
         self.assertIn(f'<!-- mcp-name: {registry["name"]} -->', readme)
         self.assertEqual(registry["version"], __version__)
@@ -68,6 +69,7 @@ class PackageContractTests(unittest.TestCase):
 
         for text in (readme, deployment):
             self.assertIn("CANDIDATE_NEEDS_IMPLEMENTATION", text)
+            self.assertIn("CANDIDATE_NEEDS_RELEASE_OWNER", text)
             self.assertIn("BC-ERR-001", text)
             self.assertIn("BC-PARTNER-001", text)
             self.assertIn(
@@ -75,6 +77,11 @@ class PackageContractTests(unittest.TestCase):
                 text,
             )
             self.assertIn("not active runtime behavior", text)
+            self.assertIn("unpublished", text)
+            self.assertIn("T18", text)
+            self.assertIn("not authorized", text)
+        self.assertIn("active compatibility v2", readme)
+        self.assertIn("active compatibility record is v2", deployment)
         self.assertIn(
             "https://github.com/weex-labs/weex-mcp",
             readme,

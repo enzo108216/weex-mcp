@@ -4,8 +4,8 @@ import hashlib
 import json
 from typing import Any
 
-MANIFEST_VERSION = 1
-TOOL_CONTRACT_VERSION = "1"
+MANIFEST_VERSION = 2
+TOOL_CONTRACT_VERSION = "2"
 _RUNTIME_PROFILES = frozenset({"default", "local_user"})
 _BOUNDARY_CANDIDATE_VERSIONS = {
     "package": "0.3.0",
@@ -24,7 +24,7 @@ _SOURCE_CATALOG_DIGESTS = {
 }
 
 # Reviewed implementation metadata for the coordinated MCP/Trader migration.
-# This is deliberately excluded from the active v1 compatibility manifest.
+# This is deliberately excluded from the active v2 compatibility manifest.
 BOUNDARY_CONTRACT_CANDIDATE = {
     "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
     "schema_version": 1,
