@@ -4,9 +4,9 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:c7fd3f249b7b523cb77ba3a37935361043f389c9dddff46ff472ea4134a8de9c`.
+`sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d`.
 That proposal marker is not active runtime behavior. This source branch
-contains MCP Core T5-T11 and the approved local `0.3.7` repair candidate with
+contains MCP Core T5-T11 and the approved local `0.3.8` repair candidate with
 grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`
 are `SUPERSEDED`; package `0.3.1` is a rejected unpublished artifact candidate.
 The prior `0.3.2` artifact remains available for local comparison. The active static manifest status is
@@ -178,7 +178,7 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.3.7` is unpublished; `0.3.1` is a rejected unpublished artifact
+Version `0.3.8` is unpublished; `0.3.1` is a rejected unpublished artifact
 candidate and `0.3.0` remains an unpublished superseded candidate.
 
 1. Fix an exact commit and contract pair.
