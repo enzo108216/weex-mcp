@@ -3,7 +3,7 @@
   "name": "io.github.weex-labs/weex-mcp",
   "title": "WEEX MCP",
   "description": "MCP tools for WEEX public market data and Host-composed private account, Partner, and trading.",
-  "version": "0.3.4",
+  "version": "0.3.6",
   "repository": {
     "source": "github",
     "url": "https://github.com/weex-labs/weex-mcp"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "weex-mcp",
-      "version": "0.3.4",
+      "version": "0.3.6",
       "runtimeHint": "uvx",
       "packageArguments": [
         {

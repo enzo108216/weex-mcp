@@ -426,6 +426,7 @@ class ReconciliationTests(unittest.TestCase):
         market: str = "spot",
         trading_mode: str = "live",
         symbol: str = "BTCUSDT",
+        order_terms: dict[str, str] | None = None,
     ):
         arguments = {
             "market": market,
@@ -435,6 +436,7 @@ class ReconciliationTests(unittest.TestCase):
             "order_type": "MARKET",
             "quantity": "1",
             "client_order_id": "client-1",
+            **(order_terms or {}),
         }
         if market == "futures":
             arguments["position_side"] = "LONG"
@@ -472,7 +474,49 @@ class ReconciliationTests(unittest.TestCase):
 
         self.assertTrue(hasattr(McpService, "reconcile_mutation"))
 
-    def test_expired_spot_place_order_resolves_from_exact_bound_read(self) -> None:
+    def test_spot_client_id_reuse_does_not_prove_placement(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        prepared = self._place_order()
+        candidate = {
+            "symbol": "BTCUSDT",
+            "clientOrderId": "client-1",
+            "orderId": "7",
+            "status": "FILLED",
+            "side": "BUY",
+            "type": "MARKET",
+            "origQty": "1.000",
+            "executedQty": "0.5",
+            "time": prepared.precondition.observed_at + 1,
+        }
+        cases = (
+            ("stale creation", {"time": prepared.precondition.observed_at - 1}, False),
+            ("update is not creation", {"time": None, "updateTime": 50}, False),
+            ("future creation", {"time": 101}, False),
+            ("wrong side", {"side": "SELL"}, False),
+            ("wrong type", {"type": "LIMIT"}, False),
+            ("wrong original quantity", {"origQty": "2", "executedQty": "1"}, False),
+            ("missing original quantity", {"origQty": None, "executedQty": "1"}, False),
+            ("invalid exchange identity", {"orderId": "0"}, False),
+            ("plausible but unbound placement", {}, True),
+        )
+        for label, changes, matched in cases:
+            with self.subTest(case=label):
+                adapter = RecordingAccountAdapter(get_orders={"orders": {**candidate, **changes}})
+                result = self._service(adapter).reconcile_mutation(
+                    prepared_mutation=prepared,
+                    invocation_context=authenticated_context(),
+                    now_ms=100,
+                )
+                self.assertEqual(result.status, "UNRESOLVED")
+                self.assertIsNone(result.result)
+                self.assertIs(result.evidence["matched"], matched)
+                self.assertEqual(
+                    result.evidence["error_code"],
+                    "identity_ambiguous" if matched else "state_mismatch",
+                )
+
+    def test_expired_spot_place_order_preserves_unattributed_read_evidence(self) -> None:
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.trade_execution import canonical_payload_bytes
@@ -486,6 +530,10 @@ class ReconciliationTests(unittest.TestCase):
                     "clientOrderId": "client-1",
                     "orderId": "7",
                     "status": "NEW",
+                    "side": "BUY",
+                    "type": "MARKET",
+                    "origQty": "1",
+                    "time": 11,
                     "raw": {"secret": "must-not-escape"},
                 },
             }
@@ -499,8 +547,8 @@ class ReconciliationTests(unittest.TestCase):
             now_ms=100,
         )
 
-        self.assertEqual(result.status, "RESOLVED_ACCEPTED")
-        self.assertEqual(result.result, "ACCEPTED")
+        self.assertEqual(result.status, "UNRESOLVED")
+        self.assertIsNone(result.result)
         self.assertEqual(result.observed_at, 100)
         self.assertEqual(
             adapter.calls,
@@ -517,6 +565,7 @@ class ReconciliationTests(unittest.TestCase):
             ],
         )
         self.assertTrue(result.evidence["matched"])
+        self.assertEqual(result.evidence["error_code"], "identity_ambiguous")
         serialized = json.dumps(result.to_dict(), sort_keys=True)
         self.assertNotIn("raw", serialized)
         self.assertNotIn("must-not-escape", serialized)
@@ -534,7 +583,7 @@ class ReconciliationTests(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(result.evidence_digest, f"sha256:{expected_digest}")
 
-    def test_rejected_place_statuses_do_not_prove_acceptance_but_canceled_does(self) -> None:
+    def test_rejected_statuses_do_not_match_a_plausible_order_placement(self) -> None:
         from tests.context_helpers import authenticated_context
 
         prepared = self._place_order()
@@ -547,6 +596,11 @@ class ReconciliationTests(unittest.TestCase):
                         "orders": {
                             "symbol": "BTCUSDT",
                             "clientOrderId": "client-1",
+                            "orderId": "7",
+                            "side": "BUY",
+                            "type": "MARKET",
+                            "origQty": "1",
+                            "time": 11,
                             **({"status": observed_status} if observed_status else {}),
                         }
                     }
@@ -556,16 +610,12 @@ class ReconciliationTests(unittest.TestCase):
                     invocation_context=authenticated_context(),
                     now_ms=100,
                 )
-                if observed_status == "CANCELED":
-                    self.assertEqual(result.status, "RESOLVED_ACCEPTED")
-                    self.assertIsNone(result.evidence["error_code"])
-                else:
-                    self.assertEqual(result.status, "UNRESOLVED")
-                    self.assertFalse(result.evidence["matched"])
-                    self.assertEqual(
-                        result.evidence["error_code"],
-                        "state_mismatch",
-                    )
+                self.assertEqual(result.status, "UNRESOLVED")
+                self.assertIs(result.evidence["matched"], observed_status == "CANCELED")
+                self.assertEqual(
+                    result.evidence["error_code"],
+                    "identity_ambiguous" if observed_status == "CANCELED" else "state_mismatch",
+                )
 
     def test_service_reconciliation_api_is_keyword_only_with_optional_clock(self) -> None:
         import inspect
@@ -599,7 +649,7 @@ class ReconciliationTests(unittest.TestCase):
             )
         self.assertEqual(result.observed_at, 123)
 
-    def test_strict_mapping_round_trip_is_accepted(self) -> None:
+    def test_strict_mapping_round_trip_preserves_prepared_artifact_binding(self) -> None:
         from tests.context_helpers import authenticated_context
 
         adapter = RecordingAccountAdapter(
@@ -612,13 +662,15 @@ class ReconciliationTests(unittest.TestCase):
             }
         )
 
+        prepared = self._place_order()
         result = self._service(adapter).reconcile_mutation(
-            prepared_mutation=self._place_order().to_dict(),
+            prepared_mutation=prepared.to_dict(),
             invocation_context=authenticated_context(),
             now_ms=100,
         )
 
-        self.assertEqual(result.status, "RESOLVED_ACCEPTED")
+        self.assertEqual(result.prepared_artifact_digest, prepared.prepared_artifact_digest)
+        self.assertEqual(len(adapter.calls), 1)
 
     def test_tamper_extra_mapping_fields_and_binding_mismatches_fail_before_read(self) -> None:
         from dataclasses import replace
@@ -842,13 +894,72 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(adapter.calls[1][1]["page"], "0")
         self.assertEqual(adapter.calls[1][1]["limit"], "100")
 
+    def test_futures_limit_evidence_checks_order_terms(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        prepared = self._place_order(
+            market="futures",
+            order_terms={
+                "order_type": "LIMIT",
+                "price": "100",
+                "time_in_force": "GTC",
+                "tp_trigger_price": "110",
+                "tp_working_type": "MARK_PRICE",
+            },
+        )
+        candidate = {
+            "symbol": "BTCUSDT",
+            "clientOrderId": "client-1",
+            "orderId": "7",
+            "status": "NEW",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "type": "LIMIT",
+            "origQty": "1",
+            "price": "100.00",
+            "timeInForce": "GTC",
+            "tpTriggerPrice": "110.00",
+            "TpWorkingType": "MARK_PRICE",
+            "time": 11,
+        }
+        cases = (
+            ("wrong position side", {"positionSide": "SHORT"}, False),
+            ("wrong limit price", {"price": "102"}, False),
+            ("wrong time in force", {"timeInForce": "IOC"}, False),
+            ("wrong take-profit trigger", {"tpTriggerPrice": "109"}, False),
+            ("missing take-profit trigger source", {"TpWorkingType": None}, False),
+            ("matching terms without attribution", {}, True),
+        )
+        for label, changes, matched in cases:
+            with self.subTest(case=label):
+                adapter = RecordingAccountAdapter(
+                    get_orders=lambda call, row={**candidate, **changes}: {
+                        "orders": [row] if call["status"] == "open" else [],
+                    },
+                )
+                result = self._service(adapter).reconcile_mutation(
+                    prepared_mutation=prepared,
+                    invocation_context=authenticated_context(),
+                    now_ms=100,
+                )
+                self.assertEqual(result.status, "UNRESOLVED")
+                self.assertIs(result.evidence["matched"], matched)
+                self.assertEqual(
+                    result.evidence["error_code"],
+                    "identity_ambiguous" if matched else "state_mismatch",
+                )
+
     def test_futures_history_cap_leaves_a_matching_order_unresolved(self) -> None:
         from tests.context_helpers import authenticated_context
 
         adapter = RecordingAccountAdapter(
             get_orders=lambda call: {
                 "orders": [
-                    {"symbol": "BTCUSDT", "clientOrderId": client_id, "status": "FILLED"}
+                    {
+                        "symbol": "BTCUSDT", "clientOrderId": client_id, "status": "FILLED",
+                        "orderId": "7", "side": "BUY", "positionSide": "LONG",
+                        "type": "MARKET", "origQty": "1", "time": 11,
+                    }
                     for client_id in ["client-1", *(f"other-{index}" for index in range(99))]
                 ] if call["status"] == "history" else []
             }
@@ -868,7 +979,11 @@ class ReconciliationTests(unittest.TestCase):
         from tests.context_helpers import authenticated_context
 
         adapter = RecordingAccountAdapter(get_orders={
-            "orders": [{"symbol": "BTCUSDT", "clientOrderId": "client-1", "status": "NEW"}]
+            "orders": [{
+                "symbol": "BTCUSDT", "clientOrderId": "client-1", "status": "NEW",
+                "orderId": "7", "side": "BUY", "positionSide": "LONG",
+                "type": "MARKET", "origQty": "1", "time": 11,
+            }]
         })
         prepared = self._place_order(market="futures", trading_mode="demo", symbol="BTCSUSDT")
         result = self._service(adapter).reconcile_mutation(
@@ -877,7 +992,9 @@ class ReconciliationTests(unittest.TestCase):
             now_ms=100,
         )
 
-        self.assertEqual(result.status, "RESOLVED_ACCEPTED")
+        self.assertEqual(result.status, "UNRESOLVED")
+        self.assertTrue(result.evidence["matched"])
+        self.assertEqual(result.evidence["error_code"], "identity_ambiguous")
         self.assertEqual(result.evidence["observation"]["symbol"], "BTCUSDT")
 
     def test_absence_pagination_uncertainty_and_read_error_are_unresolved(self) -> None:
@@ -965,6 +1082,64 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(accepted.status, "RESOLVED_ACCEPTED")
         self.assertEqual(mismatch.status, "UNRESOLVED")
         self.assertEqual(mismatch.evidence["error_code"], "state_mismatch")
+
+    def test_reused_algo_id_does_not_prove_conditional_placement(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        identity = {"client_algo_id": "algo-1"}
+        prepared = self._prepared(
+            tool_name="trade_place_conditional_order",
+            canonical_arguments={
+                "market": "futures",
+                "trading_mode": "live",
+                "symbol": "BTCUSDT",
+                "side": "BUY",
+                "position_side": "LONG",
+                "conditional_type": "STOP_MARKET",
+                "quantity": "1",
+                "trigger_price": "100",
+                **identity,
+            },
+            reconciliation_template={
+                "strategy": "query_exact_identity",
+                "read_tool": "account_get_conditional_orders",
+                "arguments": {
+                    "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", **identity,
+                },
+                "expected": {"symbol": "BTCUSDT", **identity},
+                "identity": identity,
+                "completeness": "deterministic",
+            },
+        )
+        observation = {
+            "symbol": "BTCUSDT",
+            "algoId": "9",
+            "clientAlgoId": "algo-1",
+            "algoStatus": "UNTRIGGERED",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "orderType": "MARKET",
+            "quantity": "1",
+            "triggerPrice": "100.0",
+            "createTime": 11,
+        }
+        adapter = RecordingAccountAdapter(
+            get_conditional_orders=lambda call: {
+                "conditional_orders": [observation] if call["status"] == "open" else [],
+                "has_more": False,
+            },
+        )
+        result = self._service(adapter).reconcile_mutation(
+            prepared_mutation=prepared,
+            invocation_context=authenticated_context(),
+            now_ms=100,
+        )
+        self.assertEqual(result.status, "UNRESOLVED")
+        self.assertIsNone(result.result)
+        self.assertFalse(result.evidence["matched"])
+        self.assertTrue(result.evidence["search_complete"])
+        self.assertEqual(result.evidence["error_code"], "identity_ambiguous")
+        self.assertEqual(result.evidence["observation"]["order_id"], "9")
 
     def test_conditional_modify_uses_valid_internal_selectors(self) -> None:
         from tests.context_helpers import authenticated_context
@@ -1292,7 +1467,7 @@ class ReconciliationTests(unittest.TestCase):
             ],
         )
 
-    def test_per_item_match_remains_unresolved(self) -> None:
+    def test_per_item_placement_checks_each_leg_and_keeps_group_unresolved(self) -> None:
         from tests.context_helpers import authenticated_context
 
         orders = [
@@ -1300,10 +1475,10 @@ class ReconciliationTests(unittest.TestCase):
                 "symbol": "BTCUSDT",
                 "side": "BUY",
                 "order_type": "MARKET",
-                "quantity": "1",
+                "quantity": str(index),
                 "client_order_id": client_id,
             }
-            for client_id in ("batch-1", "batch-2")
+            for index, client_id in enumerate(("batch-1", "batch-2"), start=1)
         ]
         items = [
             {
@@ -1349,6 +1524,11 @@ class ReconciliationTests(unittest.TestCase):
                     "symbol": "BTCUSDT",
                     "clientOrderId": call["client_order_id"],
                     "status": "NEW",
+                    "orderId": "7" if call["client_order_id"] == "batch-1" else "8",
+                    "side": "BUY",
+                    "type": "MARKET",
+                    "origQty": "1.00",
+                    "time": 11,
                 }
             }
         )
@@ -1361,8 +1541,9 @@ class ReconciliationTests(unittest.TestCase):
 
         self.assertEqual(result.status, "UNRESOLVED")
         self.assertEqual(result.evidence["kind"], "per_item")
-        self.assertTrue(
-            all(item["query"]["matched"] for item in result.evidence["items"])
+        self.assertEqual(
+            [(item["query"]["matched"], item["query"]["error_code"]) for item in result.evidence["items"]],
+            [(True, "identity_ambiguous"), (False, "state_mismatch")],
         )
 
     def test_manual_dynamic_and_margin_delta_never_read(self) -> None:

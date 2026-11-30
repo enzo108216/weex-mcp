@@ -115,6 +115,8 @@ _SAFE_STATUS_VALUES = frozenset(
     }
 )
 _NEGATIVE_ACCEPTANCE_STATUSES = frozenset({"REJECTED", "FAIL", "FAILED"})
+_ORDER_PLACEMENTS = frozenset({"trade_place_order", "trade_place_batch_orders"})
+_ALGO_PLACEMENTS = frozenset({"trade_place_conditional_order", "trade_place_tp_sl"})
 _ORDER_ACTIONS_REQUIRING_STATUS = frozenset(
     {
         "trade_place_order",
@@ -278,6 +280,8 @@ def reconcile_prepared_mutation(
                     query=item["reconciliation"],
                     invocation_context=invocation_context,
                     account_adapter=account_adapter,
+                    now_ms=now_ms,
+                    item_index=item["index"],
                 ),
             }
             for item in expected_template["items"]
@@ -298,6 +302,7 @@ def reconcile_prepared_mutation(
         query=expected_template,
         invocation_context=invocation_context,
         account_adapter=account_adapter,
+        now_ms=now_ms,
     )
     resolved = (
         expected_template["completeness"] in {"deterministic", "state_based"}
@@ -763,6 +768,8 @@ def _query_evidence(
     query: dict[str, Any],
     invocation_context: AuthenticatedInvocationContext,
     account_adapter: AccountAdapter,
+    now_ms: int,
+    item_index: int | None = None,
 ) -> dict[str, Any]:
     items, search_complete, read_error = _read_query_items(
         prepared=prepared,
@@ -802,6 +809,30 @@ def _query_evidence(
                 ):
                     matched = False
                     error_code = "state_mismatch"
+                elif prepared.tool_name in _ORDER_PLACEMENTS:
+                    arguments = prepared.canonical_arguments
+                    if item_index is not None:
+                        arguments = arguments["orders"][item_index]
+                    matched = matched and _matches_order_placement(
+                        arguments,
+                        matches[0],
+                        earliest_creation_ms=prepared.precondition.observed_at,
+                        now_ms=now_ms,
+                    )
+                    # These read queries have only a caller-reusable client ID.
+                    # Even a fresh match cannot be tied to this dispatch.
+                    if not search_complete:
+                        error_code = "search_incomplete"
+                    else:
+                        error_code = "identity_ambiguous" if matched else "state_mismatch"
+                elif prepared.tool_name in _ALGO_PLACEMENTS:
+                    # The algo listing does not identify all placement terms
+                    # (for example STOP vs. TAKE_PROFIT) or this dispatch.
+                    if not search_complete:
+                        error_code = "search_incomplete"
+                    else:
+                        error_code = "identity_ambiguous" if matched else "state_mismatch"
+                    matched = False
                 elif not search_complete:
                     error_code = "search_incomplete"
                 elif not matched:
@@ -1230,6 +1261,54 @@ def _matches_tp_sl_execution_target(arguments: dict[str, Any], item: dict[str, A
         and Decimal(price) == Decimal(arguments.get("execute_price", "0"))
         and trigger_type == arguments.get("trigger_price_type", "CONTRACT_PRICE")
     )
+
+
+def _matches_order_placement(
+    arguments: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    earliest_creation_ms: int,
+    now_ms: int,
+) -> bool:
+    order_id = _safe_canonical_id(_first_value(item, ("orderId", "order_id")))
+    # For these order resources `time` is order creation, not update time.
+    created_at = _safe_canonical_id(item.get("time"))
+    if (
+        order_id in (None, "0")
+        or created_at is None
+        or len(created_at) > len(str(now_ms))
+        or not earliest_creation_ms <= int(created_at) <= now_ms
+    ):
+        return False
+    order_type = arguments["order_type"]
+    if (
+        _safe_enum(item.get("side"), {"BUY", "SELL"}) != arguments["side"]
+        or _safe_enum(_first_value(item, ("type", "orderType", "order_type")), {"LIMIT", "MARKET"})
+        != order_type
+        or _safe_positive_decimal(_first_value(item, ("origQty", "orig_qty"))) != arguments["quantity"]
+    ):
+        return False
+    if "position_side" in arguments and _observed_field(
+        item, "position_side", expected=arguments
+    ) != arguments["position_side"]:
+        return False
+    if order_type == "LIMIT" and (
+        _safe_positive_decimal(item.get("price")) != arguments["price"]
+        or _safe_enum(_first_value(item, ("timeInForce", "time_in_force")), {"GTC", "IOC", "FOK", "POST_ONLY"})
+        != arguments["time_in_force"]
+    ):
+        return False
+    for field, wire in (("tp", "tpTriggerPrice"), ("sl", "slTriggerPrice")):
+        trigger = f"{field}_trigger_price"
+        if trigger in arguments and _safe_positive_decimal(item.get(wire)) != arguments[trigger]:
+            return False
+        working_type = f"{field}_working_type"
+        if working_type in arguments and _safe_enum(
+            _first_value(item, (f"{field}WorkingType", f"{field.title()}WorkingType", working_type)),
+            {"CONTRACT_PRICE", "MARK_PRICE"},
+        ) != arguments[working_type]:
+            return False
+    return True
 
 
 def _state_matches(

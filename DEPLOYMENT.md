@@ -4,10 +4,10 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38`.
+`sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb`.
 That proposal marker is not active runtime behavior. This source branch
-contains MCP Core T5-T11 and the approved local `0.3.4` grant-v2 and
-Host-private reconciliation source candidate. Boundary v1 and package `0.3.0`
+contains MCP Core T5-T11 and the approved local `0.3.6` repair candidate with
+grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`
 are `SUPERSEDED`; package `0.3.1` is a rejected unpublished artifact candidate.
 The prior `0.3.2` artifact remains available for local comparison. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; artifact, cross-version, staging, and release
@@ -159,6 +159,8 @@ If a Direct write result is unknown, reconcile with the stable request
 identity before considering another write. The Skill/Host owns the workflow,
 UX, and durable state. MCP Core returns the typed outcome/template and provides
 the Host-private read executor with an MCP-owned evidence digest.
+Placement remains `UNRESOLVED` unless evidence can be tied to the original
+dispatch. A matching client-supplied ID alone does not provide that link.
 
 ## Verification levels
 
@@ -176,7 +178,7 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.3.4` is unpublished; `0.3.1` is a rejected unpublished artifact
+Version `0.3.6` is unpublished; `0.3.1` is a rejected unpublished artifact
 candidate and `0.3.0` remains an unpublished superseded candidate.
 
 1. Fix an exact commit and contract pair.

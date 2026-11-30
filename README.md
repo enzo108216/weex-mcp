@@ -6,7 +6,7 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-The approved local `0.3.4` source candidate is still unpublished. It preserves the
+The approved local `0.3.6` repair candidate is unpublished. It preserves the
 `0.3.2` artifact as the previous baseline; `0.3.1` remains rejected and
 `0.3.0` remains superseded. This branch implements the revised MCP/Skill boundary
 locally; it is not a release, staging validation, or
@@ -52,7 +52,7 @@ tag, and publish are also outside this candidate.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:15a8e64916a3227b32c431afae9b6b9de55ca350cf2291c6722f33694b828e38`.
+`sha256:0a3c33d12f3c793fa80a042168a3f991e442b1f9f664a3efcb1a5e0da0ce9deb`.
 That proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
@@ -238,6 +238,9 @@ Host-private reconciliation consumes the original digest-bound
 `PreparedMutation`, performs only action-aware Account reads, and returns
 closed typed evidence with an MCP-owned evidence digest. It is a library API,
 not an MCP tool, and it never infers rejection or non-delivery from absence.
+Order placement remains `UNRESOLVED` without evidence tied to that dispatch.
+A matching client order or algo ID can identify an observed order but can be
+reused and does not establish which dispatch created it.
 
 MCP dispatch is the only grant consumer. The Skill owns policy, explanation,
 confirmation UX, intent state, and grant issuance; it does not claim grants or
