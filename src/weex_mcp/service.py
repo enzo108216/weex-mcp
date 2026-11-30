@@ -9,7 +9,7 @@ from typing import Any
 from . import __version__
 from .adapters.account import AccountAdapter, WeexAccountRestAdapter
 from .adapters.market import MarketPriceAdapter, WeexMarketRestAdapter
-from .adapters.partner import PartnerAdapter, WeexPartnerRestAdapter
+from .adapters.partner import PARTNER_BASE_URL, PartnerAdapter, WeexPartnerRestAdapter
 from .adapters.trade_guard import FailClosedTradeAdapter, TradeGuardAdapter
 from .adapters.trade_rest import WeexTradeRestAdapter
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink
@@ -738,7 +738,9 @@ def build_default_service(
     if active_audit_sink is None:
         active_audit_sink = FileAuditSink(settings.audit_log_file) if settings.audit_log_file else LoggingAuditSink()
     active_partner_adapter = partner_adapter
-    if active_partner_adapter is None and any(
+    # Spot accepts its explicit default port; Partner still requires an origin without a port.
+    spot_default_port = runtime_profile == "local_user" and settings.spot_base_url == f"{PARTNER_BASE_URL}:443"
+    if active_partner_adapter is None and not spot_default_port and any(
         tool["_meta"]["com.weex/mcp"]["module"] == "partner"
         for tool in active_registry.list_tools()
     ):

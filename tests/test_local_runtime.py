@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import unittest
+from unittest.mock import Mock, patch
 
 
 class LocalRuntimeTests(unittest.TestCase):
@@ -140,6 +141,90 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertIn("grant-authorized direct trading", discovered["result"]["instructions"])
         self.assertIn("read-only Partner queries", discovered["result"]["instructions"])
         self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
+
+    def test_explicit_spot_default_port_keeps_local_user_operational(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.partner import PartnerAdapterError
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.settings import Settings
+
+        spot_origin = "https://api-spot.weex.com:443"
+        context = authenticated_context()
+
+        def call(service, name, arguments, *, invocation_context=None):
+            response = service.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": name,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+                context=invocation_context,
+            )
+            return response["result"]["structuredContent"]
+
+        for trade_enabled, tool_count in ((False, 31), (True, 45)):
+            with self.subTest(trade_enabled=trade_enabled):
+                secret_provider = Mock()
+                secret_provider.resolve.return_value = ResolvedWeexCredential(
+                    key_id="test-id",
+                    api_key="test-key",
+                    api_secret="test-secret",
+                    api_passphrase="test-passphrase",
+                    permissions=frozenset({"accountDetails"}),
+                    fingerprint="fp_credential",
+                    valid_until=context.credential_binding.valid_until,
+                )
+                with (
+                    patch("weex_mcp.adapters.market._default_transport", return_value=b'{"serverTime":42}') as market,
+                    patch(
+                        "weex_mcp.adapters.account._default_transport", return_value=b'{"balances":[]}',
+                    ) as account,
+                    patch("weex_mcp.adapters.partner._default_transport") as partner,
+                ):
+                    try:
+                        service = self._local_module().build_local_user_service(
+                            settings=Settings(spot_base_url=spot_origin, trade_enabled=trade_enabled),
+                            secret_provider=secret_provider,
+                        )
+                    except PartnerAdapterError as exc:
+                        self.fail(f"Partner origin policy prevented Local User assembly: {exc.code}")
+
+                    listed = service.handle_jsonrpc(
+                        {"jsonrpc": "2.0", "id": "local-list", "method": "tools/list", "params": {}}
+                    )
+                    self.assertEqual(len(listed["result"]["tools"]), tool_count)
+                    self.assertTrue(call(service, "market_get_server_time", {"market": "spot"})["ok"])
+                    self.assertEqual(market.call_args.args[0], f"{spot_origin}/api/v3/time")
+
+                    unavailable = call(service, "partner_verify_referrals", {"user_ids": ["1"]}, invocation_context=context)
+                    self.assertEqual(unavailable["error"]["code"], "adapter_not_configured")
+                    secret_provider.resolve.assert_not_called()
+                    partner.assert_not_called()
+
+                    balance = call(
+                        service, "account_get_balance", {"market": "spot", "trading_mode": "live"},
+                        invocation_context=context,
+                    )
+                    self.assertTrue(balance["ok"], balance.get("error"))
+                    prepared_request = account.call_args.args[0]
+                    self.assertEqual(prepared_request["url"], f"{spot_origin}/api/v3/account")
+                    self.assertTrue(prepared_request["headers"]["ACCESS-SIGN"])
+
+    def test_only_exact_production_spot_default_port_bypasses_local_partner_assembly(self):
+        from weex_mcp.adapters.partner import PartnerAdapterError
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
+        from weex_mcp.settings import Settings
+
+        local = self._local_module()
+        for other_origin in ("https://api-spot.weex.com:444", "https://example.weex.tech:443"):
+            with self.subTest(spot_base_url=other_origin), self.assertRaises(PartnerAdapterError) as caught:
+                local.build_local_user_service(
+                    settings=Settings(spot_base_url=other_origin),
+                    secret_provider=UnconfiguredSecretProvider(),
+                )
+            self.assertEqual(caught.exception.code, "partner_origin_invalid")
 
     def test_local_partner_schema_is_ref_only_and_dispatches_injected_adapter(self):
         from tests.context_helpers import authenticated_context
