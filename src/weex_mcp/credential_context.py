@@ -28,6 +28,7 @@ class CredentialContext:
     key_id: str
     fingerprint: str
     permissions: frozenset[str] = field(default_factory=frozenset)
+    _permissions_declared: bool = field(default=False, repr=False)
 
     @classmethod
     def from_argument(cls, raw: Any) -> CredentialContext:
@@ -37,7 +38,11 @@ class CredentialContext:
             raise CredentialError("credential_invalid", "Credential context must be an object.")
 
         kind = raw.get("type")
-        permissions = frozenset(str(item) for item in raw.get("permissions", []) if item)
+        raw_permissions = raw.get("permissions", [])
+        if not isinstance(raw_permissions, list):
+            raise CredentialError("credential_invalid", "Credential permissions must be an array.")
+        permissions = frozenset(str(item) for item in raw_permissions if item)
+        permissions_declared = "permissions" in raw
         if not kind or not isinstance(kind, str):
             raise CredentialError("credential_invalid", "Credential type is required.")
 
@@ -48,7 +53,10 @@ class CredentialContext:
                     raise CredentialError("credential_invalid", f"plaintext.{required} is required.")
             api_key = str(raw["api_key"])
             fingerprint = make_fingerprint("resolved_weex_api_key", api_key)
-            return cls(kind=kind, key_id="inline", fingerprint=fingerprint, permissions=permissions)
+            return cls(
+                kind=kind, key_id="inline", fingerprint=fingerprint,
+                permissions=permissions, _permissions_declared=permissions_declared,
+            )
 
         key_id = raw.get("key_id")
         if not key_id or not isinstance(key_id, str):
@@ -59,14 +67,20 @@ class CredentialContext:
             if not ref or not isinstance(ref, str):
                 raise CredentialError("credential_invalid", "credential_ref.ref is required.")
             fingerprint = make_fingerprint(kind, key_id, ref)
-            return cls(kind=kind, key_id=key_id, fingerprint=fingerprint, permissions=permissions)
+            return cls(
+                kind=kind, key_id=key_id, fingerprint=fingerprint,
+                permissions=permissions, _permissions_declared=permissions_declared,
+            )
 
         if kind == "encrypted_envelope":
             for required in ("ciphertext", "nonce", "alg"):
                 if not raw.get(required):
                     raise CredentialError("credential_invalid", f"encrypted_envelope.{required} is required.")
             fingerprint = make_fingerprint(kind, key_id, str(raw["ciphertext"]))
-            return cls(kind=kind, key_id=key_id, fingerprint=fingerprint, permissions=permissions)
+            return cls(
+                kind=kind, key_id=key_id, fingerprint=fingerprint,
+                permissions=permissions, _permissions_declared=permissions_declared,
+            )
 
         raise CredentialError("credential_invalid", f"Unsupported credential type: {kind}")
 
@@ -85,7 +99,7 @@ class CredentialContext:
         resolved WEEX key's permissions; request metadata can only provide an
         early, fail-closed rejection when it is present.
         """
-        if self.permissions:
+        if self._permissions_declared or self.permissions:
             self.require_permission(permission)
 
     def safe_audit_dict(self) -> dict[str, Any]:

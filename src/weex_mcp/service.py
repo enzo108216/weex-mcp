@@ -18,6 +18,7 @@ from .audit import AuditSink, FileAuditSink, LoggingAuditSink, make_fingerprint
 from .compatibility import build_compatibility_manifest
 from .credential_context import CredentialContext, CredentialError
 from .execution_authorization import ExecutionAuthorizer, FailClosedExecutionAuthorizer
+from .protocol import LEGACY_PROTOCOL_VERSIONS, legacy_initialize_version, validate_jsonrpc_envelope
 from .response import error_response, jsonrpc_error, jsonrpc_result, mcp_call_tool_result
 from .schema_validation import SchemaValidationError, validate_tool_arguments
 from .secret_provider import RequestSecretProvider, SecretProvider
@@ -75,8 +76,6 @@ from .tools.trade import (
     preview_mutation,
     preview_order,
 )
-
-LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 
 
 def _route_approval_binding(*, host_kind: str, settings: Settings) -> dict[str, str]:
@@ -164,28 +163,22 @@ class McpService:
         context: TenantContext | None = None,
         protocol_version: str | None = None,
     ) -> dict[str, Any] | None:
-        if not isinstance(request, dict):
-            return jsonrpc_error(None, -32600, "Invalid JSON-RPC request.")
-
+        envelope_error = validate_jsonrpc_envelope(request)
+        if envelope_error is not None:
+            return envelope_error
         request_id = request.get("id")
         is_notification = "id" not in request
-        if not is_notification and (
-            isinstance(request_id, bool) or not isinstance(request_id, (str, int))
-        ):
-            return jsonrpc_error(None, -32600, "Invalid JSON-RPC request.")
-        if request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
-            return None if is_notification else jsonrpc_error(request_id, -32600, "Invalid JSON-RPC request.")
+        method = request["method"]
 
-        method = str(request["method"])
         raw_params = request.get("params", {})
         params = {} if raw_params is None else raw_params
         if not isinstance(params, dict):
             return None if is_notification else jsonrpc_error(request_id, -32602, "JSON-RPC params must be an object.")
 
         active_protocol_version = protocol_version or self.settings.protocol_version
-        requested_protocol_version = params.get("protocolVersion") if method == "initialize" else None
-        if isinstance(requested_protocol_version, str) and requested_protocol_version in LEGACY_PROTOCOL_VERSIONS:
-            active_protocol_version = requested_protocol_version
+        negotiated_legacy = legacy_initialize_version(request, modern_version=self.settings.protocol_version) if method == "initialize" else None
+        if negotiated_legacy is not None:
+            active_protocol_version = negotiated_legacy
         is_legacy = active_protocol_version in LEGACY_PROTOCOL_VERSIONS
 
         # MCP notifications never receive a JSON-RPC response. In particular,
@@ -216,7 +209,7 @@ class McpService:
                 protocol_version=active_protocol_version,
             )
         if method == "initialize":
-            if is_legacy and requested_protocol_version == active_protocol_version:
+            if negotiated_legacy is not None:
                 return self._jsonrpc_result(
                     request_id,
                     {
@@ -235,7 +228,7 @@ class McpService:
                 -32601,
                 f"initialize is not supported; use server/discover with protocol version {self.settings.protocol_version}.",
             )
-        if method == "notifications/initialized":
+        if method in {"ping", "notifications/initialized"}:
             return self._jsonrpc_result(request_id, {}, protocol_version=active_protocol_version)
         if method == "tools/list":
             tools = self._effective_tools()

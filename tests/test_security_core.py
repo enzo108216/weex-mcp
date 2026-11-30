@@ -52,6 +52,17 @@ class CredentialContextTests(unittest.TestCase):
         self.assertRegex(credential.fingerprint, r"^fp_[0-9a-f]{16}$")
         self.assertNotIn("credref_super_secret_reference", credential.safe_audit_dict().values())
 
+    def test_explicit_empty_permissions_deny_while_omitted_permissions_defer(self):
+        from weex_mcp.credential_context import CredentialContext, CredentialError
+
+        argument = {"type": "credential_ref", "ref": "test-reference", "key_id": "test-key"}
+        CredentialContext.from_argument(argument).require_permission_if_declared("TRADE")
+
+        explicitly_empty = CredentialContext.from_argument(argument | {"permissions": []})
+        with self.assertRaises(CredentialError) as denied:
+            explicitly_empty.require_permission_if_declared("TRADE")
+        self.assertEqual(denied.exception.code, "permission_denied")
+
     def test_caller_key_id_is_absent_from_tool_response_and_memory_audit(self):
         from weex_mcp.audit import MemoryAuditSink
         from weex_mcp.service import build_default_service

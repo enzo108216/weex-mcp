@@ -27,7 +27,11 @@ services:
     ports:
       - "${WEEX_MCP_BIND_HOST:-127.0.0.1}:${WEEX_MCP_HOST_PORT:-8080}:${WEEX_MCP_PORT:-8080}"
     volumes:
-      - ./logs:/var/log/weex-mcp
+      - type: bind
+        source: ./logs
+        target: /var/log/weex-mcp
+        bind:
+          create_host_path: false
     restart: unless-stopped
     healthcheck:
       test:
@@ -36,8 +40,13 @@ services:
         - -c
         - >-
           import os, urllib.request;
+          from pathlib import Path;
           port = os.environ.get('WEEX_MCP_PORT', '8080');
-          urllib.request.urlopen(f'http://127.0.0.1:{port}/readyz', timeout=2).read()
+          urllib.request.urlopen(f'http://127.0.0.1:{port}/readyz', timeout=2).read();
+          audit_path = os.environ.get('WEEX_AUDIT_LOG_FILE', '').strip();
+          audit = Path(audit_path) if audit_path else None;
+          audit.parent.mkdir(parents=True, exist_ok=True) if audit is not None else None;
+          audit.open('a').close() if audit is not None else None
       interval: 10s
       timeout: 3s
       start_period: 10s

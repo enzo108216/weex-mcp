@@ -205,10 +205,17 @@ host IP and must still send the service Bearer token. Before exposing the
 service beyond localhost, provide TLS, firewall or network policy, request-body
 log suppression, monitoring, and appropriate gateway traffic controls.
 
-For manual Compose operation, copy `.env.example` to `.env` and run
-`docker compose up -d --build --wait` after filling both required service
-secret values; the example intentionally leaves them empty so unchanged
-placeholder credentials cannot start the service.
+For manual Compose operation, copy `.env.example` to `.env`, fill both required
+service secrets, and create the host audit directory before starting:
+
+```bash
+mkdir -p logs
+WEEX_MCP_CONTAINER_UID="$(id -u)" WEEX_MCP_CONTAINER_GID="$(id -g)" \
+  docker compose up -d --build --wait
+```
+
+The container identity must be able to append to the audit file. Compose will
+report an unhealthy container if the configured audit path is not writable.
 
 `WEEX_SPOT_BASE_URL` and `WEEX_FUTURES_BASE_URL` select approved deployment
 upstreams for local, staging, or production use. They must be HTTPS origins
@@ -283,9 +290,15 @@ protocol. The `2026-07-28` contract validates request metadata, result type,
 cache scope, and TTL metadata. HTTP additionally validates
 `MCP-Protocol-Version`, `Mcp-Method`, and method-specific `Mcp-Name` headers.
 HTTP protocol selection is evaluated for each request and is not stored as
-user session state. `server/discover` belongs to the current contract and
+user session state. Legacy HTTP `initialize` may omit `MCP-Protocol-Version`;
+every subsequent HTTP request must include that header with the version
+returned by `initialize`. `server/discover` belongs to the current contract and
 therefore advertises `2026-07-28`; the two older versions are compatibility
 modes reached through `initialize`, not additional current discovery targets.
+
+A well-formed legacy `initialize` with an unsupported preferred version is
+offered `2025-11-25`. Stdio dispatches tools serially while responding to
+`ping`; when its bounded queue is full, additional requests receive `-32000`.
 
 Every current or legacy `server/discover` response also includes
 `_meta["com.weex/mcp"].compatibility`. Hosts should use this manifest as a

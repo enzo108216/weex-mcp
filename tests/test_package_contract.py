@@ -286,6 +286,38 @@ class PackageContractTests(unittest.TestCase):
             self.assertEqual(default_run.returncode, 0, default_run.stderr)
             self.assertIn("WEEX_MCP_BIND_HOST=127.0.0.1", default_env_file.read_text())
 
+    def test_docker_start_uses_compose_values_for_existing_env_file(self):
+        with tempfile.TemporaryDirectory(prefix="weex-mcp-compose-env-") as temp_dir:
+            temp = pathlib.Path(temp_dir)
+            script_dir = temp / "scripts"
+            script_dir.mkdir()
+            script = script_dir / "docker-start.sh"
+            script.write_bytes((ROOT / "scripts" / script.name).read_bytes())
+            file = temp / ".env"
+            env_text = 'WEEX_MCP_CONTAINER_UID="1234" # fixture\nWEEX_MCP_CONTAINER_GID=5678 # fixture\nWEEX_MCP_HOST_PORT="19702"\n'
+            file.write_text(env_text)
+            fake_docker = temp / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                "case \" $* \" in\n"
+                "  *' config --environment '*)\n"
+                "    printf '%s\\n' WEEX_MCP_CONTAINER_UID=1234 WEEX_MCP_CONTAINER_GID=5678 WEEX_MCP_HOST_PORT=19702 SECRET=do-not-print ;;\n"
+                "  *' up '*) printf '%s\\n' \"$WEEX_MCP_CONTAINER_UID:$WEEX_MCP_CONTAINER_GID\" > \"$VERIFY_COMPOSE_USER\" ;;\n"
+                "esac\n"
+            )
+            fake_docker.chmod(0o755)
+            user_log = temp / "user"
+            run = subprocess.run(
+                ["/bin/sh", str(script)], env={
+                    "PATH": f"{temp}:/usr/bin:/bin", "VERIFY_COMPOSE_USER": str(user_log),
+                }, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(user_log.read_text().strip(), "1234:5678")
+            self.assertIn("127.0.0.1:19702", run.stdout)
+            self.assertNotIn("do-not-print", run.stdout + run.stderr)
+            self.assertEqual(file.read_text(), env_text)
+
     def test_runtime_and_package_versions_share_one_source(self):
         from weex_mcp import __version__
         from weex_mcp.settings import Settings

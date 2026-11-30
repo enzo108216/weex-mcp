@@ -10,9 +10,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .http_app import handle_mcp_post
-from .protocol import validate_modern_request_metadata
+from .protocol import LEGACY_PROTOCOL_VERSIONS, legacy_initialize_version, validate_modern_request_metadata
 from .response import error_response, jsonrpc_error, ok_response
-from .service import LEGACY_PROTOCOL_VERSIONS, McpService, build_default_service
+from .service import McpService, build_default_service
 from .settings import Settings
 from .tenant_context import TenantContext
 
@@ -71,8 +71,12 @@ def build_asgi_app(
             await _send_json(send, 403, jsonrpc_error(None, -32021, "origin_forbidden: Origin is not allowed."))
             return
         if active_settings.service_auth_token:
-            expected = f"Bearer {active_settings.service_auth_token}"
-            if not hmac.compare_digest(headers.get("authorization", ""), expected):
+            authorization = headers.get("authorization", "")
+            scheme, separator, token = authorization.partition(" ")
+            if (
+                not authorization.isascii() or not separator or scheme.lower() != "bearer"
+                or not hmac.compare_digest(token, active_settings.service_auth_token)
+            ):
                 await _send_json(send, 401, error_response("service_auth_failed", "Service authorization failed."))
                 return
 
@@ -152,8 +156,9 @@ def _resolve_protocol_version(
     if header_version is None:
         if not isinstance(request, dict):
             return modern_version, None
-        if requested_version in LEGACY_PROTOCOL_VERSIONS:
-            return requested_version, None
+        negotiated = legacy_initialize_version(request, modern_version=modern_version)
+        if negotiated is not None:
+            return negotiated, None
         request_id = request.get("id") if isinstance(request, dict) else None
         return modern_version, jsonrpc_error(
             request_id,
@@ -220,7 +225,7 @@ def _validate_protocol_metadata(body: bytes, header_version: str, headers: dict[
 
 
 def _decode_mirrored_header(value: str | None, *, allow_base64: bool) -> str | None:
-    if value is None:
+    if value is None or not value.isascii():
         return None
     if allow_base64 and value.startswith("=?base64?") and value.endswith("?="):
         encoded = value[len("=?base64?"):-2]
@@ -235,6 +240,8 @@ def _decode_mirrored_header(value: str | None, *, allow_base64: bool) -> str | N
 
 
 def _origin_is_allowed(origin: str, configured_origins: tuple[str, ...]) -> bool:
+    if "?" in origin or "#" in origin:
+        return False
     if origin in configured_origins:
         return True
     try:
@@ -244,7 +251,7 @@ def _origin_is_allowed(origin: str, configured_origins: tuple[str, ...]) -> bool
         return False
     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
         return False
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+    if parsed.path not in {"", "/"}:
         return False
     if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
         return False

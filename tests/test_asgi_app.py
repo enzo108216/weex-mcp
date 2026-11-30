@@ -394,6 +394,22 @@ class AsgiAppTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("credential_in_query", body.decode())
 
+    def test_asgi_legacy_initialize_fallback_requires_a_well_formed_handshake(self):
+        from weex_mcp.asgi_app import build_asgi_app
+
+        app = build_asgi_app()
+        params = {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+        request = {"jsonrpc": "2.0", "id": "legacy-init", "method": "initialize", "params": params}
+        status, body, _ = asyncio.run(call_asgi(app, body=json.dumps(request).encode(), modern=False))
+        self.assertEqual(status, 200)
+        result = json.loads(body)["result"]
+        self.assertEqual(result["protocolVersion"], "2025-11-25")
+        self.assertNotIn("resultType", result)
+        malformed = {**request, "params": {**params, "clientInfo": {"name": "test"}}}
+        status, body, _ = asyncio.run(call_asgi(app, body=json.dumps(malformed).encode(), modern=False))
+        self.assertEqual(status, 400)
+        self.assertNotIn("result", json.loads(body))
+
     def test_asgi_rejects_protocol_header_body_metadata_mismatch(self):
         from weex_mcp.asgi_app import build_asgi_app
 
@@ -577,6 +593,36 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 401)
         self.assertIn("service_auth_failed", body.decode())
 
+    def test_asgi_rejects_non_ascii_request_bearer_as_unauthorized(self):
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.settings import Settings
+
+        app = build_asgi_app(settings=Settings(service_auth_token="t" * 32))
+        status, body, _sent = asyncio.run(call_asgi(
+            app,
+            body=self._modern_body(request_id="auth", method="tools/list"),
+            headers=self._context_headers() + [(b"authorization", "Bearer invalíd".encode("latin-1"))],
+        ))
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["error"]["code"], "service_auth_failed")
+
+    def test_asgi_bearer_scheme_is_case_insensitive_but_token_is_not(self):
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.settings import Settings
+
+        token = "FixtureToken" * 3
+        app = build_asgi_app(settings=Settings(service_auth_token=token))
+        for scheme, supplied, expected in (("bearer", token, 200), ("BeArEr", token, 200),
+                                            ("bearer", token.lower(), 401), ("Basic", token, 401)):
+            with self.subTest(scheme=scheme, expected=expected):
+                status, body, _ = asyncio.run(call_asgi(
+                    app, body=self._modern_body(request_id="auth", method="tools/list"),
+                    headers=self._context_headers() + [(b"authorization", f"{scheme} {supplied}".encode())],
+                ))
+                self.assertEqual(status, expected)
+                if expected == 401:
+                    self.assertEqual(json.loads(body)["error"]["code"], "service_auth_failed")
+
     def test_asgi_accepts_mcp_with_required_bearer_token_when_configured(self):
         from weex_mcp.asgi_app import build_asgi_app
         from weex_mcp.settings import Settings
@@ -718,6 +764,21 @@ class AsgiAppTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(response_body)["result"]["ok"])
+
+    def test_asgi_invalid_non_ascii_encoded_mcp_name_is_a_clean_header_error(self):
+        from weex_mcp.asgi_app import build_asgi_app
+
+        try:
+            status, response_body, _ = asyncio.run(call_asgi(
+                build_asgi_app(),
+                body=self._modern_body(request_id="encoded-header", method="tools/call", params={"name": "market_ping"}),
+                headers=self._context_headers() + [(b"mcp-method", b"tools/call"), (b"mcp-name", b"=?base64?\xe9?=")],
+                modern=False,
+            ))
+        except ValueError as exc:
+            self.fail(f"invalid mirrored header escaped the ASGI error boundary: {exc}")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(response_body)["error"]["code"], -32020)
 
     def test_asgi_rejects_untrusted_origin(self):
         from weex_mcp.asgi_app import build_asgi_app

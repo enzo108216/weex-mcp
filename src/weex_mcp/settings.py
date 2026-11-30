@@ -279,8 +279,8 @@ def _normalize_https_origin(value: str, name: str) -> str:
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
+        or "?" in value
+        or "#" in value
         or (port is not None and not 1 <= port <= 65535)
     ):
         raise SettingsError(f"{name} must be a valid HTTPS origin.")
@@ -314,8 +314,8 @@ def _normalize_allowed_origins(values: object, name: str) -> tuple[str, ...]:
             or parsed.username is not None
             or parsed.password is not None
             or parsed.path not in {"", "/"}
-            or parsed.query
-            or parsed.fragment
+            or "?" in origin
+            or "#" in origin
             or (port is not None and not 1 <= port <= 65535)
         ):
             raise SettingsError(f"{name} contains an invalid origin.")

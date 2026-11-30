@@ -424,6 +424,29 @@ class CompletionGapTests(unittest.TestCase):
         self.assertIsNone(service.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}))
         self.assertIsNone(service.handle_jsonrpc({"jsonrpc": "2.0", "method": "unknown/notification", "params": {}}))
 
+    def test_legacy_invalid_envelopes_without_id_are_not_notifications(self):
+        from weex_mcp.service import build_default_service
+
+        service = build_default_service()
+        for request in (
+            {"method": "tools/list"},
+            {"jsonrpc": "1.0", "method": "tools/list"},
+            {"jsonrpc": "2.0"},
+            {"jsonrpc": "2.0", "method": 1},
+            {"jsonrpc": "2.0", "method": ""},
+        ):
+            with self.subTest(request=request):
+                response = service.handle_jsonrpc(request, protocol_version="2025-03-26")
+                self.assertIsNotNone(response)
+                self.assertEqual(response["error"]["code"], -32600)
+                self.assertIsNone(response["id"])
+
+        for method in ("notifications/initialized", "unknown/notification", "tools/call"):
+            with self.subTest(method=method):
+                self.assertIsNone(service.handle_jsonrpc(
+                    {"jsonrpc": "2.0", "method": method}, protocol_version="2025-03-26",
+                ))
+
     def test_http_notification_returns_empty_202(self):
         from weex_mcp.http_app import handle_mcp_post
 

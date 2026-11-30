@@ -117,15 +117,18 @@ must provide the configured Bearer token. External exposure requires TLS,
 firewall or network policy, request-body log suppression, monitoring, and
 appropriate gateway traffic controls.
 
-For explicit configuration, copy `.env.example` to `.env` and run:
+For explicit configuration, copy `.env.example` to `.env`, set the service
+secrets, and run:
 
 ```bash
-docker compose up -d --build --wait
+mkdir -p logs
+WEEX_MCP_CONTAINER_UID="$(id -u)" WEEX_MCP_CONTAINER_GID="$(id -g)" \
+  docker compose up -d --build --wait
 ```
 
-Fill both required service secret values first. They are intentionally empty
-in `.env.example`, so an unchanged example fails closed instead of starting
-with shared placeholder credentials.
+Both required service secrets are intentionally empty in the example. If you
+run as another non-root UID/GID, grant that identity write access to the host
+audit path. Compose checks it with the same identity before reporting readiness.
 
 To target an approved staging environment, set both upstream origins in the
 deployment environment or env file. They apply together to Market, Account,
@@ -156,13 +159,14 @@ eras:
 - per-request Broker OAuth values for the two Broker tools. The service does
   not bind or persist merchant clients, state, tokens, or generated API keys.
 
-When Trade is enabled, every valid preview and confirm performs a signed
-read-only permission probe before an approval token can be issued or a write
-request can run. Local required-field, market, and action validation happens
-before this probe. Spot probes `GET /api/v3/account`; futures live/demo probe
-`GET /capi/v3/account/accountConfig`. The response must authenticate and contain
-the boolean `canTrade=true`. This adds one private GET to preview and one to
-confirm; readiness never performs this probe.
+When Trade is enabled, credential references require a trusted resolver that
+attests `TRADE`. Plaintext credentials cannot prove their upstream API-key
+permission through a non-writing endpoint, so preview records that permission
+as unverified and the confirm write endpoint performs the authoritative check.
+There is no generic account `canTrade` permission probe. State-dependent tools
+such as leverage, close positions, position margin, and auto-append margin still
+need the corresponding `accountDetails`/USER_DATA access for their pre-write
+reads. Readiness never performs user credential calls.
 
 Legacy requests do not require or receive 2026-only `resultType`, `cacheScope`,
 or `ttlMs` fields. A modern request missing `MCP-Protocol-Version` fails with
@@ -214,7 +218,7 @@ but is not an unbounded workload queue.
 Only public, idempotent Market GET transport failures (`TimeoutError` and
 non-HTTP URL transport errors) receive bounded exponential-backoff retries.
 HTTP responses, WEEX business errors, invalid JSON, malformed response shapes,
-Account calls, Broker token/API-key calls, Trade permission probes, and all
+Account calls, Broker token/API-key calls, state-dependent Trade reads, and all
 private/write calls are never automatically retried by the MCP. In particular,
 an unknown Trade write result must be reconciled by client order ID before any
 new write is considered. An unknown Broker `create-api` result must not be

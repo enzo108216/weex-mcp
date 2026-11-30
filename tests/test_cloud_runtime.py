@@ -229,6 +229,18 @@ class CloudRuntimeTests(unittest.TestCase):
                         require_cloud=True,
                     )
 
+    def test_settings_origins_reject_empty_query_and_fragment_delimiters(self):
+        from weex_mcp.settings import Settings, SettingsError
+
+        for delimiter in ("?", "#"):
+            for field, value in (
+                ("spot_base_url", "https://api-spot.weex.com" + delimiter),
+                ("futures_base_url", "https://api-contract.weex.com/" + delimiter),
+                ("allowed_origins", ("https://mcp.example.com" + delimiter,)),
+            ):
+                with self.subTest(field=field, delimiter=delimiter), self.assertRaises(SettingsError):
+                    Settings(**{field: value})
+
     def test_default_service_wires_deployment_upstreams_to_all_rest_adapters(self):
         from weex_mcp.service import build_default_service
         from weex_mcp.settings import Settings
@@ -401,7 +413,9 @@ class CloudRuntimeTests(unittest.TestCase):
 
         self.assertIn("WEEX_AUDIT_LOG_FILE", compose)
         self.assertIn("/var/log/weex-mcp/weex_mcp_audit.log", compose)
-        self.assertIn("./logs:/var/log/weex-mcp", compose)
+        self.assertIn("source: ./logs", compose)
+        self.assertIn("target: /var/log/weex-mcp", compose)
+        self.assertIn("create_host_path: false", compose)
         self.assertIn("WEEX_MCP_CONTAINER_UID", compose)
         self.assertIn("mkdir -p \"$PROJECT_ROOT/logs\"", startup)
         self.assertIn("WEEX_AUDIT_LOG_FILE=/var/log/weex-mcp/weex_mcp_audit.log", startup)
