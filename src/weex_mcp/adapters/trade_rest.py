@@ -27,7 +27,7 @@ from ..trade_execution import (
     canonical_object_digest,
     canonical_payload_hash,
 )
-from .market import MarketPriceAdapter, WeexMarketRestAdapter
+from .market import FUTURES_DEMO_BASE_URL, MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
 from .trade_guard import TradeMutationError, _aggregate_item_class, mutation_outcome
 
@@ -134,7 +134,9 @@ class WeexTradeRestAdapter:
         context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         self._credential_for_request(credential, context)
-        binding = build_trade_request_binding("order", arguments)
+        binding = build_trade_request_binding(
+            "order", arguments, futures_base_url=self.futures_base_url,
+        )
         market = str(binding["market"])
         trading_mode = str(binding["trading_mode"])
         body = dict(binding["body"])
@@ -142,6 +144,7 @@ class WeexTradeRestAdapter:
             arguments.get("symbol"),
             market=market,
             trading_mode=trading_mode,
+            futures_base_url=self.futures_base_url,
         )
         symbol_rule = _find_symbol_rule(
             self.market_adapter.get_exchange_info(market=market, symbol=catalog_symbol),
@@ -173,7 +176,10 @@ class WeexTradeRestAdapter:
         try:
             if execution.summary.get("action") not in (None, "order"):
                 raise ValueError("Execution action is not an order.")
-            _validate_execution_order(execution.market, execution.trading_mode, endpoint, body)
+            _validate_execution_order(
+                execution.market, execution.trading_mode, endpoint, body,
+                futures_base_url=self.futures_base_url,
+            )
             credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
@@ -980,9 +986,13 @@ class WeexTradeRestAdapter:
     ) -> ResolvedWeexCredential:
         """Authenticate the request key through a read-only endpoint before preview."""
 
+        market, trading_mode = _normalize_market_mode(arguments)
+        if market == "futures" and self.futures_base_url == FUTURES_DEMO_BASE_URL and (
+            trading_mode != "demo" or action != "order"
+        ):
+            raise ValueError("The official Futures simulation origin only supports demo single-order placement here.")
         if action in {"order", "batch_order", "conditional_order"}:
             return credential
-        market, _ = _normalize_market_mode(arguments)
         path = SPOT_ACCOUNT_CONFIG_PATH if market == "spot" else FUTURES_ACCOUNT_CONFIG_PATH
         payload = self._request(
             market=market,
@@ -1724,6 +1734,7 @@ def _rule_version(
         symbol,
         market=market,
         trading_mode=trading_mode,
+        futures_base_url=adapter.futures_base_url,
     )
     rule = _find_symbol_rule(
         adapter.market_adapter.get_exchange_info(
@@ -2309,8 +2320,19 @@ def _validate_leverage_rule(leverage_value: str, rule: dict[str, Any]) -> None:
         raise ValueError(f"leverage must be between {minimum_raw} and {maximum_raw} for this symbol.")
 
 
-def _build_order_body(arguments: dict[str, Any], *, market: str, trading_mode: str) -> dict[str, Any]:
-    symbol = _normalize_demo_symbol(str(arguments.get("symbol") or "")) if market == "futures" and trading_mode == "demo" else _normalize_symbol(arguments.get("symbol"))
+def _build_order_body(
+    arguments: dict[str, Any],
+    *,
+    market: str,
+    trading_mode: str,
+    futures_base_url: str = FUTURES_BASE_URL,
+) -> dict[str, Any]:
+    path = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
+    symbol = (
+        _normalize_demo_symbol(str(arguments.get("symbol") or ""))
+        if path == FUTURES_DEMO_ORDER_PATH
+        else _normalize_symbol(arguments.get("symbol"))
+    )
     side = _normalize_enum(arguments.get("side"), {"BUY", "SELL"}, "side")
     order_type = _normalize_enum(arguments.get("order_type"), {"MARKET", "LIMIT"}, "order_type")
     body: dict[str, Any] = {"symbol": symbol, "side": side, "type": order_type, "quantity": _positive_decimal(arguments.get("quantity"), "quantity"), "newClientOrderId": _normalize_client_order_id(arguments.get("client_order_id"))}
@@ -2346,19 +2368,24 @@ def build_trade_request_binding(
     arguments: dict[str, Any],
     *,
     current_leverages: dict[str, str] | None = None,
+    futures_base_url: str = FUTURES_BASE_URL,
 ) -> dict[str, Any]:
     """Build one credential-free Trade wire binding without live facts or I/O."""
 
     market, trading_mode = _normalize_market_mode(arguments)
+    if market == "futures" and futures_base_url == FUTURES_DEMO_BASE_URL and action != "order":
+        raise ValueError("The official Futures simulation origin only supports demo single-order placement here.")
     query: dict[str, Any] = {}
     body: dict[str, Any] = {}
 
     if action == "order":
         if market == "spot" and trading_mode == "demo":
             raise ValueError("Spot demo orders are not supported by the WEEX API catalog.")
-        body = _build_order_body(arguments, market=market, trading_mode=trading_mode)
+        body = _build_order_body(
+            arguments, market=market, trading_mode=trading_mode, futures_base_url=futures_base_url,
+        )
         method = "POST"
-        path = _order_path(market=market, trading_mode=trading_mode)
+        path = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
     elif action == "cancel_order":
         if trading_mode != "live":
             raise ValueError("WEEX cancel endpoints only support live trading_mode.")
@@ -2656,8 +2683,15 @@ def build_trade_request_binding(
     }
 
 
-def _validate_execution_order(market: str, trading_mode: str, endpoint: str, body: dict[str, Any]) -> None:
-    expected = _order_path(market=market, trading_mode=trading_mode)
+def _validate_execution_order(
+    market: str,
+    trading_mode: str,
+    endpoint: str,
+    body: dict[str, Any],
+    *,
+    futures_base_url: str = FUTURES_BASE_URL,
+) -> None:
+    expected = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
     if endpoint != expected:
         raise ValueError("Preview endpoint is not a supported order endpoint.")
     _build_order_body(
@@ -2679,6 +2713,7 @@ def _validate_execution_order(market: str, trading_mode: str, endpoint: str, bod
         },
         market=market,
         trading_mode=trading_mode,
+        futures_base_url=futures_base_url,
     )
 
 
@@ -2694,9 +2729,15 @@ def _normalize_market_mode(arguments: dict[str, Any]) -> tuple[str, str]:
     return market, mode
 
 
-def _order_path(*, market: str, trading_mode: str) -> str:
+def _order_path(
+    *, market: str, trading_mode: str, futures_base_url: str = FUTURES_BASE_URL,
+) -> str:
     if market == "spot":
         return SPOT_ORDER_PATH
+    if futures_base_url == FUTURES_DEMO_BASE_URL:
+        if trading_mode != "demo":
+            raise ValueError("The official Futures simulation origin requires demo trading_mode.")
+        return FUTURES_ORDER_PATH
     return FUTURES_DEMO_ORDER_PATH if trading_mode == "demo" else FUTURES_ORDER_PATH
 
 
@@ -2707,9 +2748,16 @@ def _normalize_symbol(value: Any) -> str:
     return normalized
 
 
-def _normalize_catalog_symbol(value: Any, *, market: str, trading_mode: str) -> str:
+def _normalize_catalog_symbol(
+    value: Any,
+    *,
+    market: str,
+    trading_mode: str,
+    futures_base_url: str = FUTURES_BASE_URL,
+) -> str:
     normalized = _normalize_symbol(value)
-    if market == "futures" and trading_mode == "demo" and normalized.endswith("SUSDT") and len(normalized) > 5:
+    path = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
+    if path == FUTURES_DEMO_ORDER_PATH and normalized.endswith("SUSDT") and len(normalized) > 5:
         return f"{normalized[:-5]}USDT"
     return normalized
 

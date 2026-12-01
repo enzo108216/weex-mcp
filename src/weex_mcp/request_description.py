@@ -353,7 +353,9 @@ def _describe_trade(
         key: value for key, value in arguments.items() if key != "credential"
     }
     try:
-        binding = build_trade_request_binding(action, clean_arguments)
+        binding = build_trade_request_binding(
+            action, clean_arguments, futures_base_url=settings.futures_base_url
+        )
     except TradeRequestBindingRequiresLiveState as exc:
         raise RequestDescriptionError(
             "description_requires_live_state",

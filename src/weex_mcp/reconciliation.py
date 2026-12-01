@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .adapters.account import AccountAdapter, _normalize_demo_symbol_for_display
+from .adapters.market import FUTURES_DEMO_BASE_URL
 from .invocation_context import AuthenticatedInvocationContext
 from .tools.account import (
     get_conditional_orders,
@@ -762,6 +763,13 @@ def _manual_template(
     }
 
 
+def _uses_legacy_demo_route(prepared: PreparedMutation, account_adapter: AccountAdapter) -> bool:
+    return (
+        prepared.trading_mode == "demo"
+        and getattr(account_adapter, "futures_base_url", None) != FUTURES_DEMO_BASE_URL
+    )
+
+
 def _query_evidence(
     *,
     prepared: PreparedMutation,
@@ -778,8 +786,8 @@ def _query_evidence(
         account_adapter=account_adapter,
     )
     identity = query["identity"]
-    demo = prepared.trading_mode == "demo"
-    matches = [item for item in items if _identity_matches(item, identity, demo=demo)]
+    legacy_demo = _uses_legacy_demo_route(prepared, account_adapter)
+    matches = [item for item in items if _identity_matches(item, identity, demo=legacy_demo)]
     observation: dict[str, Any] | None = None
     matched = False
     error_code = read_error
@@ -799,7 +807,7 @@ def _query_evidence(
             if observation is None:
                 error_code = "invalid_response"
             else:
-                matched = _state_matches(query["expected"], observation, demo=demo)
+                matched = _state_matches(query["expected"], observation, demo=legacy_demo)
                 status = observation.get("status")
                 if status in _NEGATIVE_ACCEPTANCE_STATUSES or (
                     status is None and prepared.tool_name in _ORDER_ACTIONS_REQUIRING_STATUS
@@ -946,8 +954,8 @@ def _read_orders(
     complete = True
     error: str | None = None
     for status in statuses:
-        # Live history returns a bare list and caps requested limits at 100.
-        limit = 1000 if prepared.trading_mode == "demo" else 100
+        # Standard futures history caps requested limits at 100, including the official simulation origin.
+        limit = 1000 if _uses_legacy_demo_route(prepared, account_adapter) else 100
         response = get_orders(
             {
                 "market": prepared.market,

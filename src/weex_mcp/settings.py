@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from . import __version__
-from .adapters.market import FUTURES_BASE_URL, SPOT_BASE_URL
+from .adapters.market import FUTURES_BASE_URL, FUTURES_DEMO_BASE_URL, SPOT_BASE_URL
 
 
 class SettingsError(ValueError):
@@ -73,16 +73,14 @@ class Settings:
             "allowed_origins",
             _normalize_allowed_origins(self.allowed_origins, "allowed_origins"),
         )
-        object.__setattr__(
-            self,
-            "spot_base_url",
-            _normalize_https_origin(self.spot_base_url, "WEEX_SPOT_BASE_URL"),
-        )
-        object.__setattr__(
-            self,
-            "futures_base_url",
-            _normalize_https_origin(self.futures_base_url, "WEEX_FUTURES_BASE_URL"),
-        )
+        spot_origin = _normalize_https_origin(self.spot_base_url, "WEEX_SPOT_BASE_URL")
+        if _uses_futures_demo_host(spot_origin):
+            raise SettingsError("The futures simulation origin cannot be used as WEEX_SPOT_BASE_URL.")
+        object.__setattr__(self, "spot_base_url", spot_origin)
+        futures_origin = _normalize_https_origin(self.futures_base_url, "WEEX_FUTURES_BASE_URL")
+        if _uses_futures_demo_host(futures_origin) and futures_origin != FUTURES_DEMO_BASE_URL:
+            raise SettingsError(f"Use the canonical futures simulation origin {FUTURES_DEMO_BASE_URL}.")
+        object.__setattr__(self, "futures_base_url", futures_origin)
         if not isinstance(self.audit_log_file, str):
             raise SettingsError("audit_log_file must be a string.")
         object.__setattr__(self, "audit_log_file", self.audit_log_file.strip())
@@ -247,6 +245,17 @@ def _parse_non_negative_float(source: Mapping[str, str], name: str, default: flo
     if not math.isfinite(value) or value < 0:
         raise SettingsError(f"{name} must be a non-negative finite number.")
     return value
+
+
+def _uses_futures_demo_host(origin: str) -> bool:
+    hostname = urlsplit(origin).hostname
+    if hostname is None:
+        return False
+    try:
+        canonical = hostname.encode("idna").decode("ascii").rstrip(".")
+    except UnicodeError:
+        return False
+    return canonical == urlsplit(FUTURES_DEMO_BASE_URL).hostname
 
 
 def _normalize_https_origin(value: str, name: str) -> str:

@@ -31,12 +31,15 @@ class FakeMarketRulesAdapter:
 
 
 class FixedFuturesCatalogAdapter:
+    def __init__(self, symbol="BTCUSDT"):
+        self.symbol = symbol
+
     def get_exchange_info(self, *, market, symbol=None):
         return {
             "market": market,
             "symbols": [
                 {
-                    "symbol": "BTCUSDT",
+                    "symbol": self.symbol,
                     "quantityPrecision": 3,
                     "pricePrecision": 1,
                     "minOrderSize": "0.001",
@@ -150,7 +153,7 @@ class TradeRestCompleteTests(unittest.TestCase):
             risk=preview_result["risk"],
         )
 
-    def _adapter(self, response, captured):
+    def _adapter(self, response, captured, **settings):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
 
         def transport(prepared, timeout):
@@ -170,11 +173,12 @@ class TradeRestCompleteTests(unittest.TestCase):
             captured.update(prepared)
             return json.dumps(response).encode()
 
+        settings.setdefault("market_adapter", FakeMarketRulesAdapter())
         return WeexTradeRestAdapter(
             secret_provider=FakeSecretProvider(),
-            market_adapter=FakeMarketRulesAdapter(),
             transport=transport,
             time_func=lambda: 1234.567,
+            **settings,
         )
 
     def test_spot_live_order_request(self):
@@ -217,6 +221,72 @@ class TradeRestCompleteTests(unittest.TestCase):
         self.assertEqual(captured["url"], "https://api-contract.weex.com/capi/v3/order")
         self.assertEqual(captured["body"]["positionSide"], "SHORT")
         self.assertEqual(captured["body"]["symbol"], "BTCUSDT")
+
+    def test_futures_demo_orders_follow_the_configured_origin_and_symbol_rules(self):
+        response = {"orderId": "2001", "clientOrderId": "mcp-client-id", "success": True}
+        cases = (
+            ("https://api-sim.weex.com", "BTCUSDT", "BTCUSDT", "BTCUSDT", "/capi/v3/order"),
+            ("https://api-sim.weex.com", "ENSUSDT", "ENSUSDT", "ENSUSDT", "/capi/v3/order"),
+            ("https://stg-api-contract.weex.tech", "BTCUSDT", "BTCUSDT", "BTCSUSDT", "/capi/v3/sim/order"),
+        )
+        for origin, symbol, catalog_symbol, wire_symbol, path in cases:
+            with self.subTest(origin=origin, symbol=symbol):
+                captured = {}
+                adapter = self._adapter(
+                    response, captured, futures_base_url=origin,
+                    market_adapter=FixedFuturesCatalogAdapter(catalog_symbol),
+                )
+                preview = adapter.preview_order(
+                    arguments={
+                        "market": "futures", "trading_mode": "demo", "symbol": symbol, "side": "BUY",
+                        "position_side": "LONG", "order_type": "LIMIT", "quantity": "0.001",
+                        "price": "100", "time_in_force": "FOK", "client_order_id": "mcp-client-id",
+                    },
+                    credential=self._credential(), context=self._context(),
+                )
+                self.assertEqual(preview["summary"]["trading_mode"], "demo")
+                self.assertEqual(preview["summary"]["endpoint"], path)
+                self.assertEqual(preview["summary"]["request_body"]["symbol"], wire_symbol)
+                self.assertFalse(captured)
+                result = adapter.confirm_order(
+                    execution=self._preview_record(preview, market="futures", trading_mode="demo"),
+                    credential=self._credential(), context=self._context(),
+                )
+                self.assertEqual(captured["method"], "POST")
+                self.assertEqual(captured["url"], origin + path)
+                self.assertEqual(captured["body"]["symbol"], wire_symbol)
+                self.assertEqual(captured["body"]["timeInForce"], "FOK")
+                self.assertTrue(result["success"])
+
+    def test_official_futures_demo_origin_rejects_live_orders_and_legacy_replay(self):
+        from weex_mcp.adapters.trade_guard import TradeMutationError
+
+        response = {"orderId": "2001", "clientOrderId": "mcp-client-id", "success": True}
+        arguments = {
+            "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
+            "position_side": "LONG", "order_type": "MARKET", "quantity": "0.001", "client_order_id": "mcp-client-id",
+        }
+        captured = {}
+        legacy = self._adapter(response, {})
+        official_demo = self._adapter(response, captured, futures_base_url="https://api-sim.weex.com")
+        with self.assertRaisesRegex(ValueError, "simulation origin"):
+            official_demo.preview_order(
+                arguments=arguments, credential=self._credential(), context=self._context(),
+            )
+        for mode in ("live", "demo"):
+            with self.subTest(mode=mode):
+                old_preview = legacy.preview_order(
+                    arguments={**arguments, "trading_mode": mode},
+                    credential=self._credential(), context=self._context(),
+                )
+                with self.assertRaises(TradeMutationError) as error:
+                    official_demo.confirm_order(
+                        execution=self._preview_record(old_preview, market="futures", trading_mode=mode),
+                        credential=self._credential(), context=self._context(),
+                    )
+                self.assertEqual(error.exception.outcome_class, "not_sent")
+                self.assertFalse(error.exception.write_attempted)
+        self.assertFalse(captured)
 
     def test_futures_order_confirm_requires_explicit_success_true(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError

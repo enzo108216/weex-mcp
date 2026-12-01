@@ -439,6 +439,148 @@ class AccountAdapterTests(unittest.TestCase):
         self.assertEqual(captured["query"], {"symbol": "BTCSUSDT", "limit": "20", "page": "0"})
         self.assertEqual(result["orders"], [{"symbol": "BTCUSDT", "orderId": "1", "status": "FILLED"}])
 
+    def test_official_demo_origin_uses_standard_account_routes_and_symbols(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        origin = "https://api-sim.weex.com"
+        position = {"symbol": "DOGSUSDT", "size": "1"}
+        order = {"symbol": "DOGSUSDT", "orderId": "1", "status": "FILLED"}
+        eth_order = {"symbol": "ETHUSDT", "orderId": "2", "status": "FILLED"}
+        cases = (
+            ("get_balance", {}, {"data": [{"marginCoin": "USDT", "availableBalance": "9"}]},
+             "/capi/v3/account/balance", {}, None),
+            ("get_positions", {"symbol": "DOGSUSDT"}, [position, {"symbol": "DOGUSDT", "size": "2"}],
+             "/capi/v3/account/position/allPosition", {}, ("positions", [position])),
+            ("get_orders", {"status": "history", "symbol": "DOGSUSDT"}, [order],
+             "/capi/v3/order/history", {"symbol": "DOGSUSDT"}, ("orders", [order])),
+            ("get_orders", {"status": "history", "symbol": "ETHUSDT"}, [eth_order],
+             "/capi/v3/order/history", {"symbol": "ETHUSDT"}, ("orders", [eth_order])),
+        )
+        for method, arguments, payload, path, query, resource in cases:
+            with self.subTest(method=method, arguments=arguments):
+                requests = []
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    futures_base_url=origin,
+                    transport=lambda prepared, _timeout, requests=requests, payload=payload: (
+                        requests.append(prepared) or json.dumps(payload).encode()
+                    ),
+                )
+                result = getattr(adapter, method)(
+                    market="futures", trading_mode="demo", context=authenticated_context(), **arguments,
+                )
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["method"], "GET")
+                self.assertEqual(requests[0]["url"].partition("?")[0], origin + path)
+                self.assertEqual(requests[0]["query"], query)
+                self.assertEqual(result["trading_mode"], "demo")
+                if resource is not None:
+                    key, expected = resource
+                    self.assertEqual(result[key], expected)
+
+    def test_official_demo_history_limits_the_page_before_resolving_credentials(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        resolutions = []
+        requests = []
+
+        class RecordingSecretProvider(FakeSecretProvider):
+            def resolve(self, *, invocation_context, required_capabilities):
+                resolutions.append(required_capabilities)
+                return super().resolve(
+                    invocation_context=invocation_context, required_capabilities=required_capabilities,
+                )
+
+        adapter = WeexAccountRestAdapter(
+            secret_provider=RecordingSecretProvider(),
+            futures_base_url="https://api-sim.weex.com",
+            transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
+        )
+        common = {"market": "futures", "trading_mode": "demo", "status": "history", "context": authenticated_context()}
+        adapter.get_orders(limit="100", **common)
+        with self.assertRaisesRegex(ValueError, "limit must be between 1 and 100"):
+            adapter.get_orders(limit="101", **common)
+        self.assertEqual(len(resolutions), 1)
+        self.assertEqual([request["query"] for request in requests], [{"limit": "100"}])
+
+    def test_official_demo_history_rejects_a_mixed_page_for_a_requested_symbol(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        requests = []
+        mixed_page = [
+            {"symbol": "DOGSUSDT", "orderId": "1", "status": "FILLED"},
+            {"symbol": "ETHUSDT", "orderId": "2", "status": "FILLED"},
+        ]
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            futures_base_url="https://api-sim.weex.com",
+            transport=lambda prepared, _timeout: requests.append(prepared) or json.dumps(mixed_page).encode(),
+        )
+        with self.assertRaises(WeexRestBusinessError) as caught:
+            adapter.get_orders(
+                market="futures", trading_mode="demo", status="history",
+                symbol="DOGSUSDT", limit="2", context=authenticated_context(),
+            )
+        self.assertEqual(caught.exception.code, "invalid_response")
+        self.assertEqual([request["query"] for request in requests], [{"symbol": "DOGSUSDT", "limit": "2"}])
+
+    def test_official_demo_origin_rejects_live_futures_before_credentials_or_transport(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        def unexpected(*args, **kwargs):
+            self.fail("A live futures request must not resolve credentials or reach the demo origin.")
+
+        provider = FakeSecretProvider()
+        provider.resolve = unexpected
+        adapter = WeexAccountRestAdapter(
+            secret_provider=provider,
+            futures_base_url="https://api-sim.weex.com",
+            transport=unexpected,
+        )
+        for method, arguments in (
+            ("get_balance", {}),
+            ("get_positions", {}),
+            ("get_position", {"symbol": "BTCUSDT"}),
+            ("get_orders", {"status": "history"}),
+            ("get_trades", {"symbol": "BTCUSDT"}),
+            ("get_bills", {}),
+            ("get_config", {}),
+            ("get_commission_rate", {"symbol": "BTCUSDT"}),
+            ("get_symbol_config", {}),
+            ("get_conditional_orders", {"status": "open"}),
+        ):
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "demo trading_mode"):
+                getattr(adapter, method)(
+                    market="futures", trading_mode="live", context=authenticated_context(), **arguments,
+                )
+
+    def test_custom_demo_origin_keeps_legacy_history_path_and_symbol(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            futures_base_url="https://staging.weex.tech",
+            transport=lambda prepared, timeout: requests.append(prepared) or b'[]',
+        )
+        adapter.get_orders(
+            market="futures", trading_mode="demo", status="history",
+            symbol="ETHUSDT", limit="1000", context=authenticated_context(),
+        )
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["url"], "https://staging.weex.tech/capi/v3/sim/order/history?symbol=ETHSUSDT&limit=1000")
+
     def test_spot_single_order_uses_orig_client_order_id_only(self):
         from tests.context_helpers import authenticated_context
 

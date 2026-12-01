@@ -997,6 +997,51 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result.evidence["error_code"], "identity_ambiguous")
         self.assertEqual(result.evidence["observation"]["symbol"], "BTCUSDT")
 
+    def test_official_demo_does_not_match_a_distinct_token_with_a_trailing_s(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        adapter = RecordingAccountAdapter(get_orders={
+            "orders": [{
+                "symbol": "ENUSDT", "clientOrderId": "client-1", "status": "NEW",
+                "orderId": "7", "side": "BUY", "positionSide": "LONG",
+                "type": "MARKET", "origQty": "1", "time": 11,
+            }]
+        })
+        adapter.futures_base_url = "https://api-sim.weex.com"
+        prepared = self._place_order(market="futures", trading_mode="demo", symbol="ENSUSDT")
+        result = self._service(adapter).reconcile_mutation(
+            prepared_mutation=prepared,
+            invocation_context=authenticated_context(),
+            now_ms=100,
+        )
+
+        self.assertEqual(result.status, "UNRESOLVED")
+        self.assertFalse(result.evidence["matched"])
+        self.assertEqual(result.evidence["error_code"], "state_mismatch")
+        self.assertEqual(result.evidence["observation"]["symbol"], "ENUSDT")
+
+    def test_official_demo_full_standard_history_page_is_incomplete(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        adapter = RecordingAccountAdapter(get_orders={
+            "orders": [{
+                "symbol": "ENSUSDT", "clientOrderId": client_id, "status": "NEW",
+                "orderId": str(index + 1), "side": "BUY", "positionSide": "LONG",
+                "type": "MARKET", "origQty": "1", "time": 11,
+            } for index, client_id in enumerate(["client-1", *(f"other-{i}" for i in range(99))])]
+        })
+        adapter.futures_base_url = "https://api-sim.weex.com"
+        result = self._service(adapter).reconcile_mutation(
+            prepared_mutation=self._place_order(market="futures", trading_mode="demo", symbol="ENSUSDT"),
+            invocation_context=authenticated_context(),
+            now_ms=100,
+        )
+        self.assertEqual(len(adapter.calls), 1)
+        self.assertEqual(str(adapter.calls[0][1]["limit"]), "100")
+        self.assertEqual(result.status, "UNRESOLVED")
+        self.assertFalse(result.evidence["search_complete"])
+        self.assertEqual(result.evidence["error_code"], "search_incomplete")
+
     def test_absence_pagination_uncertainty_and_read_error_are_unresolved(self) -> None:
         from tests.context_helpers import authenticated_context
 

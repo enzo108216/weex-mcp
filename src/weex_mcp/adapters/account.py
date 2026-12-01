@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..invocation_context import AuthenticatedInvocationContext
 from ..secret_provider import SecretProvider, resolve_bound_credential
+from .market import FUTURES_DEMO_BASE_URL
 from .rest_errors import (
     WeexHttpResponse,
     WeexRestBusinessError,
@@ -225,6 +226,10 @@ class WeexAccountRestAdapter:
         self.transport = transport or _default_transport
         self.time_func = time_func or time.time
 
+    @property
+    def _uses_official_demo_origin(self) -> bool:
+        return self.futures_base_url == FUTURES_DEMO_BASE_URL
+
     def get_balance(
         self,
         *,
@@ -240,9 +245,14 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_balance",
         )
-        path = _balance_path(market=normalized_market, trading_mode=normalized_mode)
+        path = _balance_path(
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            official_demo_origin=self._uses_official_demo_origin,
+        )
         payload = self._signed_request(
             market=normalized_market,
             method="GET",
@@ -268,16 +278,22 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_positions",
         )
-        path = FUTURES_SIM_POSITIONS_PATH if normalized_mode == "demo" else FUTURES_POSITIONS_PATH
-        normalized_symbol = _normalize_account_symbol(symbol, trading_mode=normalized_mode) if symbol else None
+        official_demo_origin = self._uses_official_demo_origin
+        path = FUTURES_SIM_POSITIONS_PATH if normalized_mode == "demo" and not official_demo_origin else FUTURES_POSITIONS_PATH
+        normalized_symbol = (
+            _normalize_account_symbol(symbol, trading_mode=normalized_mode, official_demo_origin=official_demo_origin)
+            if symbol else None
+        )
         payload = self._signed_request(market=normalized_market, method="GET", path=path, query={}, body={}, credential=credential)
         result = _normalize_private_resource(
             market=normalized_market,
             trading_mode=normalized_mode,
             resource="positions",
             payload=payload,
+            official_demo_origin=official_demo_origin,
         )
         if normalized_symbol and isinstance(result["positions"], list):
             result["positions"] = [
@@ -301,6 +317,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_position",
         )
         payload = self._signed_request(
@@ -345,19 +362,36 @@ class WeexAccountRestAdapter:
         normalized_status = str(status).strip().lower()
         if normalized_status not in {"open", "history", "single"}:
             raise ValueError("status must be one of open, history, single.")
+        official_demo_origin = self._uses_official_demo_origin
+        official_demo_history = (
+            official_demo_origin and normalized_market == "futures"
+            and normalized_mode == "demo" and normalized_status == "history"
+        )
         _validate_order_filters(market=normalized_market, status=normalized_status, filters=filters)
-        _validate_order_numeric_filters(market=normalized_market, status=normalized_status, filters=filters)
+        _validate_order_numeric_filters(
+            market=normalized_market,
+            status=normalized_status,
+            filters=filters,
+            official_demo_history=official_demo_history,
+        )
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_orders",
         )
-        path = _orders_path(market=normalized_market, trading_mode=normalized_mode, status=normalized_status)
+        path = _orders_path(
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            status=normalized_status,
+            official_demo_origin=official_demo_origin,
+        )
         query = _build_orders_query(
             market=normalized_market,
             trading_mode=normalized_mode,
             status=normalized_status,
             filters=dict(filters),
+            official_demo_origin=official_demo_origin,
         )
         payload = self._signed_request(market=normalized_market, method="GET", path=path, query=query, body={}, credential=credential)
         result = _normalize_private_resource(
@@ -366,6 +400,7 @@ class WeexAccountRestAdapter:
             resource="orders",
             payload=payload,
             extra={"status": normalized_status},
+            official_demo_origin=official_demo_origin,
         )
         if normalized_status == "single":
             _require_single_order_identity(
@@ -380,12 +415,28 @@ class WeexAccountRestAdapter:
             and filters.get("symbol")
             and isinstance(result["orders"], list)
         ):
-            requested_symbol = _normalize_demo_symbol_for_display(str(filters["symbol"]))
-            result["orders"] = [
-                item
-                for item in result["orders"]
-                if isinstance(item, dict) and str(item.get("symbol") or "").upper() == requested_symbol
-            ]
+            requested_symbol = _normalize_account_symbol(
+                str(filters["symbol"]),
+                trading_mode=normalized_mode,
+                official_demo_origin=official_demo_origin,
+            )
+            if official_demo_history:
+                # Filtering out rows would turn a full page into a false end of history.
+                if any(
+                    _normalize_upstream_symbol(item.get("symbol"), payload=payload) != requested_symbol
+                    for item in result["orders"]
+                ):
+                    raise WeexRestBusinessError(
+                        code="invalid_response",
+                        message="WEEX futures demo order history did not match the requested symbol.",
+                        payload=payload,
+                    )
+            else:
+                result["orders"] = [
+                    item
+                    for item in result["orders"]
+                    if isinstance(item, dict) and str(item.get("symbol") or "").upper() == requested_symbol
+                ]
         return result
 
     def get_trades(
@@ -412,6 +463,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_trades",
         )
         path = SPOT_MY_TRADES_PATH if normalized_market == "spot" else FUTURES_USER_TRADES_PATH
@@ -435,6 +487,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_bills",
         )
         bill_type = str(filters.pop("bill_type", "") or ("account" if normalized_market == "spot" else "income")).strip().lower()
@@ -464,6 +517,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_config",
         )
         path = SPOT_BALANCE_PATH if normalized_market == "spot" else FUTURES_ACCOUNT_CONFIG_PATH
@@ -500,6 +554,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_commission_rate",
         )
         payload = self._signed_request(
@@ -537,6 +592,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_symbol_config",
         )
         query: dict[str, Any] = {}
@@ -604,6 +660,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_conditional_orders",
         )
         path = FUTURES_OPEN_ALGO_ORDERS_PATH if normalized_status == "open" else FUTURES_ALL_ALGO_ORDERS_PATH
@@ -662,6 +719,7 @@ class WeexAccountRestAdapter:
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
+            trading_mode=normalized_mode,
             action="get_transfer_records",
         )
         payload = self._signed_request(
@@ -685,8 +743,11 @@ class WeexAccountRestAdapter:
         *,
         context: AuthenticatedInvocationContext,
         market: str,
+        trading_mode: str,
         action: str,
     ) -> Any:
+        if market == "futures" and trading_mode == "live" and self._uses_official_demo_origin:
+            raise ValueError("The official futures demo origin only supports demo trading_mode.")
         return resolve_bound_credential(
             self.secret_provider,
             invocation_context=context,
@@ -809,21 +870,21 @@ def _reject_spot_demo(market: str, trading_mode: str) -> None:
         raise ValueError("Spot account queries only support live trading_mode.")
 
 
-def _balance_path(*, market: str, trading_mode: str) -> str:
+def _balance_path(*, market: str, trading_mode: str, official_demo_origin: bool = False) -> str:
     if market == "spot":
         return SPOT_BALANCE_PATH
-    if trading_mode == "demo":
+    if trading_mode == "demo" and not official_demo_origin:
         return FUTURES_SIM_BALANCE_PATH
     return FUTURES_BALANCE_PATH
 
 
-def _orders_path(*, market: str, trading_mode: str, status: str) -> str:
+def _orders_path(*, market: str, trading_mode: str, status: str, official_demo_origin: bool = False) -> str:
     if market == "spot":
         return {"open": SPOT_OPEN_ORDERS_PATH, "history": SPOT_ALL_ORDERS_PATH, "single": SPOT_ORDER_PATH}[status]
     if trading_mode == "demo":
         if status != "history":
             raise ValueError("Demo futures order query only supports status=history.")
-        return FUTURES_SIM_ORDER_HISTORY_PATH
+        return FUTURES_ORDER_HISTORY_PATH if official_demo_origin else FUTURES_SIM_ORDER_HISTORY_PATH
     return {"open": FUTURES_OPEN_ORDERS_PATH, "history": FUTURES_ORDER_HISTORY_PATH, "single": FUTURES_ORDER_PATH}[status]
 
 
@@ -921,6 +982,7 @@ def _normalize_private_resource(
     resource: str,
     payload: Any,
     extra: dict[str, Any] | None = None,
+    official_demo_origin: bool = False,
 ) -> dict[str, Any]:
     raw = raw_rest_payload(payload)
     data = raw.get("data") if isinstance(raw, dict) and "data" in raw else raw
@@ -943,7 +1005,8 @@ def _normalize_private_resource(
         _require_object_items(items, resource=resource, payload=payload)
     elif resource == "bills" and isinstance(items, dict):
         _require_object_items(items.get("items"), resource="bills", payload=payload)
-    items = _normalize_demo_resource_symbols(items, resource=resource, trading_mode=trading_mode)
+    if not official_demo_origin:
+        items = _normalize_demo_resource_symbols(items, resource=resource, trading_mode=trading_mode)
     result = {
         "market": market,
         "trading_mode": trading_mode,
@@ -1009,10 +1072,10 @@ def _normalize_demo_symbol_for_request(symbol: str) -> str:
     return normalized
 
 
-def _normalize_account_symbol(symbol: str, *, trading_mode: str) -> str:
+def _normalize_account_symbol(symbol: str, *, trading_mode: str, official_demo_origin: bool = False) -> str:
     normalized = _normalize_symbol(symbol)
     assert normalized is not None
-    if trading_mode == "demo":
+    if trading_mode == "demo" and not official_demo_origin:
         return _normalize_demo_symbol_for_display(normalized)
     return normalized
 
@@ -1058,7 +1121,9 @@ def _filter_query(filters: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _build_orders_query(*, market: str, trading_mode: str, status: str, filters: dict[str, Any]) -> dict[str, Any]:
+def _build_orders_query(
+    *, market: str, trading_mode: str, status: str, filters: dict[str, Any], official_demo_origin: bool = False,
+) -> dict[str, Any]:
     if status == "single":
         query: dict[str, Any] = {}
         _put_if_present(query, "orderId", filters.get("order_id"))
@@ -1084,7 +1149,7 @@ def _build_orders_query(*, market: str, trading_mode: str, status: str, filters:
     if status == "history":
         query = {}
         symbol = filters.get("symbol")
-        if symbol and market == "futures" and trading_mode == "demo":
+        if symbol and market == "futures" and trading_mode == "demo" and not official_demo_origin:
             symbol = _normalize_demo_symbol_for_request(str(symbol))
         elif symbol:
             symbol = _normalize_symbol(str(symbol))
@@ -1145,14 +1210,16 @@ def _validate_bill_filters(*, market: str, bill_type: str, filters: dict[str, An
     _reject_unsupported_filters(filters=filters, supported=supported, resource="bill")
 
 
-def _validate_order_numeric_filters(*, market: str, status: str, filters: dict[str, Any]) -> None:
+def _validate_order_numeric_filters(
+    *, market: str, status: str, filters: dict[str, Any], official_demo_history: bool = False,
+) -> None:
     _validate_catalog_integer(filters.get("order_id"), field="order_id", minimum=1, maximum=9_223_372_036_854_775_807)
     _validate_time_range(
         filters,
         maximum_span_ms=_FUTURES_ORDER_HISTORY_MAX_RANGE_MS if market == "futures" and status == "history" else None,
     )
     if filters.get("limit") not in (None, ""):
-        maximum = 100 if market == "futures" and status == "open" else 1000
+        maximum = 100 if market == "futures" and (status == "open" or official_demo_history) else 1000
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
     if filters.get("page") not in (None, ""):
         minimum = 1 if market == "spot" else 0

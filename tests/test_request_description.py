@@ -88,6 +88,50 @@ class RequestDescriptionTests(unittest.TestCase):
         self.assertEqual(trade["headers"]["User-Agent"], "weex-mcp/0.1 trade")
         self.assertEqual(trade["headers"]["ACCESS-SIGN"], "***")
 
+    def test_official_demo_describes_standard_routes_without_signing_or_transport(self):
+        from weex_mcp.local import RequestDescriptionError, describe_request
+        from weex_mcp.settings import Settings
+
+        settings = Settings(trade_enabled=True, futures_base_url="https://api-sim.weex.com")
+        with (
+            patch("weex_mcp.adapters.account._sign", side_effect=AssertionError("must not sign")),
+            patch("weex_mcp.adapters.trade_rest._prepare_signed_request",
+                  side_effect=AssertionError("must not sign")),
+        ):
+            mode = {"market": "futures", "trading_mode": "demo"}
+            balance = describe_request(settings=settings, name="account_get_balance", arguments=mode)
+            positions = describe_request(settings=settings, name="account_get_positions", arguments=mode)
+            history = describe_request(settings=settings, name="account_get_orders", arguments={
+                **mode, "status": "history", "symbol": "ENSUSDT",
+            })
+            arguments = {
+                **mode, "symbol": "ENSUSDT", "side": "BUY", "position_side": "LONG",
+                "order_type": "MARKET", "quantity": "1", "client_order_id": "demo-native",
+            }
+            order = describe_request(settings=settings, name="trade_place_order", arguments=arguments)
+            with self.assertRaises(RequestDescriptionError):
+                describe_request(settings=settings, name="trade_place_order", arguments={
+                    **arguments, "trading_mode": "live",
+                })
+
+        self.assertEqual(urlsplit(balance["url"]).path, "/capi/v3/account/balance")
+        self.assertEqual(urlsplit(positions["url"]).path, "/capi/v3/account/position/allPosition")
+        self.assertEqual(urlsplit(history["url"]).path, "/capi/v3/order/history")
+        self.assertEqual(history["query"]["symbol"], "ENSUSDT")
+        self.assertEqual(order["url"], "https://api-sim.weex.com/capi/v3/order")
+        self.assertEqual(order["body"]["symbol"], "ENSUSDT")
+        self.assertEqual(order["headers"]["ACCESS-SIGN"], "***")
+
+    def test_official_demo_rejects_noncanonical_origin_spellings(self):
+        from weex_mcp.settings import Settings, SettingsError
+
+        for value in ("https://API-SIM.WEEX.COM", "https://api-sim.weex.com:443",
+                      "https://api-sim.weex.com.", "https://api-sim.weex。com"):
+            with self.subTest(value=value), self.assertRaisesRegex(SettingsError, "canonical"):
+                Settings(futures_base_url=value)
+        with self.assertRaisesRegex(SettingsError, "WEEX_SPOT_BASE_URL"):
+            Settings(spot_base_url="https://api-sim.weex.com")
+
     def test_spot_post_only_uses_the_limit_order_wire_value_for_single_and_batch(self):
         from weex_mcp.local import describe_request
 
