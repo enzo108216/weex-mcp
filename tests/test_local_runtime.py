@@ -34,6 +34,19 @@ class LocalRuntimeTests(unittest.TestCase):
         broker_adapter.assert_not_called()
         return service
 
+    def test_local_service_starts_with_an_explicit_default_https_port(self):
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
+        from weex_mcp.settings import Settings
+
+        for host in ("api-spot.weex.com", "stg-openapi.weex.tech"):
+            with self.subTest(host=host):
+                local = self._local_module()
+                service = local.build_local_user_service(
+                    settings=Settings(spot_base_url=f"https://{host}:443"),
+                    secret_provider=UnconfiguredSecretProvider(),
+                )
+                self.assertEqual(service.partner_adapter.base_url, f"https://{host}")
+
     def test_local_service_projects_catalog_credentials_and_discovery(self):
         service = self._build_service(trade_enabled=False)
 

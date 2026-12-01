@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
@@ -25,6 +25,9 @@ PARTNER_ENVIRONMENTS = frozenset({PARTNER_PRODUCTION_ENVIRONMENT, PARTNER_TEST_E
 PARTNER_TIMEOUT_SECONDS = 30.0
 
 _LONG_MAX = 9_223_372_036_854_775_807
+_INTEGER_MAX = 2_147_483_647
+_DAY_MS = 24 * 60 * 60 * 1000
+_MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
 _HOST_LABEL_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _SAFE_UPSTREAM_CODE_PATTERN = re.compile(r"(?:-?[0-9]{1,20}|upstream_rejected)\Z")
 _SAFE_RATE_BUCKET_PATTERN = re.compile(r"[A-Z0-9-]{1,32}\Z")
@@ -279,6 +282,11 @@ class WeexPartnerRestAdapter:
     ) -> dict[str, Any]:
         self._require_expected_environment(expected_environment)
         query = _common_query(uid, start_time, end_time, page, page_size)
+        _validate_affiliate_time_window(
+            query.get("startTime"),
+            query.get("endTime"),
+            now_ms=int(self.time_func() * 1000),
+        )
         return self._execute("affiliate_uids", query=query, body={}, credential_argument=credential_argument, context=context)
 
     def get_channel_user_trade_and_asset(
@@ -295,6 +303,11 @@ class WeexPartnerRestAdapter:
     ) -> dict[str, Any]:
         self._require_expected_environment(expected_environment)
         query = _common_query(uid, start_time, end_time, page, page_size)
+        _validate_affiliate_time_window(
+            query.get("startTime"),
+            query.get("endTime"),
+            now_ms=int(self.time_func() * 1000),
+        )
         return self._execute("channel_trade_asset", query=query, body={}, credential_argument=credential_argument, context=context)
 
     def get_affiliate_commission(
@@ -347,7 +360,7 @@ class WeexPartnerRestAdapter:
             product_type, field="product_type", allowed={"SPOT", "FUTURES"}
         )
         normalized_sub_uid = _optional_integer(sub_uid, field="sub_uid", minimum=1)
-        normalized_page = _optional_integer(page_num, field="page_num", minimum=1, maximum=None)
+        normalized_page = _optional_integer(page_num, field="page_num", minimum=1, maximum=_INTEGER_MAX)
         normalized_size = _optional_integer(page_size, field="page_size", minimum=1, maximum=100)
         if (start_time is None) != (end_time is None):
             raise ValueError("start_time and end_time must both be strings or both be null.")
@@ -360,15 +373,16 @@ class WeexPartnerRestAdapter:
             normalized_start: str | None = None
             normalized_end: str | None = None
         else:
-            normalized_start = _integer_string(start_time, field="start_time", minimum=0)
-            normalized_end = _integer_string(end_time, field="end_time", minimum=0)
-            assert normalized_end is not None
-            if int(normalized_start) > int(normalized_end):
-                raise ValueError("start_time must be less than or equal to end_time.")
+            normalized_start, normalized_end = _date_range(start_time, end_time)
+            _validate_sub_channel_date_window(
+                normalized_start,
+                normalized_end,
+                now_seconds=self.time_func(),
+            )
         body: dict[str, Any] = {}
         _put_if_present(body, "subUid", int(normalized_sub_uid) if normalized_sub_uid is not None else None)
-        body["startTime"] = int(normalized_start) if normalized_start is not None else None
-        body["endTime"] = int(normalized_end) if normalized_end is not None else None
+        body["startTime"] = normalized_start
+        body["endTime"] = normalized_end
         body["productType"] = normalized_product
         _put_if_present(body, "pageNum", int(normalized_page) if normalized_page is not None else None)
         _put_if_present(body, "pageSize", int(normalized_size) if normalized_size is not None else None)
@@ -610,14 +624,14 @@ def _classify_partner_origin(raw_url: str) -> tuple[str, str]:
         or "\\" in value
         or any(ord(character) < 33 or ord(character) == 127 for character in value)
         or parsed.scheme != "https"
-        or port is not None
+        or port not in (None, 443)
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path
         or parsed.query
         or parsed.fragment
         or not valid_labels
-        or value != canonical
+        or value not in (canonical, f"{canonical}:443")
     ):
         raise PartnerAdapterError("partner_origin_invalid", category="local_policy")
     if canonical == PARTNER_BASE_URL:
@@ -635,13 +649,11 @@ def _common_values(
     page_size: str | None,
 ) -> tuple[str | None, str | None, str | None, str | None, str | None]:
     normalized_uid = _optional_integer(uid, field="uid", minimum=1)
-    if (start_time is None) != (end_time is None):
-        raise ValueError("start_time and end_time must be provided together.")
     normalized_start = _optional_integer(start_time, field="start_time", minimum=0)
     normalized_end = _optional_integer(end_time, field="end_time", minimum=0)
     if normalized_start is not None and normalized_end is not None and int(normalized_start) > int(normalized_end):
         raise ValueError("start_time must be less than or equal to end_time.")
-    normalized_page = _optional_integer(page, field="page", minimum=1, maximum=None)
+    normalized_page = _optional_integer(page, field="page", minimum=1, maximum=_INTEGER_MAX)
     normalized_size = _optional_integer(page_size, field="page_size", minimum=1, maximum=100)
     return normalized_uid, normalized_start, normalized_end, normalized_page, normalized_size
 
@@ -658,6 +670,37 @@ def _common_query(
     for wire_name, value in zip(("uid", "startTime", "endTime", "page", "pageSize"), values, strict=True):
         _put_if_present(query, wire_name, value)
     return query
+
+
+def _validate_affiliate_time_window(
+    start_time: Any,
+    end_time: Any,
+    *,
+    now_ms: int,
+) -> None:
+    if start_time is None and end_time is None:
+        return
+    start = int(str(start_time)) if start_time is not None else None
+    end = int(str(end_time)) if end_time is not None else None
+    if start == 0 and end == 0:
+        return
+    if any(
+        value is not None and value < _MILLISECOND_TIMESTAMP_MIN
+        for value in (start, end)
+    ):
+        raise ValueError("Affiliate query times must be Unix millisecond timestamps or the 0/0 sentinel.")
+    if start is None:
+        assert end is not None
+        effective_start = end - 90 * _DAY_MS
+    else:
+        effective_start = start
+    effective_end = end if end is not None else now_ms
+    if effective_start < now_ms - 365 * _DAY_MS:
+        raise ValueError("Affiliate query start_time cannot be more than 365 days old.")
+    if effective_start > effective_end:
+        raise ValueError("start_time must be less than or equal to end_time.")
+    if effective_end - effective_start > 90 * _DAY_MS:
+        raise ValueError("Affiliate query time range cannot exceed 90 days.")
 
 
 def _integer_string(
@@ -722,6 +765,22 @@ def _date_range(start_time: Any, end_time: Any) -> tuple[str, str]:
     if start > end:
         raise ValueError("start_time must be less than or equal to end_time.")
     return start, end
+
+
+def _validate_sub_channel_date_window(
+    start_time: str,
+    end_time: str,
+    *,
+    now_seconds: float,
+) -> None:
+    start = date.fromisoformat(start_time)
+    end = date.fromisoformat(end_time)
+    if start >= end:
+        raise ValueError("start_time must be earlier than end_time.")
+    start_at_midnight = datetime.combine(start, datetime.min.time())
+    now = datetime.fromtimestamp(now_seconds)
+    if start_at_midnight < now - timedelta(days=90):
+        raise ValueError("start_time must be within 90 days of the current date.")
 
 
 def _date_string(value: Any, *, field: str) -> str:

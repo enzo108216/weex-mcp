@@ -151,6 +151,29 @@ class MarketAdapterTests(unittest.TestCase):
                     adapter.get_depth(market="spot", symbol="BTCUSDT")
                 self.assertEqual(ctx.exception.code, "invalid_response")
 
+    def test_futures_depth_normalizes_only_the_empty_upstream_dto(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        for raw in ({"lastUpdateId": 0, "bids": None, "asks": None}, {"lastUpdateId": 0}):
+            with self.subTest(raw=raw):
+                adapter = WeexMarketRestAdapter(transport=lambda url, timeout, payload=raw: json.dumps(payload).encode())
+                result = adapter.get_depth(market="futures", symbol="BTCUSDT")
+                self.assertEqual((result["bids"], result["asks"]), ([], []))
+                self.assertEqual(result["raw"], raw)
+
+        for market, raw in (
+            ("futures", {}),
+            ("futures", {"lastUpdateId": 23, "bids": None, "asks": None}),
+            ("futures", {"lastUpdateId": 0, "bids": None, "asks": []}),
+            ("spot", {"lastUpdateId": 0, "bids": None, "asks": None}),
+        ):
+            with self.subTest(market=market, raw=raw):
+                adapter = WeexMarketRestAdapter(transport=lambda url, timeout, payload=raw: json.dumps(payload).encode())
+                with self.assertRaises(WeexRestBusinessError) as ctx:
+                    adapter.get_depth(market=market, symbol="BTCUSDT")
+                self.assertEqual(ctx.exception.code, "invalid_response")
+
     def test_market_klines_reject_malformed_rows_and_accept_real_shape(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
         from weex_mcp.adapters.rest_errors import WeexRestBusinessError
@@ -192,7 +215,7 @@ class MarketAdapterTests(unittest.TestCase):
                     call()
         self.assertEqual(requests, [])
 
-    def test_kline_urls_only_include_fields_supported_by_each_market_catalog(self):
+    def test_kline_urls_and_explicit_rejection_of_unsupported_adapter_filters(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
 
         requested_urls = []
@@ -202,22 +225,17 @@ class MarketAdapterTests(unittest.TestCase):
             return b"[]"
 
         adapter = WeexMarketRestAdapter(transport=fake_transport)
-        adapter.get_klines(
-            market="spot",
-            symbol="BTCUSDT",
-            interval="1m",
-            start_time="100",
-            end_time="200",
-            limit="10",
-        )
-        adapter.get_klines(
-            market="futures",
-            symbol="BTCUSDT",
-            interval="1m",
-            start_time="100",
-            end_time="200",
-            limit="10",
-        )
+        for market, filters in (
+            ("spot", {"limit": "10"}),
+            ("spot", {"start_time": "1786400000000"}),
+            ("futures", {"end_time": "1786400000000"}),
+        ):
+            with self.subTest(market=market, filters=filters):
+                with self.assertRaises(ValueError):
+                    adapter.get_klines(market=market, symbol="BTCUSDT", interval="1m", **filters)
+        self.assertEqual(requested_urls, [])
+        adapter.get_klines(market="spot", symbol="BTCUSDT", interval="1m")
+        adapter.get_klines(market="futures", symbol="BTCUSDT", interval="1m", limit="10")
 
         self.assertEqual(
             requested_urls[0],
@@ -358,24 +376,20 @@ class MarketAdapterTests(unittest.TestCase):
         result = adapter.get_exchange_info(
             market="spot",
             symbols=["btc/usdt", "ETHUSDT"],
-            symbol_status="TRADING",
         )
 
         self.assertEqual(
             requested_urls,
             [
                 "https://api-spot.weex.com/api/v3/exchangeInfo?"
-                "symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D&symbolStatus=TRADING"
+                "symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D"
             ],
         )
         self.assertIsNone(result["symbol"])
-        self.assertEqual(result["symbol_status"], "TRADING")
+        self.assertNotIn("symbol_status", result)
         self.assertEqual([item["symbol"] for item in result["symbols"]], ["BTCUSDT", "ETHUSDT"])
 
-        invalid_responses = (
-            b'{"symbols":[{"symbol":"BTCUSDT","status":"TRADING"}]}',
-            b'{"symbols":[{"symbol":"BTCUSDT","status":"TRADING"},{"symbol":"ETHUSDT","status":"HALT"}]}',
-        )
+        invalid_responses = (b'{"symbols":[{"symbol":"BTCUSDT","status":"TRADING"}]}',)
         for body in invalid_responses:
             with self.subTest(body=body):
                 invalid_adapter = WeexMarketRestAdapter(
@@ -385,18 +399,72 @@ class MarketAdapterTests(unittest.TestCase):
                     invalid_adapter.get_exchange_info(
                         market="spot",
                         symbols=["BTCUSDT", "ETHUSDT"],
-                        symbol_status="TRADING",
                     )
                 self.assertEqual(ctx.exception.code, "invalid_response")
 
         for call in (
             lambda: adapter.get_exchange_info(market="spot", symbol="BTCUSDT", symbols=["ETHUSDT"]),
+            lambda: adapter.get_exchange_info(market="spot", symbol="BTCUSDT", symbol_status="TRADING"),
+            lambda: adapter.get_exchange_info(
+                market="spot",
+                symbols=["BTCUSDT", "ETHUSDT"],
+                symbol_status="TRADING",
+            ),
             lambda: adapter.get_exchange_info(market="futures", symbols=["BTCUSDT"]),
             lambda: adapter.get_exchange_info(market="futures", symbol_status="TRADING"),
         ):
             with self.subTest(call=call):
                 with self.assertRaises(ValueError):
                     call()
+
+    def test_spot_single_symbol_ticker_accepts_zero_byte_http_200_as_no_data(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexHttpResponse
+
+        requests = []
+        adapter = WeexMarketRestAdapter(
+            transport=lambda url, timeout: requests.append(url) or WeexHttpResponse(200, b""),
+        )
+
+        result = adapter.get_ticker_24h(market="spot", symbol="BTCUSDT")
+
+        self.assertEqual(requests, ["https://api-spot.weex.com/api/v3/market/ticker/24hr?symbol=BTCUSDT"])
+        self.assertEqual(result["tickers"], [])
+        self.assertIsNone(result["raw"])
+        self.assertEqual(result["http_status"], 200)
+
+    def test_zero_byte_and_invalid_market_responses_remain_errors_outside_exact_spot_ticker_case(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexHttpResponse, WeexRestBusinessError
+
+        calls = (
+            (WeexHttpResponse(200, b""), "get_ticker_24h", {"market": "spot"}, "invalid_response"),
+            (WeexHttpResponse(200, b""), "get_ticker_24h", {"market": "spot", "symbols": ["BTCUSDT"]}, "invalid_response"),
+            (WeexHttpResponse(200, b""), "get_ticker_24h", {"market": "futures", "symbol": "BTCUSDT"}, "invalid_response"),
+            (WeexHttpResponse(200, b""), "get_book_ticker", {"market": "spot", "symbol": "BTCUSDT"}, "invalid_response"),
+            (WeexHttpResponse(200, b" "), "get_ticker_24h", {"market": "spot", "symbol": "BTCUSDT"}, "invalid_response"),
+            (WeexHttpResponse(200, b"{}"), "get_ticker_24h", {"market": "spot", "symbol": "BTCUSDT"}, "invalid_response"),
+            (WeexHttpResponse(204, b""), "get_ticker_24h", {"market": "spot", "symbol": "BTCUSDT"}, "invalid_response"),
+            (WeexHttpResponse(404, b""), "get_ticker_24h", {"market": "spot", "symbol": "BTCUSDT"}, "http_404"),
+        )
+        for response, method, kwargs, expected_code in calls:
+            with self.subTest(response=response, method=method, kwargs=kwargs):
+                adapter = WeexMarketRestAdapter(transport=lambda url, timeout, response=response: response)
+                with self.assertRaises(WeexRestBusinessError) as caught:
+                    getattr(adapter, method)(**kwargs)
+                self.assertEqual(caught.exception.code, expected_code)
+                self.assertEqual(caught.exception.http_status, response.status)
+
+        unstamped = WeexMarketRestAdapter(transport=lambda url, timeout: b"")
+        with self.assertRaises(WeexRestBusinessError) as caught:
+            unstamped.get_ticker_24h(market="spot", symbol="BTCUSDT")
+        self.assertEqual(caught.exception.code, "invalid_response")
+        self.assertIsNone(caught.exception.http_status)
+
+        from weex_mcp.tools.market import get_ticker_24h
+
+        result = get_ticker_24h({"market": "spot", "symbol": "BTCUSDT"}, adapter=unstamped)
+        self.assertEqual(result["error"]["code"], "upstream_error")
 
     def test_spot_multi_symbol_price_requires_unique_exact_identity_coverage(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
@@ -481,12 +549,10 @@ class MarketAdapterTests(unittest.TestCase):
         self.assertNotIn("symbols", result)
 
         invalid_bodies = (
-            b"[]",
             b'[{"symbol":"BTCUSDT","price":"1"},{"symbol":"BTCUSDT","price":"2"}]',
             b'[{"price":"1"}]',
             b'[{"symbol":true,"price":"1"}]',
             b'[{"symbol":123,"price":"1"}]',
-            b'[{"symbol":"BTCUSDT","price":"0"}]',
             b'[{"symbol":"BTCUSDT","price":"1"},"ETHUSDT"]',
         )
         for body in invalid_bodies:
@@ -500,6 +566,30 @@ class MarketAdapterTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             adapter.get_symbol_price(market="futures")
+
+    def test_symbol_price_accepts_downstream_zero_and_empty_no_data(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+
+        payloads = iter(
+            [
+                b'{"symbol":"BTCUSDT","price":"0"}',
+                b'[{"symbol":"BTCUSDT","price":"0"}]',
+                b"[]",
+                b"{}",
+            ]
+        )
+        adapter = WeexMarketRestAdapter(transport=lambda _url, _timeout: next(payloads))
+
+        single = adapter.get_symbol_price(market="spot", symbol="BTCUSDT")
+        selected = adapter.get_symbol_price(market="spot", symbols=["BTCUSDT"])
+        all_prices = adapter.get_symbol_price(market="spot")
+        futures = adapter.get_symbol_price(market="futures", symbol="BTCUSDT")
+
+        self.assertEqual(single["price"], "0")
+        self.assertEqual(selected["prices"], [{"symbol": "BTCUSDT", "price": "0"}])
+        self.assertEqual(all_prices["prices"], [])
+        self.assertIsNone(futures["price"])
+        self.assertEqual(futures["symbol"], "BTCUSDT")
 
     def test_single_symbol_price_legacy_shape_remains_unchanged(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
@@ -601,7 +691,7 @@ class MarketAdapterTests(unittest.TestCase):
         with self.assertRaises(WeexRestBusinessError):
             adapter.get_symbol_price(market="spot", symbol="BTCUSDT")
 
-    def test_market_tool_returns_error_when_price_missing(self):
+    def test_spot_market_tool_rejects_missing_price_contract(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
         from weex_mcp.service import build_default_service
         from weex_mcp.tenant_context import TenantContext

@@ -13,7 +13,10 @@ _DAY_MS = 24 * 60 * 60 * 1000
 _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
+_MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
 _DECIMAL_STRING_PATTERN = r"^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*$"
+_STRICT_POSITIVE_DECIMAL_PATTERN = r"^\s*\+?(?=[0-9.]*[1-9])(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*$"
+_ZERO_DECIMAL_PATTERN = r"^\s*[+-]?(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?[0-9]+)?\s*$"
 _OAUTH_SAFE_STRING_PATTERN = r"^[A-Za-z0-9._~-]+$"
 _MODULE_NAMES = frozenset({"broker", "market", "account", "partner", "trade"})
 _DEFAULT_MODULE_NAMES = frozenset({"broker", "market", "account", "trade"})
@@ -198,8 +201,8 @@ _FIELD_DESCRIPTIONS = {
     "next_key_id": "Futures income pagination cursor identifier.",
     "next_key_time": "Futures income pagination cursor timestamp.",
     "from_type": "Source account type filter for Spot transfer records.",
-    "after": "Return records created after this Unix millisecond timestamp.",
-    "before": "Return records created before this Unix millisecond timestamp.",
+    "after": "Inclusive lower bound in Unix milliseconds. When supplied, it must be a multiple of 1000; sent in seconds as downstream before.",
+    "before": "Inclusive upper bound in Unix milliseconds. When supplied, it must be a multiple of 1000; sent in seconds as downstream after.",
     "mode": "Operation mode selected by this typed tool.",
     "kind": "Typed endpoint variant selected by this tool.",
     "catalog": "Catalog family to return: coins or API-tradable symbols.",
@@ -319,7 +322,7 @@ class ToolDefinition:
     allow_sensitive_success: bool = False
 
     def to_mcp_tool(self) -> dict[str, Any]:
-        return {
+        return deepcopy({
             "name": self.name,
             "title": self.title or _TOOL_TITLES.get(self.name, self.name),
             "description": self.description,
@@ -327,12 +330,12 @@ class ToolDefinition:
             "outputSchema": self.output_schema or _MCP_TOOL_OUTPUT_SCHEMA,
             "annotations": self.annotations or _default_annotations(module=self.module, name=self.name),
             "_meta": {"com.weex/mcp": {"module": self.module, "permission": self.permission}},
-        }
+        })
 
 
 class ToolRegistry:
     def __init__(self, tools: list[ToolDefinition]):
-        self._tools = {tool.name: tool for tool in tools}
+        self._tools = {tool.name: deepcopy(tool) for tool in tools}
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [self._tools[name].to_mcp_tool() for name in sorted(self._tools)]
@@ -341,7 +344,7 @@ class ToolRegistry:
         return name in self._tools
 
     def get_tool(self, name: str) -> ToolDefinition | None:
-        return self._tools.get(name)
+        return deepcopy(self._tools.get(name))
 
 
 def _projection_values(
@@ -534,7 +537,11 @@ def build_default_registry(
             {
                 "required": ["market"],
                 "properties": {"market": {"const": "spot"}},
-                "allOf": [{"not": {"required": ["symbol", "symbols"]}}],
+                "allOf": [
+                    {"not": {"required": ["symbol", "symbols"]}},
+                    {"not": {"required": ["symbol", "symbol_status"]}},
+                    {"not": {"required": ["symbols", "symbol_status"]}},
+                ],
             },
             {
                 "required": ["market"],
@@ -616,9 +623,7 @@ def build_default_registry(
             {
                 "required": ["mode", "symbol"],
                 "properties": {"mode": {"const": "history"}},
-                "allOf": [
-                    {"oneOf": [{"required": ["start_time", "end_time"]}, {"allOf": [{"not": {"required": ["start_time"]}}, {"not": {"required": ["end_time"]}}]}]},
-                ],
+                "allOf": [_openapi_history_time_constraint(require_pair=False, require_zero_pair=True)],
                 "x-weex-maxTimeRangeMs": 7 * _DAY_MS,
             },
         ],
@@ -652,10 +657,19 @@ def build_default_registry(
                 "properties": {
                     "kind": {"const": "history"},
                     "limit": _integer_string(minimum=1, maximum=100),
+                    "start_time": _integer_string(
+                        minimum=_MILLISECOND_TIMESTAMP_MIN,
+                        maximum=_LONG_MAX,
+                    ),
+                    "end_time": _integer_string(
+                        minimum=_MILLISECOND_TIMESTAMP_MIN,
+                        maximum=_LONG_MAX,
+                    ),
                 },
                 "allOf": [
                     {"oneOf": [{"required": ["start_time", "end_time"]}, {"allOf": [{"not": {"required": ["start_time"]}}, {"not": {"required": ["end_time"]}}]}]},
                 ],
+                "x-weex-maxTimeRangeMs": 90 * _DAY_MS,
             },
             {
                 "required": ["kind"],
@@ -747,13 +761,13 @@ def build_default_registry(
     }
     partner_uid_schema = _integer_string(minimum=1, maximum=_LONG_MAX)
     partner_millisecond_schema = _integer_string(minimum=0, maximum=_LONG_MAX)
-    partner_page_schema = {
-        "type": "string",
-        "pattern": _CANONICAL_POSITIVE_INTEGER_PATTERN,
-        "x-weex-stringIntegerRange": {"minimum": 1},
-    }
+    partner_page_schema = _integer_string(minimum=1, maximum=_INTEGER_MAX)
     partner_page_size_schema = _integer_string(minimum=1, maximum=100)
-    partner_date_schema = {"type": "string", "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
+    partner_date_schema = {
+        "type": "string",
+        "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        "description": "Calendar date in YYYY-MM-DD format.",
+    }
     partner_environment_schema = {
         "type": "string",
         "enum": ["partner_production", "partner_test"],
@@ -771,7 +785,6 @@ def build_default_registry(
             "page_size": partner_page_size_schema,
             "expected_environment": partner_environment_schema,
         },
-        "allOf": [_optional_time_pair_constraint()],
     }
     partner_affiliate_uids_schema = deepcopy(partner_common_schema)
     partner_channel_trade_asset_schema = deepcopy(partner_common_schema)
@@ -782,8 +795,15 @@ def build_default_registry(
             "product_type": {"type": "string", "enum": ["SPOT", "FUTURES"]},
         }
     )
-    nullable_partner_millisecond_schema = {
-        "oneOf": [partner_millisecond_schema, {"enum": [None]}],
+    for schema in (partner_affiliate_uids_schema, partner_channel_trade_asset_schema):
+        schema.setdefault("allOf", []).append(
+            _openapi_history_time_constraint(require_pair=False, require_zero_pair=True)
+        )
+        schema["allOf"].append({"x-weex-maxTimeRangeMs": 90 * _DAY_MS})
+        schema["x-weex-maxTimeRangeMs"] = 90 * _DAY_MS
+    nullable_partner_date_schema = {
+        "description": "Calendar date in YYYY-MM-DD format, or null only for an explicitly selected test environment.",
+        "oneOf": [partner_date_schema, {"enum": [None]}],
     }
     partner_sub_channel_schema: dict[str, Any] = {
         "type": "object",
@@ -792,8 +812,8 @@ def build_default_registry(
         "properties": {
             "credential": credential_schema,
             "sub_uid": partner_uid_schema,
-            "start_time": nullable_partner_millisecond_schema,
-            "end_time": nullable_partner_millisecond_schema,
+            "start_time": nullable_partner_date_schema,
+            "end_time": nullable_partner_date_schema,
             "product_type": {"type": "string", "enum": ["SPOT", "FUTURES"]},
             "page_num": partner_page_schema,
             "page_size": partner_page_size_schema,
@@ -804,8 +824,8 @@ def build_default_registry(
                 "required": ["product_type", "start_time", "end_time"],
                 "properties": {
                     "product_type": {"enum": ["SPOT", "FUTURES"]},
-                    "start_time": partner_millisecond_schema,
-                    "end_time": partner_millisecond_schema,
+                    "start_time": partner_date_schema,
+                    "end_time": partner_date_schema,
                 },
             },
             {
@@ -1003,7 +1023,11 @@ def build_default_registry(
         ],
     }
     account_conditional_orders_schema["oneOf"][1].setdefault("allOf", []).append(
-        _optional_time_pair_constraint()
+        _openapi_history_time_constraint(require_pair=False)
+    )
+    account_conditional_orders_schema["oneOf"][0]["x-weex-maxTimeRangeMs"] = 90 * _DAY_MS
+    account_conditional_orders_schema["oneOf"][0].setdefault("allOf", []).append(
+        _openapi_history_time_constraint(require_pair=False)
     )
     account_transfer_records_schema: dict[str, Any] = {
         "type": "object",
@@ -1013,10 +1037,16 @@ def build_default_registry(
             "market": {"type": "string", "enum": ["spot"]},
             "trading_mode": {"type": "string", "enum": ["live"]},
             "coin_id": _integer_string(minimum=0, maximum=_INTEGER_MAX),
-            "from_type": {"type": "string", "minLength": 1},
+            "from_type": {
+                "type": "string",
+                "enum": [
+                    "EXCHANGE", "OTC_SGD", "USD_MIX", "USDT_MIX", "CONTRACT",
+                    "exchange", "otc_sgd", "usd_mix", "usdt_mix", "contract",
+                ],
+            },
             "after": _integer_string(minimum=0, maximum=_LONG_MAX),
             "before": _integer_string(minimum=0, maximum=_LONG_MAX),
-            "limit": _integer_string(minimum=1, maximum=_INTEGER_MAX),
+            "limit": _integer_string(minimum=1, maximum=500),
             "credential": credential_schema,
         },
     }
@@ -1353,8 +1383,9 @@ def build_default_registry(
             market="spot", trading_mode="live", status="history",
             required=("symbol",),
             allowed=("symbol", "start_time", "end_time", "limit", "page"),
+            maximum_time_range_ms=90 * _DAY_MS,
             property_overrides={
-                "limit": _integer_string(minimum=1, maximum=1000),
+                "limit": _integer_string(minimum=1, maximum=200),
                 "page": _integer_string(minimum=1, maximum=_INTEGER_MAX),
             },
         ),
@@ -1376,7 +1407,7 @@ def build_default_registry(
             allowed=("symbol", "start_time", "end_time", "limit", "page"),
             maximum_time_range_ms=_FUTURES_ORDER_HISTORY_MAX_RANGE_MS,
             property_overrides={
-                "limit": _integer_string(minimum=1, maximum=1000),
+                "limit": _integer_string(minimum=1, maximum=100),
                 "page": _integer_string(minimum=0, maximum=_INTEGER_MAX),
             },
         ),
@@ -1395,11 +1426,19 @@ def build_default_registry(
             },
         ),
     ]
+    account_orders_schema["oneOf"][1].setdefault("allOf", []).append(
+        _openapi_history_time_constraint(require_pair=False)
+    )
+    for variant_index in (4, 6):
+        account_orders_schema["oneOf"][variant_index].setdefault("allOf", []).append(
+            _futures_order_history_time_constraint()
+        )
     account_trades_schema["oneOf"] = [
         _account_endpoint_variant(
             market="spot", trading_mode="live", required=("symbol",),
             allowed=("symbol", "order_id", "start_time", "end_time", "limit"),
-            property_overrides={"limit": _integer_string(minimum=1, maximum=_INTEGER_MAX)},
+            property_overrides={"limit": _integer_string(minimum=1, maximum=200)},
+            maximum_time_range_ms=90 * _DAY_MS,
         ),
         _account_endpoint_variant(
             market="futures", trading_mode="live",
@@ -1408,8 +1447,11 @@ def build_default_registry(
             maximum_time_range_ms=_FUTURES_TRADE_MAX_RANGE_MS,
         ),
     ]
+    account_trades_schema["oneOf"][0].setdefault("allOf", []).append(
+        _openapi_history_time_constraint(require_pair=False)
+    )
     account_trades_schema["oneOf"][1].setdefault("allOf", []).append(
-        _optional_time_pair_constraint()
+        _openapi_history_time_constraint(require_pair=False, require_zero_pair=True)
     )
     spot_bills_variant = _mode_variant(market="spot", trading_mode="live")
     spot_bills_variant["allOf"] = [{
@@ -1463,6 +1505,20 @@ def build_default_registry(
             ),
         ]
     }]
+    for variant in futures_bills_variant["allOf"][0]["oneOf"]:
+        variant.setdefault("allOf", []).append(
+            {
+                "oneOf": [
+                    {"required": ["next_key_id", "next_key_time"]},
+                    {
+                        "allOf": [
+                            {"not": {"required": ["next_key_id"]}},
+                            {"not": {"required": ["next_key_time"]}},
+                        ]
+                    },
+                ]
+            }
+        )
     account_bills_schema["oneOf"] = [spot_bills_variant, futures_bills_variant]
     spot_order_variant = _mode_variant(market="spot", trading_mode="live")
     # TP/SL is a futures-only order feature.  Keep the discriminator variants
@@ -1983,6 +2039,89 @@ def _optional_time_pair_constraint() -> dict[str, Any]:
                     {"not": {"required": ["start_time"]}},
                     {"not": {"required": ["end_time"]}},
                 ]
+            },
+        ]
+    }
+
+
+def _openapi_history_time_constraint(*, require_pair: bool, require_zero_pair: bool = False) -> dict[str, Any]:
+    millisecond_schema = _integer_string(
+        minimum=_MILLISECOND_TIMESTAMP_MIN,
+        maximum=_LONG_MAX,
+    )
+    if require_pair:
+        return {
+            "oneOf": [
+                {
+                    "required": ["start_time", "end_time"],
+                    "oneOf": [
+                        {
+                            "properties": {
+                                "start_time": {"const": "0"},
+                                "end_time": {"const": "0"},
+                            }
+                        },
+                        {
+                            "properties": {
+                                "start_time": millisecond_schema,
+                                "end_time": millisecond_schema,
+                            }
+                        },
+                    ],
+                },
+                {
+                    "allOf": [
+                        {"not": {"required": ["start_time"]}},
+                        {"not": {"required": ["end_time"]}},
+                    ]
+                },
+            ]
+        }
+    zero_or_omitted: dict[str, Any] = {
+        "properties": {"start_time": {"const": "0"}, "end_time": {"const": "0"}},
+    }
+    if require_zero_pair:
+        zero_or_omitted.update(_optional_time_pair_constraint())
+    return {
+        "oneOf": [
+            zero_or_omitted,
+            {
+                "anyOf": [
+                    {"required": ["start_time"]},
+                    {"required": ["end_time"]},
+                ],
+                "properties": {
+                    "start_time": millisecond_schema,
+                    "end_time": millisecond_schema,
+                },
+            },
+        ]
+    }
+
+
+def _futures_order_history_time_constraint() -> dict[str, Any]:
+    millisecond_schema = _integer_string(
+        minimum=_MILLISECOND_TIMESTAMP_MIN,
+        maximum=_LONG_MAX,
+    )
+    return {
+        "oneOf": [
+            {
+                "allOf": [
+                    {"not": {"required": ["start_time"]}},
+                    {"not": {"required": ["end_time"]}},
+                ]
+            },
+            {"required": ["start_time", "end_time"]},
+            {
+                "required": ["start_time"],
+                "not": {"required": ["end_time"]},
+                "properties": {"start_time": millisecond_schema},
+            },
+            {
+                "required": ["end_time"],
+                "not": {"required": ["start_time"]},
+                "properties": {"end_time": millisecond_schema},
             },
         ]
     }

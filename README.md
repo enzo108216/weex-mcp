@@ -126,7 +126,7 @@ Market, Account, or Trade-preview tool name and arguments to obtain the exact
 method, route, canonical query/body, and redacted headers without constructing
 a service, resolving credentials, signing, or opening a network connection.
 This library-only API is not registered as an MCP tool. Partner, Broker OAuth,
-Trade-confirm, and state-dependent simple leverage requests fail closed.
+Trade-confirm, and all state-dependent leverage requests fail closed.
 
 ### Broker Server composition
 

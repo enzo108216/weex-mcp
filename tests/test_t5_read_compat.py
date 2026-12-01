@@ -186,7 +186,6 @@ class T5ReadCompatibilityTests(unittest.TestCase):
         payloads = {
             "24hr": [
                 {"symbol": "BTCUSDT", "lastPrice": "1"},
-                {"symbol": "ETHUSDT", "lastPrice": "2"},
             ],
             "bookTicker": [
                 {"symbol": "BTCUSDT", "bidPrice": "1", "bidQty": "1", "askPrice": "2", "askQty": "1"},
@@ -207,6 +206,7 @@ class T5ReadCompatibilityTests(unittest.TestCase):
         self.assertEqual(len(requested_urls), 2)
         self.assertTrue(all("symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D" in url for url in requested_urls))
         self.assertEqual(ticker["symbols"], symbols)
+        self.assertEqual(ticker["tickers"], [{"symbol": "BTCUSDT", "lastPrice": "1"}])
         self.assertEqual(book["symbols"], symbols)
         with self.assertRaises(ValueError):
             adapter.get_ticker_24h(market="futures", symbols=symbols)

@@ -60,10 +60,10 @@ class PartnerAdapterTests(unittest.TestCase):
         common = {"credential_argument": self._credential(), "context": self._context()}
         results = [
             adapter.get_affiliate_uids(
-                uid="1", start_time="1000", end_time="2000", page="1", page_size="100", **common
+                uid="1", start_time="0", end_time="0", page="1", page_size="100", **common
             ),
             adapter.get_channel_user_trade_and_asset(
-                uid="2", start_time="1000", end_time="2000", page="2", page_size="50", **common
+                uid="2", start_time="0", end_time="0", page="2", page_size="50", **common
             ),
             adapter.get_affiliate_commission(
                 uid="3",
@@ -77,8 +77,8 @@ class PartnerAdapterTests(unittest.TestCase):
             ),
             adapter.query_sub_channel_transactions(
                 sub_uid="4",
-                start_time="1000",
-                end_time="2000",
+                start_time="2026-01-01",
+                end_time="2026-01-31",
                 product_type="FUTURES",
                 page_num="4",
                 page_size="10",
@@ -107,14 +107,14 @@ class PartnerAdapterTests(unittest.TestCase):
             (
                 "GET",
                 "/api/v3/rebate/affiliate/getAffiliateUIDs",
-                "uid=1&startTime=1000&endTime=2000&page=1&pageSize=100",
+                "uid=1&startTime=0&endTime=0&page=1&pageSize=100",
                 {},
                 20,
             ),
             (
                 "GET",
                 "/api/v3/rebate/affiliate/getChannelUserTradeAndAsset",
-                "uid=2&startTime=1000&endTime=2000&page=2&pageSize=50",
+                "uid=2&startTime=0&endTime=0&page=2&pageSize=50",
                 {},
                 20,
             ),
@@ -131,8 +131,8 @@ class PartnerAdapterTests(unittest.TestCase):
                 "",
                 {
                     "subUid": 4,
-                    "startTime": 1000,
-                    "endTime": 2000,
+                    "startTime": "2026-01-01",
+                    "endTime": "2026-01-31",
                     "productType": "FUTURES",
                     "pageNum": 4,
                     "pageSize": 10,
@@ -192,6 +192,140 @@ class PartnerAdapterTests(unittest.TestCase):
             hmac.new(b"SK_PARTNER", post_message.encode(), hashlib.sha256).digest()
         ).decode()
         self.assertEqual(post["headers"]["ACCESS-SIGN"], expected_post_signature)
+
+    def test_sub_channel_dates_reject_invalid_or_reversed_values_before_credentials(self):
+        from weex_mcp.adapters.partner import WeexPartnerRestAdapter
+
+        provider = FakeSecretProvider()
+        requests = []
+        adapter = WeexPartnerRestAdapter(
+            secret_provider=provider,
+            transport=lambda prepared, timeout: requests.append(prepared) or (200, {}, b"{}"),
+        )
+        common = {
+            "product_type": "SPOT",
+            "credential_argument": self._credential(),
+            "context": self._context(),
+        }
+
+        for start_time, end_time in (
+            ("1700000000000", "1700000000001"),
+            ("2026-02-30", "2026-03-01"),
+            ("2026-02-02", "2026-02-01"),
+        ):
+            with self.subTest(start_time=start_time, end_time=end_time):
+                with self.assertRaises(ValueError):
+                    adapter.query_sub_channel_transactions(
+                        start_time=start_time,
+                        end_time=end_time,
+                        **common,
+                    )
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(requests, [])
+
+    def test_sub_channel_dates_require_strict_recent_window(self):
+        from weex_mcp.adapters.partner import WeexPartnerRestAdapter
+
+        provider = FakeSecretProvider()
+        requests = []
+        adapter = WeexPartnerRestAdapter(
+            secret_provider=provider,
+            transport=lambda prepared, timeout: requests.append(prepared) or (200, {}, b"{}"),
+            time_func=lambda: 1_775_001_600,
+        )
+        common = {
+            "product_type": "SPOT",
+            "credential_argument": self._credential(),
+            "context": self._context(),
+        }
+
+        adapter.query_sub_channel_transactions(
+            start_time="2026-03-01",
+            end_time="2026-03-02",
+            **common,
+        )
+        for start_time, end_time in (
+            ("2026-03-01", "2026-03-01"),
+            ("2026-01-01", "2026-03-01"),
+        ):
+            with self.subTest(start_time=start_time, end_time=end_time):
+                with self.assertRaises(ValueError):
+                    adapter.query_sub_channel_transactions(
+                        start_time=start_time,
+                        end_time=end_time,
+                        **common,
+                    )
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_affiliate_query_time_windows_match_downstream_validator(self):
+        from weex_mcp.adapters.partner import WeexPartnerRestAdapter
+
+        now_ms = 1_800_000_000_000
+        requests = []
+        provider = FakeSecretProvider()
+        adapter = WeexPartnerRestAdapter(
+            secret_provider=provider,
+            transport=lambda prepared, timeout: requests.append(prepared) or (200, {}, b"{}"),
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "credential_argument": self._credential(),
+            "context": self._context(),
+        }
+        start = now_ms - 90 * 24 * 60 * 60 * 1000
+
+        adapter.get_affiliate_uids(start_time=str(start), end_time=str(now_ms), **common)
+        adapter.get_channel_user_trade_and_asset(start_time="0", end_time="0", **common)
+        invalid_calls = (
+            lambda: adapter.get_affiliate_uids(start_time="1", end_time="2", **common),
+            lambda: adapter.get_affiliate_uids(
+                start_time=str(now_ms - 365 * 24 * 60 * 60 * 1000 - 1),
+                end_time=str(now_ms - 365 * 24 * 60 * 60 * 1000),
+                **common,
+            ),
+            lambda: adapter.get_channel_user_trade_and_asset(
+                start_time=str(start - 1),
+                end_time=str(now_ms),
+                **common,
+            ),
+            lambda: adapter.get_channel_user_trade_and_asset(
+                start_time="0",
+                end_time=str(now_ms),
+                **common,
+            ),
+        )
+        for call in invalid_calls:
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError):
+                    call()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_affiliate_queries_accept_single_time_bounds_and_defer_defaults(self):
+        from weex_mcp.adapters.partner import WeexPartnerRestAdapter
+
+        now_ms = 1_800_000_000_000
+        start = now_ms - 24 * 60 * 60 * 1000
+        requests = []
+        provider = FakeSecretProvider()
+        adapter = WeexPartnerRestAdapter(
+            secret_provider=provider,
+            transport=lambda prepared, timeout: requests.append(prepared) or (200, {}, b"{}"),
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "credential_argument": self._credential(),
+            "context": self._context(),
+        }
+
+        adapter.get_affiliate_uids(start_time=str(start), **common)
+        adapter.get_channel_user_trade_and_asset(end_time=str(now_ms), **common)
+        adapter.get_affiliate_commission(start_time=str(start), **common)
+
+        self.assertEqual(requests[0]["query"], {"startTime": str(start)})
+        self.assertEqual(requests[1]["query"], {"endTime": str(now_ms)})
+        self.assertEqual(requests[2]["query"], {"startTime": str(start)})
 
     def test_partner_test_null_time_requires_expected_and_actual_test_environment(self):
         from weex_mcp.adapters.partner import PartnerAdapterError, WeexPartnerRestAdapter
@@ -266,7 +400,7 @@ class PartnerAdapterTests(unittest.TestCase):
             "https://weex.tech",
             "https://api-spot.weex.com/",
             "https://api-spot.weex.com/path",
-            "https://api-spot.weex.com:443",
+            "https://api-spot.weex.com:8443",
             "https://api-spot.weex.com?x=1",
             "https://api-spot.weex.com#fragment",
             "https://user@api-spot.weex.com",
@@ -463,6 +597,34 @@ class PartnerAdapterTests(unittest.TestCase):
                     call()
         self.assertEqual(provider.calls, [])
         self.assertEqual(requests, [])
+
+    def test_page_numbers_obey_the_upstream_signed_int32_range(self):
+        from weex_mcp.adapters.partner import WeexPartnerRestAdapter
+
+        provider = FakeSecretProvider()
+        requests = []
+        adapter = WeexPartnerRestAdapter(
+            secret_provider=provider, time_func=lambda: 1_769_904_000,
+            transport=lambda prepared, _: requests.append(prepared) or (200, {}, b'{"code":0,"data":{}}'),
+        )
+        common = {"credential_argument": self._credential(), "context": self._context()}
+        calls = (
+            lambda page: adapter.get_affiliate_uids(page=page, **common),
+            lambda page: adapter.get_channel_user_trade_and_asset(page=page, **common),
+            lambda page: adapter.get_affiliate_commission(page=page, **common),
+            lambda page: adapter.query_sub_channel_transactions(
+                page_num=page, product_type="FUTURES", start_time="2026-01-01", end_time="2026-01-31", **common,
+            ),
+        )
+        for call in calls:
+            with self.subTest(call=call):
+                with self.assertRaisesRegex(ValueError, "outside the allowed range"):
+                    call("2147483648")
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(requests, [])
+        for call in calls:
+            call("2147483647")
+        self.assertEqual(len(requests), 4)
 
     def test_test_origin_success_payload_is_redacted_and_production_payload_is_preserved(self):
         from weex_mcp.adapters.partner import WeexPartnerRestAdapter

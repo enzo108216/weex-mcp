@@ -92,8 +92,8 @@ class PartnerToolTests(unittest.TestCase):
             "partner_query_sub_channel_transactions": {
                 "credential": credential,
                 "product_type": "FUTURES",
-                "start_time": "1000",
-                "end_time": "2000",
+                "start_time": "2026-01-01",
+                "end_time": "2026-01-31",
             },
             "partner_verify_referrals": {
                 "credential": credential,

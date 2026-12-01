@@ -55,7 +55,23 @@ _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
 _FUTURES_TRADE_MAX_AGE_MS = 365 * _DAY_MS
+_SPOT_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
+_SPOT_HISTORY_MAX_AGE_MS = 365 * _DAY_MS
+_MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
+_TRANSFER_DEFAULT_RANGE_MS = 7 * _DAY_MS
+_TRANSFER_MAX_RANGE_MS = 3 * 2_626_560_000
+_TRANSFER_ACCOUNT_TYPES = frozenset({"EXCHANGE", "OTC_SGD", "USD_MIX", "USDT_MIX", "CONTRACT"})
 _SPOT_TAX_MONTH_PATTERN = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
+_SPOT_READ_ID_FIELDS = {
+    "orders": ("orderId",),
+    "trades": ("id", "orderId"),
+}
+_FUTURES_READ_ID_FIELDS = {
+    "positions": ("id", "separatedOpenOrderId"),
+    "orders": ("orderId",),
+    "trades": ("id", "orderId"),
+    "bills": ("billId",),
+}
 
 PreparedTransport = Callable[[dict[str, Any], float], bytes | WeexHttpResponse]
 
@@ -288,7 +304,7 @@ class WeexAccountRestAdapter:
             "market": normalized_market,
             "trading_mode": normalized_mode,
             "symbol": normalized_symbol,
-            "positions": positions,
+            "positions": [_stringify_id_fields(item, _FUTURES_READ_ID_FIELDS["positions"]) for item in positions],
             "source": "weex_private_rest",
             "endpoint": "account.get_single_position",
             "raw": raw_rest_payload(payload),
@@ -311,7 +327,13 @@ class WeexAccountRestAdapter:
         if normalized_status not in {"open", "history", "single"}:
             raise ValueError("status must be one of open, history, single.")
         _validate_order_filters(market=normalized_market, status=normalized_status, filters=filters)
-        _validate_order_numeric_filters(market=normalized_market, status=normalized_status, filters=filters)
+        _validate_order_numeric_filters(
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            status=normalized_status,
+            filters=filters,
+            now_ms=int(self.time_func() * 1000),
+        )
         credential = self.secret_provider.resolve(
             credential_argument=credential_argument,
             context=context,
@@ -332,6 +354,9 @@ class WeexAccountRestAdapter:
             payload=payload,
             extra={"status": normalized_status},
         )
+        if normalized_market == "futures" and normalized_status == "history":
+            # The ordinary-account upstream drops page; the response does not identify the account branch.
+            result["pagination"] = {"status": "unverified"}
         if (
             normalized_market == "futures"
             and normalized_mode == "demo"
@@ -471,9 +496,7 @@ class WeexAccountRestAdapter:
             credential=credential,
         )
         rate = _extract_object_payload(payload, resource="commission rate")
-        if _normalize_upstream_symbol(rate.get("symbol"), payload=payload) != normalized_symbol or any(
-            rate.get(field) in (None, "") for field in ("makerCommissionRate", "takerCommissionRate")
-        ):
+        if _normalize_upstream_symbol(rate.get("symbol"), payload=payload) != normalized_symbol:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX commission-rate response was invalid.", payload=payload)
         return add_http_status({
             "market": normalized_market,
@@ -544,7 +567,16 @@ class WeexAccountRestAdapter:
             resource="conditional order",
         )
         maximum_span = _FUTURES_ORDER_HISTORY_MAX_RANGE_MS if normalized_status == "history" else None
-        _validate_time_range(filters, maximum_span_ms=maximum_span, require_pair=True)
+        _validate_time_range(
+            filters,
+            maximum_span_ms=maximum_span,
+            require_pair=False,
+        )
+        _validate_openapi_history_time_range(
+            filters,
+            now_ms=int(self.time_func() * 1000),
+            resource="Conditional order history",
+        )
         if filters.get("page") not in (None, ""):
             _validate_catalog_integer(filters["page"], field="page", minimum=1, maximum=2_147_483_647)
         if filters.get("limit") not in (None, ""):
@@ -579,14 +611,14 @@ class WeexAccountRestAdapter:
             has_more = data["hasMore"]
         else:
             orders = data
-        _require_object_items(orders, resource="conditional orders", payload=payload)
+        orders = _require_object_items(orders, resource="conditional orders", payload=payload)
         if not all(item.get("algoId") not in (None, "") for item in orders):
             raise WeexRestBusinessError(code="invalid_response", message="WEEX conditional-order item lacked algoId.", payload=payload)
         result = {
             "market": normalized_market,
             "trading_mode": normalized_mode,
             "status": normalized_status,
-            "conditional_orders": orders,
+            "conditional_orders": [_stringify_id_fields(item, ("algoId", "actualOrderId")) for item in orders],
             "source": "weex_private_rest",
             "raw": raw_payload,
         }
@@ -614,12 +646,32 @@ class WeexAccountRestAdapter:
         _validate_catalog_integer(filters.get("coin_id"), field="coin_id", minimum=0, maximum=2_147_483_647)
         after = _validate_catalog_integer(filters.get("after"), field="after", minimum=0, maximum=9_223_372_036_854_775_807)
         before = _validate_catalog_integer(filters.get("before"), field="before", minimum=0, maximum=9_223_372_036_854_775_807)
+        if any(value is not None and value % 1000 != 0 for value in (after, before)):
+            raise ValueError("after and before must use whole-second boundaries in Unix milliseconds (multiples of 1000).")
         if after is not None and before is not None and after > before:
             raise ValueError("after must be less than or equal to before.")
-        _validate_catalog_integer(filters.get("limit"), field="limit", minimum=1, maximum=2_147_483_647)
+        limit = _validate_catalog_integer(filters.get("limit"), field="limit", minimum=1, maximum=500)
+        from_type = filters.get("from_type")
+        normalized_from_type: str | None = None
+        if from_type not in (None, ""):
+            normalized_from_type = str(from_type).strip().upper()
+            if normalized_from_type not in _TRANSFER_ACCOUNT_TYPES:
+                raise ValueError("from_type is not a supported Spot account type.")
         query: dict[str, Any] = {}
-        for source, target in (("coin_id", "coinId"), ("from_type", "fromType"), ("limit", "limit"), ("after", "after"), ("before", "before")):
-            _put_if_present(query, target, filters.get(source))
+        _put_if_present(query, "coinId", filters.get("coin_id"))
+        _put_if_present(query, "fromType", normalized_from_type)
+        _put_if_present(query, "limit", str(limit) if limit is not None else None)
+        downstream_start = after // 1000 if after is not None else None
+        downstream_end = before // 1000 if before is not None else None
+        current_ms = int(self.time_func() * 1000)
+        effective_start_ms = after if after is not None else current_ms - _TRANSFER_DEFAULT_RANGE_MS
+        effective_end_ms = before if before is not None else current_ms
+        if effective_start_ms > effective_end_ms:
+            raise ValueError("after and before do not contain a valid downstream time range.")
+        if effective_end_ms - effective_start_ms >= _TRANSFER_MAX_RANGE_MS:
+            raise ValueError("Transfer record time range is too large for the downstream endpoint.")
+        _put_if_present(query, "after", downstream_end)
+        _put_if_present(query, "before", downstream_start)
         credential = self.secret_provider.resolve(
             credential_argument=credential_argument, context=context, required_permission="USER_DATA"
         )
@@ -713,8 +765,6 @@ def _sign(*, api_secret: str, timestamp_ms: str, method: str, path: str, query_s
 
 
 def _compact_json(value: dict[str, Any]) -> str:
-    if not value:
-        return ""
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -845,10 +895,19 @@ def _normalize_private_resource(
             message=f"WEEX account response did not contain valid {resource} data.",
             payload=payload,
         )
+    id_fields = (_FUTURES_READ_ID_FIELDS if market == "futures" else _SPOT_READ_ID_FIELDS).get(resource, ())
     if isinstance(items, list):
-        _require_object_items(items, resource=resource, payload=payload)
+        rows = _require_object_items(items, resource=resource, payload=payload)
+        if id_fields:
+            items = [_stringify_id_fields(row, id_fields) for row in rows]
     elif resource == "bills" and isinstance(items, dict):
-        _require_object_items(items.get("items"), resource="bills", payload=payload)
+        rows = _require_object_items(items.get("items"), resource="bills", payload=payload)
+        if id_fields:
+            items = {**items, "items": [_stringify_id_fields(row, id_fields) for row in rows]}
+            if isinstance(next_key := items.get("nextKey"), dict):
+                items["nextKey"] = _stringify_id_fields(next_key, ("nextKeyId",))
+    elif id_fields:
+        items = _stringify_id_fields(items, id_fields)
     items = _normalize_demo_resource_symbols(items, resource=resource, trading_mode=trading_mode)
     result = {
         "market": market,
@@ -866,6 +925,10 @@ def _has_single_order_fields(value: dict[str, Any]) -> bool:
     order_identity = any(value.get(key) not in (None, "") for key in ("orderId", "order_id", "clientOrderId", "client_order_id"))
     order_attributes = any(value.get(key) not in (None, "") for key in ("status", "symbol", "side", "type", "orderType"))
     return order_identity and order_attributes
+
+
+def _stringify_id_fields(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    return {key: str(value) if key in fields and type(value) is int else value for key, value in row.items()}
 
 
 def _require_object_items(items: Any, *, resource: str, payload: Any) -> list[dict[str, Any]]:
@@ -1049,14 +1112,38 @@ def _validate_bill_filters(*, market: str, bill_type: str, filters: dict[str, An
     _reject_unsupported_filters(filters=filters, supported=supported, resource="bill")
 
 
-def _validate_order_numeric_filters(*, market: str, status: str, filters: dict[str, Any]) -> None:
+def _validate_order_numeric_filters(
+    *,
+    market: str,
+    trading_mode: str,
+    status: str,
+    filters: dict[str, Any],
+    now_ms: int | None = None,
+) -> None:
     _validate_catalog_integer(filters.get("order_id"), field="order_id", minimum=1, maximum=9_223_372_036_854_775_807)
     _validate_time_range(
         filters,
         maximum_span_ms=_FUTURES_ORDER_HISTORY_MAX_RANGE_MS if market == "futures" and status == "history" else None,
     )
+    if market == "spot" and status == "history":
+        _validate_openapi_history_time_range(filters, now_ms=now_ms, resource="Spot order history")
+    if market == "futures" and status == "history":
+        start = _validate_catalog_integer(filters.get("start_time"), field="start_time", minimum=0, maximum=9_223_372_036_854_775_807)
+        end = _validate_catalog_integer(filters.get("end_time"), field="end_time", minimum=0, maximum=9_223_372_036_854_775_807)
+        if (start is None) != (end is None):
+            single_bound = start if start is not None else end
+            current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+            assert single_bound is not None
+            if current_ms - single_bound > _FUTURES_ORDER_HISTORY_MAX_RANGE_MS:
+                raise ValueError("Futures order history single time bound cannot be more than 90 days old.")
     if filters.get("limit") not in (None, ""):
-        maximum = 100 if market == "futures" and status == "open" else 1000
+        maximum = (
+            200
+            if market == "spot"
+            else 100
+            if status == "open" or (status == "history" and trading_mode == "live")
+            else 1000
+        )
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
     if filters.get("page") not in (None, ""):
         minimum = 1 if market == "spot" else 0
@@ -1068,18 +1155,35 @@ def _validate_trade_numeric_filters(*, market: str, filters: dict[str, Any], now
     _validate_time_range(
         filters,
         maximum_span_ms=_FUTURES_TRADE_MAX_RANGE_MS if market == "futures" else None,
-        require_pair=market == "futures",
+        require_pair=False,
     )
-    if market == "futures" and filters.get("start_time") not in (None, ""):
-        start = int(str(filters["start_time"]))
-        end = int(str(filters["end_time"]))
+    _validate_openapi_history_time_range(
+        filters,
+        now_ms=now_ms,
+        resource="Spot trade history" if market == "spot" else "Futures trade history",
+    )
+    if market == "futures":
+        start = (
+            int(str(filters["start_time"]))
+            if filters.get("start_time") not in (None, "")
+            else None
+        )
+        end = (
+            int(str(filters["end_time"]))
+            if filters.get("end_time") not in (None, "")
+            else None
+        )
         current_ms = int(time.time() * 1000) if now_ms is None else now_ms
-        if start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
+        if (start == 0) != (end == 0):
+            raise ValueError("Futures trade history accepts zero only as the 0/0 sentinel.")
+        if start not in (None, 0) and start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
             raise ValueError("Futures trade history cannot query more than 365 days in the past.")
-        if end > current_ms:
+        if start is not None and end is None and not current_ms - _FUTURES_TRADE_MAX_RANGE_MS <= start <= current_ms:
+            raise ValueError("Futures trade history start_time without end_time must be within the last 7 days.")
+        if end not in (None, 0) and end > current_ms:
             raise ValueError("Futures trade history cannot query a future end_time.")
     if filters.get("limit") not in (None, ""):
-        maximum = 100 if market == "futures" else 2_147_483_647
+        maximum = 100 if market == "futures" else 200
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
 
 
@@ -1092,8 +1196,10 @@ def _validate_bill_numeric_filters(*, market: str, bill_type: str, filters: dict
     if market == "spot" and bill_type == "tax" and filters.get("month") not in (None, ""):
         if not isinstance(filters["month"], str) or _SPOT_TAX_MONTH_PATTERN.fullmatch(filters["month"]) is None:
             raise ValueError("month must use YYYY-MM format with a month from 01 to 12.")
-    _validate_catalog_integer(filters.get("next_key_id"), field="next_key_id", minimum=0, maximum=9_223_372_036_854_775_807)
-    _validate_catalog_integer(filters.get("next_key_time"), field="next_key_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    next_key_id = _validate_catalog_integer(filters.get("next_key_id"), field="next_key_id", minimum=0, maximum=9_223_372_036_854_775_807)
+    next_key_time = _validate_catalog_integer(filters.get("next_key_time"), field="next_key_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    if (next_key_id is None) != (next_key_time is None):
+        raise ValueError("next_key_id and next_key_time must be provided together.")
     if filters.get("limit") not in (None, ""):
         maximum = {
             ("spot", "account"): 100,
@@ -1120,6 +1226,38 @@ def _validate_time_range(
         raise ValueError("start_time must be less than or equal to end_time.")
     if start is not None and end is not None and maximum_span_ms is not None and end - start > maximum_span_ms:
         raise ValueError(f"start_time and end_time must span no more than {maximum_span_ms} milliseconds.")
+
+
+def _validate_openapi_history_time_range(
+    filters: dict[str, Any],
+    *,
+    now_ms: int | None,
+    resource: str,
+) -> None:
+    start = _validate_catalog_integer(
+        filters.get("start_time"),
+        field="start_time",
+        minimum=0,
+        maximum=9_223_372_036_854_775_807,
+    )
+    end = _validate_catalog_integer(
+        filters.get("end_time"),
+        field="end_time",
+        minimum=0,
+        maximum=9_223_372_036_854_775_807,
+    )
+    if start in (None, 0) and end in (None, 0):
+        return
+    if start == 0 or end == 0:
+        raise ValueError(f"{resource} uses zero only with a missing or zero opposite bound.")
+    for field, value in (("start_time", start), ("end_time", end)):
+        if value is not None and value < _MILLISECOND_TIMESTAMP_MIN:
+            raise ValueError(f"{field} must be a Unix millisecond timestamp.")
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if start is not None and start < current_ms - _SPOT_HISTORY_MAX_AGE_MS:
+        raise ValueError(f"{resource} cannot query more than 365 days in the past.")
+    if start is not None and end is not None and end - start > _SPOT_HISTORY_MAX_RANGE_MS:
+        raise ValueError(f"{resource} time range cannot exceed 90 days.")
 
 
 def _validate_catalog_integer(value: Any, *, field: str, minimum: int, maximum: int) -> int | None:
@@ -1188,4 +1326,14 @@ def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -
         if source == "symbol" and value not in (None, ""):
             value = _normalize_symbol(str(value))
         _put_if_present(body, target, value)
+    if market == "spot" and bill_type == "account" and "before" in body:
+        # The public bound is inclusive; the Spot account bill endpoint uses an exclusive millisecond bound.
+        inclusive_end = int(body["before"])
+        if inclusive_end == 9_223_372_036_854_775_807:
+            raise ValueError("end_time is too large to represent as an exclusive downstream bound.")
+        body["before"] = str(inclusive_end + 1)
+    if market == "futures" and ("startTime" in body) != ("endTime" in body):
+        # Omission leaves the upstream DTO at zero; only null invokes its one-sided default.
+        body.setdefault("startTime", None)
+        body.setdefault("endTime", None)
     return body

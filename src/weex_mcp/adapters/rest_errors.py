@@ -107,8 +107,8 @@ def decode_json_transport(value: bytes | WeexHttpResponse) -> WeexRestPayload:
     try:
         payload = json.loads(decoded)
     except json.JSONDecodeError:
-        if status is not None:
-            code = "invalid_response" if 200 <= status < 300 else f"http_{status}"
+        if status is not None or not body:
+            code = "invalid_response" if status is None or 200 <= status < 300 else f"http_{status}"
             raise WeexRestBusinessError(
                 code=code,
                 message=(
@@ -143,7 +143,8 @@ def _find_business_error(value: Any) -> tuple[str, str] | None:
                 str(value.get("msg") or value.get("message") or "WEEX API reported an unsuccessful response."),
             )
         if "code" in value:
-            code = str(value.get("code") or "")
+            raw_code = value["code"]
+            code = str(raw_code) if raw_code is not None else ""
             if code not in SUCCESS_CODES:
                 return (code, str(value.get("msg") or value.get("message") or "WEEX API returned an error."))
         for key in _BUSINESS_CONTAINER_KEYS:

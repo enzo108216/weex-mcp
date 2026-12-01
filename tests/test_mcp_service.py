@@ -280,7 +280,7 @@ class McpServiceTests(unittest.TestCase):
             ("market_get_symbol_price", {"market": "spot", "symbols": ["btc/usdt", "ETHUSDT"]}),
             (
                 "market_get_exchange_info",
-                {"market": "spot", "symbols": ["btc/usdt", "ETHUSDT"], "symbol_status": "TRADING"},
+                {"market": "spot", "symbols": ["btc/usdt", "ETHUSDT"]},
             ),
             (
                 "account_get_position",
@@ -313,7 +313,7 @@ class McpServiceTests(unittest.TestCase):
                 ("ping", "spot"),
                 ("price", "spot", None, None, None),
                 ("price", "spot", None, ["BTCUSDT", "ETHUSDT"], None),
-                ("exchange", "spot", None, ["BTCUSDT", "ETHUSDT"], "TRADING"),
+                ("exchange", "spot", None, ["BTCUSDT", "ETHUSDT"], None),
             ],
         )
         self.assertEqual(account_adapter.calls[0]["symbol"], "BTCUSDT")

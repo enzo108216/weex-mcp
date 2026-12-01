@@ -2,6 +2,47 @@ import unittest
 
 
 class ToolSchemaTests(unittest.TestCase):
+    def test_embedded_schema_snapshots_cannot_mutate_the_active_registry(self):
+        from weex_mcp.service import build_default_service
+        from weex_mcp.tool_registry import ToolDefinition, ToolRegistry
+
+        for surface in ("constructor", "get_tool", "list_tools", "tools/list"):
+            with self.subTest(surface=surface):
+                definition = ToolDefinition(
+                    name="market_ping", module="market", permission="NONE", description="Ping",
+                    input_schema={"type": "object", "properties": {"market": {"type": "string"}}},
+                )
+                registry = ToolRegistry([definition])
+                service = build_default_service(registry=registry)
+
+                def list_schema(active_service=service):
+                    return active_service.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[
+                        "result"
+                    ]["tools"][0]["inputSchema"]
+
+                if surface == "constructor":
+                    exposed = definition.input_schema
+                elif surface == "get_tool":
+                    exposed = registry.get_tool("market_ping").input_schema
+                elif surface == "list_tools":
+                    exposed = registry.list_tools()[0]["inputSchema"]
+                else:
+                    exposed = list_schema()
+                exposed["properties"]["market"]["type"] = "integer"
+                self.assertEqual(list_schema()["properties"]["market"]["type"], "string")
+
+    def test_default_output_schema_is_detached_even_between_registries(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        exported = build_default_registry().list_tools()[0]["outputSchema"]
+        before = exported["properties"]["ok"]["type"]
+        try:
+            exported["properties"]["ok"]["type"] = "integer"
+            other = build_default_registry().list_tools()[0]["outputSchema"]
+            self.assertEqual(other["properties"]["ok"]["type"], before)
+        finally:
+            exported["properties"]["ok"]["type"] = before
+
     def test_registry_projection_filters_modules_and_credential_modes_without_cross_build_mutation(self):
         from weex_mcp.tool_registry import build_default_registry
 
@@ -304,6 +345,14 @@ class ToolSchemaTests(unittest.TestCase):
             ),
             (
                 "account_get_bills",
+                {"market": "futures", "trading_mode": "live", "bill_type": "income", "next_key_id": "1", "credential": credential},
+            ),
+            (
+                "account_get_bills",
+                {"market": "futures", "trading_mode": "live", "bill_type": "income", "next_key_time": "2", "credential": credential},
+            ),
+            (
+                "account_get_bills",
                 {"market": "spot", "trading_mode": "live", "bill_type": "tax", "page": "0", "credential": credential},
             ),
         )
@@ -323,6 +372,18 @@ class ToolSchemaTests(unittest.TestCase):
         valid = (
             (
                 "account_get_orders",
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "status": "history",
+                    "symbol": "BTCUSDT",
+                    "start_time": "1700000000000",
+                    "end_time": str(1_700_000_000_000 + ninety_days_ms),
+                    "credential": credential,
+                },
+            ),
+            (
+                "account_get_orders",
                 {"market": "futures", "trading_mode": "live", "status": "history", "start_time": "0", "end_time": str(ninety_days_ms), "credential": credential},
             ),
             (
@@ -339,6 +400,18 @@ class ToolSchemaTests(unittest.TestCase):
             ),
         )
         invalid = (
+            (
+                "account_get_orders",
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "status": "history",
+                    "symbol": "BTCUSDT",
+                    "start_time": "1700000000000",
+                    "end_time": str(1_700_000_000_000 + ninety_days_ms + 1),
+                    "credential": credential,
+                },
+            ),
             (
                 "account_get_orders",
                 {"market": "futures", "trading_mode": "live", "status": "history", "start_time": "0", "end_time": str(ninety_days_ms + 1), "credential": credential},
@@ -374,7 +447,12 @@ class ToolSchemaTests(unittest.TestCase):
         valid_and_invalid = (
             (
                 "account_get_orders",
-                {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "limit": "1000", "page": "1", "credential": credential},
+                {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "limit": "200", "page": "1", "credential": credential},
+                {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "limit": "201", "credential": credential},
+            ),
+            (
+                "account_get_orders",
+                {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "page": "1", "credential": credential},
                 {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "page": "0", "credential": credential},
             ),
             (
@@ -384,8 +462,8 @@ class ToolSchemaTests(unittest.TestCase):
             ),
             (
                 "account_get_orders",
-                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "1000", "page": "0", "credential": credential},
-                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "1001", "credential": credential},
+                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "100", "page": "0", "credential": credential},
+                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "101", "credential": credential},
             ),
             (
                 "account_get_orders",
@@ -394,8 +472,8 @@ class ToolSchemaTests(unittest.TestCase):
             ),
             (
                 "account_get_trades",
-                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "2147483647", "credential": credential},
-                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "2147483648", "credential": credential},
+                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "200", "credential": credential},
+                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "201", "credential": credential},
             ),
             (
                 "account_get_trades",
@@ -422,6 +500,11 @@ class ToolSchemaTests(unittest.TestCase):
                 {"market": "futures", "trading_mode": "live", "bill_type": "income", "limit": "100", "credential": credential},
                 {"market": "futures", "trading_mode": "live", "bill_type": "income", "limit": "101", "credential": credential},
             ),
+            (
+                "account_get_transfer_records",
+                {"market": "spot", "trading_mode": "live", "from_type": "contract", "limit": "500", "credential": credential},
+                {"market": "spot", "trading_mode": "live", "limit": "501", "credential": credential},
+            ),
         )
 
         for tool_name, valid, invalid in valid_and_invalid:
@@ -430,6 +513,135 @@ class ToolSchemaTests(unittest.TestCase):
             with self.subTest(tool_name=tool_name, invalid=invalid):
                 with self.assertRaises(SchemaValidationError):
                     validate_tool_arguments(invalid, tools[tool_name]["inputSchema"])
+
+    def test_conditional_open_and_history_schemas_allow_one_sided_times(self):
+        from weex_mcp.schema_validation import validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
+        schema = tools["account_get_conditional_orders"]["inputSchema"]
+        credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
+        base = {
+            "market": "futures",
+            "trading_mode": "live",
+            "credential": credential,
+        }
+
+        validate_tool_arguments(base | {"status": "open", "start_time": "1700000000000"}, schema)
+        validate_tool_arguments(base | {"status": "open", "end_time": "1700000000001"}, schema)
+        validate_tool_arguments(base | {"status": "history", "start_time": "1700000000000"}, schema)
+        validate_tool_arguments(base | {"status": "history", "end_time": "1700000000001"}, schema)
+
+    def test_openapi_history_schemas_distinguish_zero_sentinel_from_milliseconds(self):
+        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
+        credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
+        start = 1_700_000_000_000
+        ninety_days = 90 * 24 * 60 * 60 * 1000
+        cases = (
+            (
+                "account_get_orders",
+                {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "credential": credential},
+            ),
+            (
+                "account_get_trades",
+                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "credential": credential},
+            ),
+            (
+                "account_get_conditional_orders",
+                {"market": "futures", "trading_mode": "live", "status": "open", "credential": credential},
+            ),
+        )
+        for name, base in cases:
+            schema = tools[name]["inputSchema"]
+            validate_tool_arguments(base | {"start_time": "0"}, schema)
+            validate_tool_arguments(base | {"end_time": "0"}, schema)
+            validate_tool_arguments(base | {"start_time": str(start)}, schema)
+            for invalid in (
+                base | {"start_time": "1"},
+                base | {"start_time": "0", "end_time": str(start)},
+                base | {"start_time": str(start), "end_time": str(start + ninety_days + 1)},
+            ):
+                with self.subTest(name=name, invalid=invalid):
+                    with self.assertRaises(SchemaValidationError):
+                        validate_tool_arguments(invalid, schema)
+
+        conditional_history = tools["account_get_conditional_orders"]["inputSchema"]
+        history_base = {
+            "market": "futures",
+            "trading_mode": "live",
+            "status": "history",
+            "credential": credential,
+        }
+        validate_tool_arguments(
+            history_base | {"start_time": str(start), "end_time": str(start + ninety_days)},
+            conditional_history,
+        )
+        with self.assertRaises(SchemaValidationError):
+            validate_tool_arguments(
+                history_base | {"start_time": "1", "end_time": "2"},
+                conditional_history,
+            )
+
+        futures_trades = tools["account_get_trades"]["inputSchema"]
+        futures_base = {
+            "market": "futures",
+            "trading_mode": "live",
+            "credential": credential,
+        }
+        validate_tool_arguments(
+            futures_base | {"start_time": "0", "end_time": "0"},
+            futures_trades,
+        )
+        validate_tool_arguments(
+            futures_base | {"start_time": str(start), "end_time": str(start + 7 * 24 * 60 * 60 * 1000)},
+            futures_trades,
+        )
+        validate_tool_arguments(futures_base | {"start_time": str(start)}, futures_trades)
+        validate_tool_arguments(futures_base | {"end_time": str(start)}, futures_trades)
+        with self.assertRaises(SchemaValidationError):
+            validate_tool_arguments(
+                futures_base | {"start_time": "1", "end_time": "2"},
+                futures_trades,
+            )
+
+        futures_orders = tools["account_get_orders"]["inputSchema"]
+        for trading_mode in ("live", "demo"):
+            order_base = {
+                "market": "futures",
+                "trading_mode": trading_mode,
+                "status": "history",
+                "credential": credential,
+            }
+            validate_tool_arguments(
+                order_base | {"start_time": "0", "end_time": "0"},
+                futures_orders,
+            )
+            validate_tool_arguments(
+                order_base | {"start_time": str(start)},
+                futures_orders,
+            )
+            for field in ("start_time", "end_time"):
+                with self.subTest(trading_mode=trading_mode, field=field):
+                    with self.assertRaises(SchemaValidationError):
+                        validate_tool_arguments(
+                            order_base | {field: "0"},
+                            futures_orders,
+                        )
+
+        transfer = tools["account_get_transfer_records"]["inputSchema"]
+        with self.assertRaises(SchemaValidationError):
+            validate_tool_arguments(
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "from_type": "unknown",
+                    "credential": credential,
+                },
+                transfer,
+            )
 
     def test_symbol_price_schema_restricts_price_type_by_market(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
@@ -443,6 +655,114 @@ class ToolSchemaTests(unittest.TestCase):
             validate_tool_arguments({"market": "spot", "symbol": "BTCUSDT", "price_type": "MARK"}, schema)
         with self.assertRaises(SchemaValidationError):
             validate_tool_arguments({"market": "futures", "symbol": "BTCUSDT", "price_type": "LAST"}, schema)
+
+    def test_defaulted_history_routes_require_both_zero_bounds(self):
+        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        registry = build_default_registry(enabled_modules={"market", "account", "partner"})
+        schemas = {tool["name"]: tool["inputSchema"] for tool in registry.list_tools()}
+        credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
+        cases = (
+            ("market_get_funding_rate", {"market": "futures", "mode": "history", "symbol": "BTCUSDT"}),
+            ("account_get_trades", {"market": "futures", "trading_mode": "live", "credential": credential}),
+            ("partner_get_affiliate_uids", {"credential": credential}),
+            ("partner_get_channel_user_trade_and_asset", {"credential": credential}),
+        )
+        for name, base in cases:
+            schema = schemas[name]
+            validate_tool_arguments(base, schema)
+            validate_tool_arguments(base | {"start_time": "0", "end_time": "0"}, schema)
+            for bound in ("start_time", "end_time"):
+                with self.subTest(name=name, bound=bound):
+                    validate_tool_arguments(base | {bound: "1786400000000"}, schema)
+                    with self.assertRaises(SchemaValidationError):
+                        validate_tool_arguments(base | {bound: "0"}, schema)
+
+    def test_market_history_schemas_match_downstream_time_boundaries(self):
+        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
+        funding = tools["market_get_funding_rate"]["inputSchema"]
+        advanced = tools["market_get_advanced_klines"]["inputSchema"]
+        start = 1_700_000_000_000
+
+        validate_tool_arguments(
+            {
+                "market": "futures",
+                "mode": "history",
+                "symbol": "BTCUSDT",
+                "start_time": "0",
+                "end_time": "0",
+            },
+            funding,
+        )
+        validate_tool_arguments(
+            {
+                "market": "futures",
+                "mode": "history",
+                "symbol": "BTCUSDT",
+                "start_time": str(start),
+            },
+            funding,
+        )
+        validate_tool_arguments(
+            {
+                "market": "futures",
+                "mode": "history",
+                "symbol": "BTCUSDT",
+                "start_time": str(start),
+                "end_time": str(start + 7 * 24 * 60 * 60 * 1000),
+            },
+            funding,
+        )
+        for start_time, end_time in (
+            ("0", str(start)),
+            ("999999999999", "1000000000000"),
+            (str(start), str(start + 7 * 24 * 60 * 60 * 1000 + 1)),
+        ):
+            with self.subTest(schema="funding", start_time=start_time, end_time=end_time):
+                with self.assertRaises(SchemaValidationError):
+                    validate_tool_arguments(
+                        {
+                            "market": "futures",
+                            "mode": "history",
+                            "symbol": "BTCUSDT",
+                            "start_time": start_time,
+                            "end_time": end_time,
+                        },
+                        funding,
+                    )
+
+        validate_tool_arguments(
+            {
+                "market": "futures",
+                "kind": "history",
+                "symbol": "BTCUSDT",
+                "interval": "1m",
+                "start_time": str(start),
+                "end_time": str(start + 90 * 24 * 60 * 60 * 1000),
+            },
+            advanced,
+        )
+        for start_time, end_time in (
+            ("999999999999", "1000000000000"),
+            (str(start), str(start + 90 * 24 * 60 * 60 * 1000 + 1)),
+        ):
+            with self.subTest(schema="advanced", start_time=start_time, end_time=end_time):
+                with self.assertRaises(SchemaValidationError):
+                    validate_tool_arguments(
+                        {
+                            "market": "futures",
+                            "kind": "history",
+                            "symbol": "BTCUSDT",
+                            "interval": "1m",
+                            "start_time": start_time,
+                            "end_time": end_time,
+                        },
+                        advanced,
+                    )
 
     def test_t3_account_and_market_schemas_encode_host_independent_contracts(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
@@ -517,7 +837,6 @@ class ToolSchemaTests(unittest.TestCase):
             {
                 "market": "spot",
                 "symbols": ["BTCUSDT", "ETHUSDT"],
-                "symbol_status": "TRADING",
             },
             exchange_info,
         )
@@ -528,6 +847,8 @@ class ToolSchemaTests(unittest.TestCase):
             )
         for arguments in (
             {"market": "spot", "symbol": "BTCUSDT", "symbols": ["ETHUSDT"]},
+            {"market": "spot", "symbol": "BTCUSDT", "symbol_status": "TRADING"},
+            {"market": "spot", "symbols": ["BTCUSDT"], "symbol_status": "TRADING"},
             {"market": "spot", "symbol_status": "UNKNOWN"},
             {"market": "futures", "symbols": ["BTCUSDT"]},
             {"market": "futures", "symbol_status": "TRADING"},
@@ -581,7 +902,7 @@ class ToolSchemaTests(unittest.TestCase):
                 "credential": credential,
                 "uid": "1",
                 "start_time": "0",
-                "end_time": "9223372036854775807",
+                "end_time": "0",
                 "page": "1",
                 "page_size": "100",
                 "expected_environment": "partner_test",
@@ -589,7 +910,23 @@ class ToolSchemaTests(unittest.TestCase):
             common,
         )
         validate_tool_arguments(
-            {"credential": credential, "page": "9223372036854775808"},
+            {
+                "credential": credential,
+                "start_time": "1700000000000",
+                "end_time": str(1_700_000_000_000 + 90 * 24 * 60 * 60 * 1000),
+            },
+            common,
+        )
+        validate_tool_arguments(
+            {"credential": credential, "start_time": "1700000000000"},
+            common,
+        )
+        validate_tool_arguments(
+            {"credential": credential, "end_time": "1700000000000"},
+            common,
+        )
+        validate_tool_arguments(
+            {"credential": credential, "page": "2147483647"},
             common,
         )
         for arguments in (
@@ -597,7 +934,15 @@ class ToolSchemaTests(unittest.TestCase):
             {"credential": credential, "uid": "01"},
             {"credential": credential, "uid": "9223372036854775808"},
             {"credential": credential, "start_time": "1"},
+            {"credential": credential, "start_time": "1", "end_time": "2"},
+            {"credential": credential, "start_time": "0", "end_time": "1700000000000"},
+            {
+                "credential": credential,
+                "start_time": "1700000000000",
+                "end_time": str(1_700_000_000_000 + 90 * 24 * 60 * 60 * 1000 + 1),
+            },
             {"credential": credential, "page": "0"},
+            {"credential": credential, "page": "2147483648"},
             {"credential": credential, "page_size": "101"},
             {"credential": credential, "expected_environment": "unknown"},
         ):
@@ -610,6 +955,14 @@ class ToolSchemaTests(unittest.TestCase):
             {"credential": credential, "coin": "BTC", "product_type": "FUTURES"},
             commission,
         )
+        validate_tool_arguments(
+            {"credential": credential, "start_time": "1700000000000"},
+            commission,
+        )
+        validate_tool_arguments(
+            {"credential": credential, "end_time": "1700000000000"},
+            commission,
+        )
         for field, value in (("coin", "ETH"), ("product_type", "MARGIN")):
             with self.assertRaises(SchemaValidationError):
                 validate_tool_arguments({"credential": credential, field: value}, commission)
@@ -619,8 +972,9 @@ class ToolSchemaTests(unittest.TestCase):
             {
                 "credential": credential,
                 "product_type": "SPOT",
-                "start_time": "0",
-                "end_time": "1",
+                "start_time": "2026-01-01",
+                "end_time": "2026-01-31",
+                "page_num": "2147483647",
             },
             sub_channel,
         )
@@ -635,6 +989,10 @@ class ToolSchemaTests(unittest.TestCase):
             sub_channel,
         )
         for arguments in (
+            {
+                "credential": credential, "product_type": "SPOT", "start_time": "2026-01-01",
+                "end_time": "2026-01-31", "page_num": "2147483648",
+            },
             {
                 "credential": credential,
                 "product_type": "SPOT",
@@ -652,8 +1010,14 @@ class ToolSchemaTests(unittest.TestCase):
                 "credential": credential,
                 "product_type": "SPOT",
                 "start_time": None,
-                "end_time": "1",
+                "end_time": "2026-01-01",
                 "expected_environment": "partner_test",
+            },
+            {
+                "credential": credential,
+                "product_type": "SPOT",
+                "start_time": "1700000000000",
+                "end_time": "1700000000001",
             },
         ):
             with self.subTest(schema="sub_channel", arguments=arguments):

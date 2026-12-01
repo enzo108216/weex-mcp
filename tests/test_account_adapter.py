@@ -17,6 +17,229 @@ class FakeSecretProvider:
 
 
 class AccountAdapterTests(unittest.TestCase):
+    def test_transfer_records_require_whole_second_bounds_on_downstream_wire(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+        )
+        common = {
+            "market": "spot",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+
+        adapter.get_transfer_records(after="2000", before="3000", **common)
+
+        self.assertEqual(requests[0]["query"], {"after": 3, "before": 2})
+        self.assertIn("after=3&before=2", requests[0]["url"])
+
+        for after, before in (("1501", "4000"), ("1000", "3999"), ("2001", "2999")):
+            with self.subTest(after=after, before=before):
+                with self.assertRaisesRegex(ValueError, "whole-second"):
+                    adapter.get_transfer_records(after=after, before=before, **common)
+        self.assertEqual(len(requests), 1)
+
+    def test_transfer_records_reject_silent_downstream_fallbacks(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        now_ms = 1_800_000_000_000
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "market": "spot",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+
+        adapter.get_transfer_records(
+            after=str(now_ms - 24 * 60 * 60 * 1000),
+            before=str(now_ms),
+            from_type="contract",
+            limit="500",
+            **common,
+        )
+        self.assertEqual(requests[0]["query"]["fromType"], "CONTRACT")
+        self.assertEqual(requests[0]["query"]["limit"], "500")
+
+        invalid_calls = (
+            lambda: adapter.get_transfer_records(limit="501", **common),
+            lambda: adapter.get_transfer_records(from_type="unknown", **common),
+            lambda: adapter.get_transfer_records(
+                after=str(now_ms - 100 * 24 * 60 * 60 * 1000),
+                **common,
+            ),
+            lambda: adapter.get_transfer_records(
+                before=str(now_ms - 8 * 24 * 60 * 60 * 1000),
+                **common,
+            ),
+            lambda: adapter.get_transfer_records(
+                after=str(now_ms - 100 * 24 * 60 * 60 * 1000),
+                before=str(now_ms),
+                **common,
+            ),
+        )
+        for call in invalid_calls:
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError):
+                    call()
+        self.assertEqual(len(requests), 1)
+
+    def test_empty_spot_tax_request_sends_signed_empty_json_object(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+        )
+
+        adapter.get_bills(
+            market="spot",
+            trading_mode="live",
+            bill_type="tax",
+            credential_argument={"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        )
+
+        self.assertEqual(requests[0]["body"], {})
+        self.assertEqual(requests[0]["data"], b"{}")
+
+    def test_spot_account_bill_inclusive_end_uses_exclusive_downstream_bound(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+        )
+        common = {
+            "market": "spot",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        timestamp = "1786400000000"
+        adapter.get_bills(start_time=timestamp, end_time=timestamp, **common)
+        adapter.get_bills(end_time="9223372036854775806", **common)
+        adapter.get_bills(bill_type="funding", end_time=timestamp, **common)
+        self.assertEqual(
+            [json.loads(prepared["data"]) for prepared in requests],
+            [
+                {"after": timestamp, "before": "1786400000001"},
+                {"before": "9223372036854775807"},
+                {"endTime": timestamp},
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "end_time"):
+            adapter.get_bills(end_time="9223372036854775807", **common)
+        self.assertEqual(len(requests), 3)
+
+    def test_futures_income_uses_null_for_the_unspecified_opposite_time_bound(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b'{"items":[]}',
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "bill_type": "income",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        start, end = "1786400000000", "1786464000000"
+        for filters, expected in (
+            ({"start_time": start}, {"startTime": start, "endTime": None}),
+            ({"end_time": end}, {"startTime": None, "endTime": end}),
+            ({}, {}),
+            ({"start_time": start, "end_time": end}, {"startTime": start, "endTime": end}),
+        ):
+            with self.subTest(filters=filters):
+                adapter.get_bills(**common, **filters)
+                self.assertEqual(json.loads(requests[-1]["data"]), expected)
+
+    def test_futures_income_cursor_fields_must_be_provided_together(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b'{"items":[]}',
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "bill_type": "income",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+
+        for filters in ({"next_key_id": "1"}, {"next_key_time": "2"}):
+            with self.subTest(filters=filters):
+                with self.assertRaises(ValueError):
+                    adapter.get_bills(**filters, **common)
+        self.assertEqual(requests, [])
+
+    def test_spot_history_limits_and_time_windows_match_downstream(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        now_ms = 1_800_000_000_000
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "market": "spot",
+            "trading_mode": "live",
+            "symbol": "BTCUSDT",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        start = now_ms - 90 * 24 * 60 * 60 * 1000
+
+        adapter.get_orders(status="history", start_time=str(start), end_time=str(now_ms), limit="200", **common)
+        adapter.get_trades(start_time=str(start), end_time=str(now_ms), limit="200", **common)
+
+        invalid_calls = (
+            lambda: adapter.get_orders(status="history", limit="201", **common),
+            lambda: adapter.get_trades(limit="201", **common),
+            lambda: adapter.get_orders(
+                status="history",
+                start_time=str(start - 1),
+                end_time=str(now_ms),
+                **common,
+            ),
+            lambda: adapter.get_trades(
+                start_time=str(now_ms - 366 * 24 * 60 * 60 * 1000),
+                **common,
+            ),
+        )
+        for call in invalid_calls:
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError):
+                    call()
+        self.assertEqual(len(requests), 2)
+
     def test_futures_order_history_enforces_90_day_catalog_window_before_transport(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
         from weex_mcp.tenant_context import TenantContext
@@ -52,6 +275,115 @@ class AccountAdapterTests(unittest.TestCase):
                     )
 
         self.assertEqual(len(requests), 2)
+
+    def test_futures_order_history_enforces_live_limit_and_single_bound_age(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        now_ms = 1_800_000_000_000
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "market": "futures",
+            "status": "history",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        boundary = now_ms - 90 * 24 * 60 * 60 * 1000
+
+        adapter.get_orders(trading_mode="live", start_time=str(boundary), limit="100", **common)
+        adapter.get_orders(trading_mode="demo", end_time=str(boundary), limit="1000", **common)
+
+        for call in (
+            lambda: adapter.get_orders(trading_mode="live", limit="101", **common),
+            lambda: adapter.get_orders(trading_mode="live", start_time=str(boundary - 1), **common),
+            lambda: adapter.get_orders(trading_mode="demo", end_time=str(boundary - 1), **common),
+        ):
+            with self.subTest(call=call):
+                with self.assertRaises(ValueError):
+                    call()
+        self.assertEqual(len(requests), 2)
+
+    def test_futures_trade_history_accepts_zero_sentinel_and_rejects_non_millisecond_pair(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: 1_800_000_000,
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+
+        adapter.get_trades(start_time="0", end_time="0", **common)
+        with self.assertRaises(ValueError):
+            adapter.get_trades(start_time="1", end_time="2", **common)
+
+        self.assertEqual(len(requests), 1)
+
+    def test_futures_trade_history_accepts_each_single_time_bound(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        now_ms = 1_800_000_000_000
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        start = now_ms - 24 * 60 * 60 * 1000
+
+        adapter.get_trades(start_time=str(start), **common)
+        adapter.get_trades(end_time=str(now_ms), **common)
+
+        self.assertEqual(requests[0]["query"], {"startTime": str(start)})
+        self.assertEqual(requests[1]["query"], {"endTime": str(now_ms)})
+
+    def test_futures_trade_history_rejects_lone_zero_and_out_of_window_start_only(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        now_ms = 1_800_000_000_000
+        oldest = now_ms - 7 * 24 * 60 * 60 * 1000
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        adapter.get_trades(start_time=str(oldest), **common)
+        self.assertEqual(requests[0]["query"], {"startTime": str(oldest)})
+        for filters in (
+            {"start_time": "0"}, {"end_time": "0"},
+            {"start_time": str(oldest - 1)}, {"start_time": str(now_ms + 1)},
+        ):
+            with self.subTest(filters=filters):
+                with self.assertRaises(ValueError):
+                    adapter.get_trades(**common, **filters)
+        self.assertEqual(len(requests), 1)
 
     def test_futures_income_enforces_100_day_catalog_window_before_transport(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -276,6 +608,35 @@ class AccountAdapterTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, "invalid_response")
 
+    def test_futures_position_ids_are_exact_strings_only_in_normalized_results(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        common = {
+            "market": "futures",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        for mode, single in (("live", False), ("demo", False), ("live", True)):
+            with self.subTest(mode=mode, single=single):
+                row = {
+                    "symbol": "BTCSUSDT" if mode == "demo" else "BTCUSDT",
+                    "id": 9007199254740993,
+                    "separatedOpenOrderId": 9223372036854775807,
+                    "createdTime": 1800000000000,
+                }
+                upstream = {"data": [row]}
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=lambda prepared, timeout, upstream=upstream: json.dumps(upstream).encode(),
+                )
+                call = adapter.get_position if single else adapter.get_positions
+                result = call(trading_mode=mode, symbol="BTCUSDT", **common)
+
+                expected = dict(row, id="9007199254740993", separatedOpenOrderId="9223372036854775807", symbol="BTCUSDT")
+                self.assertEqual(result["positions"], [expected])
+                self.assertEqual(result["raw"], upstream)
+
     def test_demo_positions_normalize_simulated_symbols_before_filtering(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
         from weex_mcp.tenant_context import TenantContext
@@ -364,14 +725,18 @@ class AccountAdapterTests(unittest.TestCase):
                     _captured.update(prepared)
                     return b"[]"
 
-                adapter = WeexAccountRestAdapter(secret_provider=FakeSecretProvider(), transport=fake_transport)
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=fake_transport,
+                    time_func=lambda: 1_800_000_001,
+                )
                 adapter.get_orders(
                     market=market,
                     trading_mode="live",
                     status="history",
                     symbol="BTCUSDT",
-                    start_time="100",
-                    end_time="200",
+                    start_time="1800000000000",
+                    end_time="1800000000100",
                     limit="10",
                     page="2",
                     credential_argument={"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
@@ -380,8 +745,116 @@ class AccountAdapterTests(unittest.TestCase):
 
                 self.assertEqual(
                     captured["query"],
-                    {"symbol": "BTCUSDT", "startTime": "100", "endTime": "200", "limit": "10", "page": "2"},
+                    {"symbol": "BTCUSDT", "startTime": "1800000000000", "endTime": "1800000000100", "limit": "10", "page": "2"},
                 )
+
+    def test_futures_order_history_reports_unverified_pagination_without_changing_request(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        common = {
+            "status": "history",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        for market, mode, path, filters in (
+            ("futures", "live", "/capi/v3/order/history", {"page": "2"}),
+            ("futures", "demo", "/capi/v3/sim/order/history", {}),
+            ("spot", "live", "/api/v3/allOrders", {"symbol": "BTCUSDT", "page": "2"}),
+        ):
+            with self.subTest(market=market, mode=mode):
+                requests = []
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=lambda prepared, timeout, requests=requests: requests.append(prepared) or b"[]",
+                )
+                result = adapter.get_orders(market=market, trading_mode=mode, **filters, **common)
+
+                self.assertEqual(len(requests), 1)
+                self.assertIn(path, requests[0]["url"])
+                self.assertEqual(requests[0]["query"], filters)
+                self.assertEqual(result["orders"], [])
+                self.assertEqual(result["raw"], [])
+                if market == "futures":
+                    self.assertEqual(result["pagination"], {"status": "unverified"})
+                else:
+                    self.assertNotIn("pagination", result)
+
+    def test_order_ids_are_exact_strings_only_in_normalized_results(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        order_id = 9223372036854775807
+        common = {
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        row = {"orderId": order_id, "status": "FILLED", "clientOrderId": "opaque", "time": 1800000000000}
+        for market, status, filters in (
+            ("futures", "single", {"order_id": str(order_id)}),
+            ("futures", "open", {}),
+            ("spot", "open", {}),
+            ("spot", "single", {"order_id": str(order_id)}),
+            ("spot", "history", {"symbol": "BTCUSDT"}),
+        ):
+            with self.subTest(market=market, status=status):
+                upstream = {"data": row if status == "single" else [row]}
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=lambda prepared, timeout, upstream=upstream: json.dumps(upstream).encode(),
+                )
+                result = adapter.get_orders(market=market, status=status, **filters, **common)
+
+                expected = dict(row, orderId=str(order_id))
+                self.assertEqual(result["orders"], expected if status == "single" else [expected])
+                self.assertNotIn("pagination", result)
+                self.assertEqual(result["raw"], upstream)
+
+    def test_trade_ids_are_exact_strings_only_in_normalized_results(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        row = {"id": 9007199254740993, "orderId": 9223372036854775807, "time": 1800000000000}
+        upstream = [row]
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: json.dumps(upstream).encode(),
+        )
+        for market in ("spot", "futures"):
+            with self.subTest(market=market):
+                result = adapter.get_trades(
+                    market=market, trading_mode="live", symbol="BTCUSDT",
+                    credential_argument={"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+                    context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+                )
+                self.assertEqual(result["trades"], [dict(row, id="9007199254740993", orderId="9223372036854775807")])
+                self.assertEqual(result["raw"], upstream)
+
+    def test_conditional_order_ids_are_exact_strings_only_in_normalized_results(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        for status, actual_id in (("open", None), ("history", 9223372036854775807)):
+            with self.subTest(status=status):
+                row = {"algoId": 9007199254740993, "actualOrderId": actual_id, "triggerTime": 1800000000000}
+                data = {"orders": [row], "hasMore": False} if status == "history" else [row]
+                upstream = {"data": data}
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=FakeSecretProvider(),
+                    transport=lambda prepared, timeout, upstream=upstream: json.dumps(upstream).encode(),
+                )
+                result = adapter.get_conditional_orders(status=status, **common)
+
+                expected = dict(row, algoId="9007199254740993", actualOrderId=None if actual_id is None else str(actual_id))
+                self.assertEqual(result["conditional_orders"], [expected])
+                self.assertEqual(result["raw"], upstream)
 
     def test_open_and_single_order_queries_only_send_endpoint_catalog_fields(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -430,7 +903,7 @@ class AccountAdapterTests(unittest.TestCase):
                 "spot",
                 "account",
                 "/api/v3/account/bills",
-                {"coinId": "7", "bizType": "trade_out", "after": "100", "before": "200", "limit": "10"},
+                {"coinId": "7", "bizType": "trade_out", "after": "100", "before": "201", "limit": "10"},
             ),
             (
                 "spot",
@@ -580,6 +1053,37 @@ class AccountAdapterTests(unittest.TestCase):
 
         self.assertEqual(result["bills"]["items"], [{"income": "1"}])
         self.assertEqual(result["bills"]["nextKeyId"], "2")
+
+    def test_futures_income_preserves_large_bill_id_and_cursor_as_decimal_strings(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.tenant_context import TenantContext
+
+        cursor = 686960019383517338
+        timestamp = 1763784031721
+        upstream = {
+            "hasNextPage": True,
+            "items": [{"billId": cursor, "time": timestamp}],
+            "nextKey": {"nextKeyId": cursor, "nextKeyTime": timestamp},
+        }
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, timeout: requests.append(prepared) or json.dumps(upstream).encode(),
+        )
+        common = {
+            "market": "futures",
+            "trading_mode": "live",
+            "bill_type": "income",
+            "credential_argument": {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
+            "context": TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
+        }
+        result = adapter.get_bills(**common)
+        page = result["bills"]
+        self.assertEqual(page["nextKey"], {"nextKeyId": str(cursor), "nextKeyTime": timestamp})
+        self.assertEqual(page["items"], [{"billId": str(cursor), "time": timestamp}])
+        self.assertEqual(result["raw"], upstream)
+        adapter.get_bills(**common, next_key_id=page["nextKey"]["nextKeyId"], next_key_time=str(timestamp))
+        self.assertEqual(json.loads(requests[-1]["data"]), {"nextKeyId": str(cursor), "nextKeyTime": str(timestamp)})
 
     def test_account_list_responses_reject_non_object_items(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
