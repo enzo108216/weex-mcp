@@ -32,6 +32,31 @@ def _discover(service, *, protocol_version=None):
     return response, response["result"]["_meta"]["com.weex/mcp"]["compatibility"]
 
 
+def _broker_tools():
+    return [
+        {
+            "name": name,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    **{field: {"type": "string"} for field in fields},
+                    **optional,
+                },
+                "required": list(fields),
+                "additionalProperties": False,
+            },
+            "outputSchema": {"type": "object"},
+            "_meta": {"com.weex/mcp": {"module": "broker", "permission": permission}},
+        }
+        for name, fields, optional, permission in (
+            ("broker_oauth_generate_authorization_url", ("client_id", "redirect_uri"),
+             {"oauth_security": {"type": "object"}}, "NONE"),
+            ("broker_oauth_exchange_code_for_api_key",
+             ("client_id", "client_secret", "redirect_uri", "code", "code_verifier"), {}, "CREATE_API_KEY"),
+        )
+    ]
+
+
 class CompatibilityManifestTests(unittest.TestCase):
     def test_boundary_contract_candidate_metadata_is_pinned_but_not_active(self):
         from weex_mcp.compatibility import (
@@ -46,7 +71,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             {
                 "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
                 "schema_version": 2,
-                "boundary_contract_digest": "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+                "boundary_contract_digest": "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
                 "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
                 "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
                 "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
@@ -272,11 +297,94 @@ class CompatibilityManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "runtime.profile|runtime profile"):
                     build_default_service(**kwargs)
 
+    def test_broker_manifests_publish_only_the_two_oauth_tools(self):
+        from weex_mcp.compatibility import build_boundary_static_manifest, build_compatibility_manifest
+
+        tools = _broker_tools()
+        names = sorted(tool["name"] for tool in tools)
+        active = build_compatibility_manifest(
+            package_version="0.3.99", runtime_profile="broker_server", tools=tools,
+        )
+        static = build_boundary_static_manifest(
+            package_version="0.3.99", composition_kind="broker_server", tools=tools,
+        )
+        self.assertEqual(active["runtime_profile"], "broker_server")
+        self.assertEqual(static["composition_kind"], "broker_server")
+        self.assertEqual(active["tools"], names)
+        self.assertEqual(static["tools"], names)
+        self.assertEqual(active["modules"], ["broker"])
+        self.assertEqual(active["credential_modes"], [])
+        self.assertFalse(active["delegated_authorization"])
+        self.assertFalse(active["trade_enabled"])
+        self.assertEqual(static["versions"], {
+            "package": "0.3.99",
+            "tool_contract": "2",
+            "manifest": "2",
+            "broker_oauth": "2",
+        })
+        self.assertNotIn("boundary_contract_digest", static)
+        self.assertNotIn("grant_consumer_version", static)
+        for manifest in (active, static):
+            self.assertEqual(manifest["package_version"], "0.3.99")
+            content = dict(manifest)
+            digest = content.pop("manifest_digest")
+            self.assertEqual(digest, _canonical_digest(content))
+
+    def test_manifests_reject_broker_tools_in_default_and_local_profiles(self):
+        from weex_mcp.compatibility import build_boundary_static_manifest, build_compatibility_manifest
+
+        for profile in ("default", "local_user"):
+            with self.subTest(profile=profile):
+                with self.assertRaises(ValueError):
+                    build_compatibility_manifest(
+                        package_version="0.3.99", runtime_profile=profile, tools=_broker_tools(),
+                    )
+                with self.assertRaises(ValueError):
+                    build_boundary_static_manifest(
+                        package_version="0.3.99", composition_kind=profile, tools=_broker_tools(),
+                    )
+
+    def test_broker_manifests_reject_other_tools_or_private_account_arguments(self):
+        from weex_mcp.compatibility import build_boundary_static_manifest, build_compatibility_manifest
+
+        tools = _broker_tools()
+        wrong_module = _broker_tools()
+        wrong_module[0]["_meta"]["com.weex/mcp"]["module"] = "market"
+        extra_tool = _broker_tools()[0]
+        extra_tool["name"] = "broker_oauth_other"
+        open_schema = _broker_tools()
+        open_schema[0]["inputSchema"]["additionalProperties"] = True
+        optional_exchange = _broker_tools()
+        optional_exchange[1]["inputSchema"]["required"] = []
+        invalid = {
+            "missing tool": tools[:1],
+            "duplicate tool": [tools[0], tools[0]],
+            "extra tool": [*tools, extra_tool],
+            "non-Broker module": wrong_module,
+            "open input schema": open_schema,
+            "optional exchange parameters": optional_exchange,
+        }
+        for field in ("credential", "delegated_authorization", "flow_id"):
+            with_argument = _broker_tools()
+            with_argument[1]["inputSchema"]["properties"][field] = {"type": "string"}
+            invalid[field] = with_argument
+
+        for reason, catalog in invalid.items():
+            with self.subTest(reason=reason):
+                with self.assertRaises(ValueError):
+                    build_compatibility_manifest(
+                        package_version="0.3.99", runtime_profile="broker_server", tools=catalog,
+                    )
+                with self.assertRaises(ValueError):
+                    build_boundary_static_manifest(
+                        package_version="0.3.99", composition_kind="broker_server", tools=catalog,
+                    )
+
     def test_unpublished_version_source_package_and_docs_contract(self):
         from weex_mcp import __version__
 
         server = json.loads((ROOT / "server.json").read_text())
-        self.assertEqual(__version__, "0.3.8")
+        self.assertEqual(__version__, "0.3.14")
         self.assertEqual(server["version"], __version__)
         self.assertEqual(server["packages"][0]["version"], __version__)
         self.assertTrue((ROOT / "src" / "weex_mcp" / "compatibility.py").is_file())
@@ -299,7 +407,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             with self.subTest(document="README", required=required):
                 self.assertIn(required, readme)
         for required in (
-            "0.3.8",
+            "0.3.14",
             "unpublished",
             "manifest_digest",
             "tool_set_digest",

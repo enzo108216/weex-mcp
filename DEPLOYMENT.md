@@ -4,7 +4,7 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d`.
+`sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77`.
 That proposal marker is not active runtime behavior. This source branch
 contains MCP Core T5-T11 and the approved local `0.3.8` repair candidate with
 grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`
@@ -25,15 +25,21 @@ fallback, shadow write, or dual send is allowed.
 | Default, stdio, basic serve | 13 Market | Public-only |
 | Local User, Trade off | 31 | Trusted context and credential binding |
 | Local User, Trade on | 45 | 31 reads plus 14 Direct mutations and a GrantConsumer |
+| Explicit Broker OAuth embedding | 2 OAuth tools | External Broker Host authenticates and controls access |
+| `serve`, `WEEX_MCP_PROFILE=broker_server` (`0.3.14`) | 2 OAuth tools | External Broker Host controls access, callbacks, and credential storage |
 
 The 38-definition non-Partner registry is a library projection, not the basic
-runtime catalog. Broker private/OAuth capability is unavailable.
+runtime catalog. The Broker composition is separate from Default, stdio,
+Local User, and Trader Skills. Only `serve` consults `WEEX_MCP_PROFILE`; unset
+or `default` keeps the basic Market catalog. If a Local User Spot origin is
+outside the Partner policy, only the Partner adapter is unavailable; the
+other tools keep their configured routes.
 
 ## Required cloud configuration
 
 | Environment variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `WEEX_SERVICE_AUTH_TOKEN` | Cloud: yes | empty | Bearer token for `/mcp`; at least 32 printable ASCII characters without whitespace |
+| `WEEX_SERVICE_AUTH_TOKEN` | Default `serve`: yes; Broker `serve`: optional | empty | Bearer token for `/mcp`; at least 32 printable ASCII characters without whitespace |
 | `WEEX_MCP_BIND_HOST` | No | `127.0.0.1` | Process or Compose bind address |
 | `WEEX_MCP_PORT` | No | `8080` | Container/process listen port |
 | `WEEX_MCP_HOST_PORT` | Compose: no | `8080` | Host-published port |
@@ -100,12 +106,13 @@ firewall/network policy, request-body log suppression, and gateway controls.
 
 ## MCP and credential boundary
 
-`POST /mcp` requires `Authorization: Bearer <WEEX_SERVICE_AUTH_TOKEN>` in
-cloud mode. Basic HTTP and stdio remain public Market-only.
+Default `serve` requires `Authorization: Bearer <WEEX_SERVICE_AUTH_TOKEN>` for
+`POST /mcp`. In Broker `serve`, the same check applies when a token is set.
+Basic HTTP and stdio remain public Market-only.
 
 Private Account, Partner, and Trade tools are library compositions. A trusted
 Host creates `AuthenticatedInvocationContext`, selects the account and route,
-and supplies a credential binding resolved by its SecretProvider. No MCP tool
+and supplies a credential binding resolved by its SecretProvider. No such tool
 argument may contain credential material or a credential reference.
 
 For Direct mutations:
@@ -124,10 +131,52 @@ For Direct mutations:
 MCP dispatch is the only grant consumer. An unknown or partial result enters
 review/reconciliation state and must not be blindly retried.
 
+### Broker OAuth embedding
+
+Use `weex_mcp.broker.build_broker_oauth_service(settings=settings)`. An
+`adapter` is optional. Broker OAuth is stateless in MCP; the embedding Broker
+Host controls caller access, binds the flow and OAuth state to its owner,
+validates the callback, and prevents callback replay.
+
+- `broker_oauth_generate_authorization_url` takes `client_id` and
+  `redirect_uri`. The Host may pass a complete `oauth_security` object with
+  `state`, `code_verifier`, and `code_challenge`; omitting it generates that
+  group. The result includes the authorization URL and the security group,
+  including `code_challenge_method: "S256"`.
+- After verifying the callback, the Host calls
+  `broker_oauth_exchange_code_for_api_key` with `client_id`, `client_secret`,
+  `redirect_uri`, `code`, and the matching `code_verifier`. On success
+  `structuredContent.data.credential` contains `type: "plaintext"`,
+  `api_key`, `api_secret`, and `api_passphrase`. The Host stores the credential.
+
+Read successful data from `structuredContent` and keep it out of logs along
+with request bodies. Keep the connection inside the Broker backend or use TLS
+between trusted components. MCP does not expose an OAuth callback endpoint,
+persist credentials, or automatically retry key creation. If key creation or
+storage is uncertain, keep the callback consumed and reconcile in the Host.
+
+### Broker OAuth serve configuration
+
+Start the `0.3.14` candidate in Broker mode:
+
+```bash
+WEEX_MCP_PROFILE=broker_server weex-mcp serve
+```
+
+The profile selects the two-tool Broker composition. OAuth client settings
+are request arguments. The former `WEEX_MCP_BROKER_FLOW_STORE_FACTORY`,
+`WEEX_MCP_BROKER_CLIENT_ID`, `WEEX_MCP_BROKER_CLIENT_SECRET`, and
+`WEEX_MCP_BROKER_REDIRECT_URI` are no longer read by MCP. Do not send the
+`0.3.11` candidate's `flow_id` requests to this version.
+
+When configured, `WEEX_SERVICE_AUTH_TOKEN` enables the existing bearer check.
+When omitted, `serve` adds no bearer check. Keep this endpoint private to the
+Broker backend, which controls access in either case.
+
 ## Audit and logging
 
 If `WEEX_AUDIT_LOG_FILE` is set, the service writes one redacted technical
-event for each private tool call. Business responses do not carry internal
+event for each Account, Partner, or Trade tool call. The Broker Host owns Broker flow auditing. Business responses do not carry internal
 identity or audit payloads. Raw keys, secrets, passphrases, and credential
 references must not enter logs.
 
@@ -178,6 +227,11 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
+Version `0.3.14` is an unpublished unified candidate. Broker `serve` and Trader
+can install the same verified wheel; Trader uses its Local User composition
+regardless of the server profile environment setting. The prior
+`0.3.13`, `0.3.12`, `0.3.11`, and `0.3.9` candidates remain unpublished.
+
 Version `0.3.8` is unpublished; `0.3.1` is a rejected unpublished artifact
 candidate and `0.3.0` remains an unpublished superseded candidate.
 
@@ -201,5 +255,7 @@ Skill/Host, compatibility manifest, and grant protocol as one compatible unit.
 Do not fall back per request and do not dual-send.
 
 Durable claimed or unknown grants remain review-required across rollback.
+After Trader writes a reviewed mutation archive (audit version 3), earlier
+Trader versions cannot read that journal. Preserve it intact during rollback.
 Before any new Direct write, reconcile the prior request. No database or
 external resource deletion is authorized by this document.

@@ -72,7 +72,7 @@ class DirectOutputContractTests(unittest.TestCase):
         self.assertEqual(
             manifest["versions"],
             {
-                "package": "0.3.8",
+                "package": "0.3.14",
                 "tool_contract": "2",
                 "manifest": "2",
                 "output": "1",
@@ -86,7 +86,7 @@ class DirectOutputContractTests(unittest.TestCase):
         self.assertEqual(manifest["versions"]["package"], __version__)
         self.assertEqual(
             manifest["boundary_contract_digest"],
-            "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+            "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
         )
         self.assertEqual(manifest["grant_consumer_version"], 2)
         self.assertRegex(manifest["manifest_digest"], r"^sha256:[0-9a-f]{64}$")
@@ -324,11 +324,13 @@ class DirectOutputContractTests(unittest.TestCase):
                         "class": "accepted",
                         "write_attempted": True,
                         "action": "batch_order",
+                        "client_order_id": "batch-1",
                     },
                     {
                         "class": "definitive_rejection",
                         "write_attempted": True,
                         "action": "batch_order",
+                        "client_order_id": "batch-2",
                     },
                 ],
             },

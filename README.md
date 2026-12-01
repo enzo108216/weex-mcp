@@ -6,12 +6,9 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-The approved local `0.3.8` repair candidate is unpublished. It preserves the
-`0.3.2` artifact as the previous baseline; `0.3.1` remains rejected and
-`0.3.0` remains superseded. This branch implements the revised MCP/Skill boundary
-locally; it is not a release, staging validation, or
-production-readiness claim. T18 and production remain not authorized; push,
-tag, and publish are also outside this candidate.
+Version `0.3.14` is an unpublished candidate. The same wheel supports
+Trader's Local User runtime and the Broker OAuth service. T18 and production
+use are not authorized.
 
 ## Contents
 
@@ -38,9 +35,8 @@ tag, and publish are also outside this candidate.
   tools plus 14 Direct mutation tools.
 - The library registry without Partner has 38 definitions. This is a library
   projection, not the basic runtime catalog.
-- Broker private/OAuth capability is unavailable. The retained adapter module
-  is internal implementation material and is not registered, dispatched,
-  auto-wired, or re-exported by MCP Core.
+- The Broker composition exposes two OAuth tools. Default HTTP, stdio,
+  and Local User do not expose them.
 - Private tools accept no public credential, confirmation, environment, or
   delegated-reference fields. A trusted Host supplies identity, account,
   credential, and execution-grant bindings out of band.
@@ -52,7 +48,7 @@ tag, and publish are also outside this candidate.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d`.
+`sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77`.
 That proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
@@ -66,9 +62,8 @@ release gates remain separate.
 
 The reviewed narrowing policies include `BC-ERR-001` and
 `BC-PARTNER-001`. The machine contract and 79-capability field-source
-evidence live in the official
-[WEEX Agent Skills repository](https://github.com/weex-labs/weex-agent-skills/tree/main/skills/weex-trader-skill/references).
-From the matching checkout, verify the fixed pair with:
+evidence are in `skills/weex-trader-skill/references/` in the matching WEEX
+Agent Skills checkout. From that checkout, verify the fixed pair with:
 
 ```bash
 python3 skills/weex-trader-skill/scripts/verify_mcp_boundary_pair.py --mcp-root <this-checkout>
@@ -76,17 +71,20 @@ python3 skills/weex-trader-skill/scripts/verify_mcp_boundary_pair.py --mcp-root 
 
 ## Installation
 
-Install a separately published core package only after release authorization:
+Install the verified local wheel from the directory that contains it:
 
 ```bash
-python -m pip install weex-mcp
+python -m pip install './weex_mcp-0.3.14-py3-none-any.whl'
 ```
 
-Install the optional HTTP server dependencies:
+For HTTP serving, install the same wheel with the `server` extra instead:
 
 ```bash
-python -m pip install 'weex-mcp[server]'
+python -m pip install './weex_mcp-0.3.14-py3-none-any.whl[server]'
 ```
+
+For published versions, use `python -m pip install weex-mcp`, or
+`python -m pip install 'weex-mcp[server]'` for HTTP serving.
 
 For source development:
 
@@ -130,9 +128,17 @@ adapters, and GrantConsumer. Trade-off exposes 31 tools; Trade-on exposes 45.
 side-effect-free request descriptions. It is not an MCP tool and does not read
 Host secrets or open a network connection.
 
+### Broker OAuth composition
+
+Embed the two tools with `weex_mcp.broker.build_broker_oauth_service`. OAuth
+client parameters are passed per request. The Broker Host controls access,
+validates callbacks, and stores credentials. See the
+[Broker OAuth contract](DEPLOYMENT.md#broker-oauth-embedding).
+
 ### Standalone HTTP service
 
-Only the service bearer token is required by the basic HTTP composition:
+Leaving `WEEX_MCP_PROFILE` unset or setting it to `default` exposes the 13
+Market tools and requires `WEEX_SERVICE_AUTH_TOKEN`:
 
 ```bash
 export WEEX_SERVICE_AUTH_TOKEN='replace-with-at-least-32-random-ascii-characters'
@@ -141,6 +147,16 @@ weex-mcp serve --port 8080 --workers 1
 
 The process binds to `127.0.0.1` by default. Health endpoints are
 `/healthz` and `/readyz`.
+
+To serve only the two Broker OAuth tools:
+
+```bash
+WEEX_MCP_PROFILE=broker_server weex-mcp serve
+```
+
+No storage factory or OAuth client environment variables are required.
+`WEEX_SERVICE_AUTH_TOKEN` is optional and enforced when configured. This
+profile applies only to `serve`. See [Broker deployment](DEPLOYMENT.md#broker-oauth-serve-configuration).
 
 ### Docker Compose
 
@@ -164,7 +180,7 @@ To bind one host interface:
 WEEX_MCP_BIND_HOST=192.168.1.20 ./scripts/docker-start.sh
 ```
 
-See [DEPLOYMENT.md](https://github.com/weex-labs/weex-mcp/blob/main/DEPLOYMENT.md)
+See [DEPLOYMENT.md](DEPLOYMENT.md)
 for configuration and rollback details.
 
 ## Client configuration
@@ -210,7 +226,7 @@ boundary manifest. Hosts should validate tool names, `tool_set_digest`,
 | Account | 11 | Trusted Host context and credential binding |
 | Partner | 7 | Local User read-only composition |
 | Trade | 14 | Direct mutation plus Host-private prepare/reconcile and one-shot grant |
-| Broker | 0 | Unavailable in MCP Core |
+| Broker OAuth | 2 | Explicit Broker embedding or Broker `serve` profile |
 
 The 14 Direct tools cover order placement/cancel, leverage, margin mode, batch
 operations, open-order cancellation, conditional orders, TP/SL, position
@@ -218,7 +234,7 @@ close, position margin, and auto-append margin.
 
 ## Credential and authorization boundary
 
-Private MCP input schemas contain only business arguments. The Host creates an
+Private Account, Partner, and Trade input schemas contain only business arguments. The Host creates an
 authenticated invocation context and supplies a trusted credential binding.
 MCP Core resolves the binding through the injected SecretProvider; callers
 cannot submit plaintext keys or references in tool JSON.
@@ -284,7 +300,7 @@ this branch into a published release.
   `docker compose config`.
 
 Known external defects are recorded in
-[KNOWN_ISSUES.md](https://github.com/weex-labs/weex-mcp/blob/main/KNOWN_ISSUES.md).
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Operational boundary
 
@@ -300,5 +316,5 @@ Broker Host.
 
 ## License
 
-This project is licensed under the MIT License. See
-[LICENSE](https://github.com/weex-labs/weex-mcp/blob/main/LICENSE).
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
+Upstream repository: `https://github.com/weex-labs/weex-mcp`.

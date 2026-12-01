@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
+from dataclasses import replace
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -610,6 +612,195 @@ class TradeRestOutcomeTests(unittest.TestCase):
         unreliable = self._capture_mutation_error(lambda: adapter.confirm_mutation(**common))
         self.assertEqual(unreliable.outcome_class, "unknown")
         self.assertNotIn("items", unreliable.details)
+
+    def test_batch_placement_keeps_verified_siblings_of_an_unknown_item(self):
+        from weex_mcp.response import direct_tool_response
+        from weex_mcp.trade_execution import TradeExecution
+
+        for market, endpoint, field in (
+            ("spot", "/api/v3/order/batch", "orderList"),
+            ("futures", "/capi/v3/batchOrders", "batchOrders"),
+        ):
+            for incomplete in (
+                None,
+                {"clientOrderId": "batch-c"},
+                {"clientOrderId": "batch-c", "success": False, "errorCode": "0"},
+                {"clientOrderId": "batch-c", "success": False, "errorCode": {"malformed": "evidence"}},
+                {"clientOrderId": "batch-c", "success": False, "errorMessage": " "},
+                {"clientOrderId": "batch-c", "success": 0, "errorCode": "rejected"},
+                {"clientOrderId": "batch-c", "orderId": "6789", "success": False, "errorCode": "rejected"},
+            ):
+                with self.subTest(market=market, incomplete=incomplete):
+                    rows = [
+                        {"clientOrderId": "batch-b", "success": False, "errorCode": "rejected"},
+                        {"clientOrderId": "batch-a", "success": True, "orderId": "12345"},
+                    ]
+                    if incomplete is not None:
+                        rows.append(incomplete)
+                    raw = {"orderList": rows} if market == "spot" else rows
+                    wire = json.dumps(raw).encode()
+                    adapter, resolved, context = self._components(lambda _prepared, _timeout, payload=wire: payload)
+                    clients = ("batch-a", "batch-b", "batch-c")
+                    body = {field: [{"newClientOrderId": client_id} for client_id in clients]}
+                    if market == "spot":
+                        body["symbol"] = "BTCUSDT"
+                    execution = TradeExecution(
+                        action="batch_order", market=market, trading_mode="live",
+                        summary={
+                            "action": "batch_order", "market": market, "trading_mode": "live",
+                            "endpoint": endpoint, "request_body": body,
+                        },
+                        risk={"status": "review_required"}, risk_signature="risk",
+                    )
+                    result = adapter.confirm_mutation(execution=execution, credential=resolved, context=context)
+                    outcome = result["_outcome"]
+                    self.assertEqual(outcome["class"], "partial")
+                    payload = direct_tool_response(
+                        tool_name="trade_place_batch_orders",
+                        arguments={"market": market, "orders": [{"client_order_id": c} for c in clients]},
+                        outcome={"class": outcome["class"], "write_attempted": True, "grant_disposition": "review_required"},
+                        reconciliation_template={"strategy": "per_item"},
+                        adapter_result=result, adapter_outcome=outcome,
+                    )
+                    self.assertEqual(payload["result"]["counts"], {"accepted": 1, "rejected": 1, "unknown": 1})
+                    accepted, rejected, unknown = payload["result"]["items"]
+                    self.assertEqual(accepted["upstream_order_id"], "12345")
+                    self.assertEqual(rejected["error"]["code"], "upstream_rejection")
+                    self.assertEqual(unknown["error"]["code"], "write_outcome_unknown")
+                    self.assertEqual(unknown["reconciliation"]["identity"], {"client_order_id": "batch-c"})
+                    self.assertNotIn("upstream_order_id", unknown)
+
+    def _dispatch_spot_batch(self, body, *, http_status=200, clients=("batch-a", "batch-b")):
+        from jsonschema import Draft202012Validator
+        from tests.test_trade_rest_complete import FakeMarketRulesAdapter
+
+        from weex_mcp.execution_authorization import ExecutionGrant, GrantClaim, IssuedGrant
+        from weex_mcp.local import build_local_user_service
+        from weex_mcp.settings import Settings
+
+        writes = []
+
+        def transport(request, _timeout):
+            writes.append((request["method"], request["url"]))
+            wire = json.dumps(body).encode() if not isinstance(body, bytes) else body
+            if http_status >= 400:
+                raise HTTPError(request["url"], http_status, "error", hdrs=None, fp=BytesIO(wire))
+            return wire
+
+        class Consumer:
+            def __init__(self):
+                self.terminal_states = []
+
+            def load(self, **_kwargs):
+                return self.issued
+
+            def claim(self, **kwargs):
+                return GrantClaim(kwargs["grant_id"], "claim-batch", "CLAIMED", kwargs["now"])
+
+            def finalize(self, **kwargs):
+                self.terminal_states.append(kwargs["terminal_state"])
+
+        adapter, _credential, context = self._components(transport)
+        rules = FakeMarketRulesAdapter()
+        adapter.market_adapter = rules
+        consumer = Consumer()
+        service = build_local_user_service(
+            settings=Settings(trade_enabled=True),
+            secret_provider=adapter.secret_provider,
+            market_adapter=rules,
+            trade_adapter=adapter,
+            grant_consumer=consumer,
+        )
+        tool = "trade_place_batch_orders"
+        arguments = {
+            "market": "spot",
+            "trading_mode": "live",
+            "orders": [
+                {"symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "0.01", "client_order_id": client}
+                for client in clients
+            ],
+        }
+        now = int(time.time() * 1000)
+        prepared = service.prepare_mutation(tool_name=tool, arguments=arguments, invocation_context=context, now_ms=now)
+        grant = ExecutionGrant(
+            grant_id="grant-batch",
+            state="ISSUED",
+            principal_id=context.principal.principal_id,
+            account_binding_id=context.account_binding.account_binding_id,
+            credential_fingerprint=context.credential_binding.credential_fingerprint,
+            tool_name=tool,
+            prepared_artifact_digest=prepared.prepared_artifact_digest,
+            execution_binding_digest=prepared.execution_binding_digest,
+            issued_at=now,
+            expires_at=prepared.expires_at,
+        )
+        consumer.issued = IssuedGrant(grant, prepared, now)
+        response = service.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": "batch", "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+            context=replace(context, execution_grant=grant),
+        )
+        payload = response["result"]["structuredContent"]
+        Draft202012Validator(service.registry.get_tool(tool).output_schema).validate(payload)
+        self.assertEqual(writes, [("POST", "https://api-spot.weex.com/api/v3/order/batch")])
+        return payload, consumer.terminal_states
+
+    def test_batch_dispatch_projects_confirmed_whole_rejection_to_every_leg(self):
+        for http_status, code in ((200, "-1140"), (400, -1140)):
+            with self.subTest(http_status=http_status):
+                payload, states = self._dispatch_spot_batch(
+                    {"code": code, "msg": "Parameter validation failed."}, http_status=http_status,
+                )
+                self.assertEqual(payload["outcome"]["class"], "definitive_rejection")
+                self.assertEqual(states, ["DEFINITIVE_REJECTION"])
+                self.assertEqual(payload["result"]["counts"], {"accepted": 0, "rejected": 2, "unknown": 0})
+                for item, client in zip(payload["result"]["items"], ("batch-a", "batch-b"), strict=True):
+                    self.assertEqual(item["request_identity"], {"client_order_id": client})
+                    self.assertEqual(item["outcome"]["class"], "definitive_rejection")
+                    self.assertNotIn("reconciliation", item)
+                    self.assertNotIn("compatibility", item)
+
+    def test_batch_dispatch_holds_unconfirmed_whole_rejection(self):
+        for http_status, body in (
+            (400, {"code": None, "msg": "Malformed code"}),
+            (200, {"success": True, "code": "-1140"}),
+            (200, {"code": "-1000"}),
+            (400, {"code": "-1054"}),
+            (400, {"code": "-1140", "orderList": [{"clientOrderId": "batch-a", "orderId": 123}]}),
+            (400, {"code": "-1140", "data": {"orderList": [{"clientOrderId": "batch-a", "orderId": 123}]}}),
+            (400, b"not-json"),
+            (408, {"code": "-1140"}),
+            (500, {"code": "-1140"}),
+        ):
+            with self.subTest(http_status=http_status, body=body):
+                payload, states = self._dispatch_spot_batch(body, http_status=http_status)
+                self.assertEqual(payload["outcome"]["class"], "unknown")
+                self.assertEqual(states, ["REVIEW_REQUIRED"])
+                self.assertEqual(payload["reconciliation"]["strategy"], "per_item")
+                self.assertNotIn("result", payload)
+
+    def test_batch_dispatch_returns_only_verified_safe_item_rejection_diagnostics(self):
+        payload, states = self._dispatch_spot_batch(
+            {"orderList": [
+                {"clientOrderId": "batch-a", "orderId": 123},
+                {"clientOrderId": "batch-b", "errorCode": "INSUFFICIENT_BALANCE", "errorMsg": "insufficient balance"},
+                {"clientOrderId": "batch-c", "errorCode": "-2010", "errorMsg": "api_secret=SK; unexpected diagnostic"},
+                {"clientOrderId": "batch-d", "errorCode": "SK", "errorMsg": "PP"},
+            ]},
+            clients=("batch-a", "batch-b", "batch-c", "batch-d", "batch-e"),
+        )
+        self.assertEqual(states, ["REVIEW_REQUIRED"])
+        accepted, insufficient_balance, safe_code, secret, unknown = payload["result"]["items"]
+        self.assertNotIn("compatibility", accepted)
+        self.assertEqual(insufficient_balance.get("compatibility"), {
+            "upstream_error_code": "INSUFFICIENT_BALANCE",
+            "upstream_error_message": "insufficient balance",
+        })
+        self.assertEqual(safe_code.get("compatibility"), {"upstream_error_code": "-2010"})
+        self.assertNotIn("compatibility", secret)
+        self.assertNotIn("compatibility", unknown)
+        response_text = json.dumps(payload)
+        for unsafe in ("SK", "PP", "api_secret", "unexpected diagnostic"):
+            self.assertNotIn(unsafe, response_text)
 
     def test_batch_identity_mapping_supports_reordering_and_rejects_missing_or_duplicate_identity(self):
         from weex_mcp.response import direct_tool_response

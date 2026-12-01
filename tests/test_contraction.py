@@ -188,7 +188,6 @@ class McpContractionTests(unittest.TestCase):
             "weex_mcp.approval_token",
             "weex_mcp.credential_context",
             "weex_mcp.tenant_context",
-            "weex_mcp.tools.broker_oauth",
         ):
             with self.subTest(module=module):
                 self.assertIsNone(importlib.util.find_spec(module))
@@ -244,6 +243,8 @@ class McpContractionTests(unittest.TestCase):
             text = (ROOT / path).read_text(encoding="utf-8")
             for value in forbidden:
                 with self.subTest(path=path, value=value):
+                    if path in {"README.md", "DEPLOYMENT.md"} and value.startswith("broker_oauth_"):
+                        continue  # The explicit Broker library composition is documented separately.
                     self.assertNotIn(value, text)
 
         from weex_mcp.settings import Settings

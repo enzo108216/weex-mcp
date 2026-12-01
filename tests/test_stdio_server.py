@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 
 class StdioServerTests(unittest.TestCase):
@@ -75,6 +77,28 @@ class StdioServerTests(unittest.TestCase):
 
         self.assertEqual(len(responses), 1)
         self.assertEqual(len(responses[0]["result"]["tools"]), 13)
+
+    def test_stdio_ignores_cloud_broker_profile_and_factory(self):
+        with patch.dict(os.environ, {
+            "WEEX_MCP_PROFILE": "broker_server",
+            "WEEX_MCP_BROKER_FLOW_STORE_FACTORY": "unimportable_broker_fixture:make_store",
+        }, clear=True):
+            responses = self._run(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "stdio-list",
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        }
+                    },
+                }
+            )
+        tools = responses[0]["result"]["tools"]
+        self.assertEqual(len(tools), 13)
+        self.assertTrue(all(tool["name"].startswith("market_") for tool in tools))
 
     def test_legacy_initialize_still_negotiates_the_stdio_session(self):
         for version in ("2025-06-18", "2025-11-25"):

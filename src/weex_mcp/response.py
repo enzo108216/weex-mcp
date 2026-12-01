@@ -506,11 +506,20 @@ def _direct_items(
     adapter_items: list[Any] = (
         adapter_items_value if isinstance(adapter_items_value, list) else []
     )
+    # The adapter may reject the whole request before returning any item
+    # receipts. In that case every submitted identity shares the rejection.
+    whole_batch_rejection = (
+        outcome_class == "definitive_rejection" and adapter_result is None and adapter_outcome is None
+    )
     items = []
     for index, identity in enumerate(identities):
         item_class = outcome_class
         adapter_item = adapter_items[index] if index < len(adapter_items) else None
-        if isinstance(adapter_item, dict):
+        if tool_name == "trade_place_batch_orders" and not whole_batch_rejection and (
+            not isinstance(adapter_item, dict) or adapter_item.get("client_order_id") != identity["client_order_id"]
+        ):
+            item_class = "unknown"
+        elif isinstance(adapter_item, dict):
             candidate = adapter_item.get("class")
             if candidate in {"accepted", "definitive_rejection", "unknown"}:
                 item_class = candidate
@@ -588,6 +597,9 @@ def _copy_batch_exchange_evidence(
             if isinstance(symbol, str) and symbol:
                 identity["symbol"] = symbol
             _copy_spot_transact_time(item, matched)
+        if not accepted:
+            _copy_batch_placement_rejection(item, matched, adapter_item)
+            return
         order_id = _accepted_placement_order_id(
             matched, adapter_item, client_order_id=identity_value, order_id_field="order_id",
         )
@@ -599,6 +611,25 @@ def _copy_batch_exchange_evidence(
         order_id = None
     if order_id is not None:
         item["upstream_order_id"] = order_id
+
+
+def _copy_batch_placement_rejection(
+    item: dict[str, Any], row: dict[str, Any], adapter_item: dict[str, Any],
+) -> None:
+    error = row.get("error")
+    code = adapter_item.get("error_code")
+    if not isinstance(error, dict) or not isinstance(code, str) or error.get("code") != code:
+        return
+    # Preserve only the documented symbolic diagnostic and V3 numeric codes.
+    # The message is optional; never relay unrecognized upstream text.
+    known_message = "insufficient balance" if code == "INSUFFICIENT_BALANCE" else None
+    if known_message is None and re.fullmatch(r"-[1-9][0-9]{3,9}", code) is None:
+        return
+    compatibility = item.setdefault("compatibility", {})
+    compatibility["upstream_error_code"] = code
+    message = error.get("message")
+    if known_message is not None and isinstance(message, str) and message.strip().lower() == known_message:
+        compatibility["upstream_error_message"] = known_message
 
 
 def _accepted_placement_order_id(

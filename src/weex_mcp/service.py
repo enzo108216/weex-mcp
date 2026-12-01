@@ -4,12 +4,12 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
 from .adapters.account import AccountAdapter, WeexAccountRestAdapter
 from .adapters.market import MarketPriceAdapter, WeexMarketRestAdapter
-from .adapters.partner import PARTNER_BASE_URL, PartnerAdapter, WeexPartnerRestAdapter
+from .adapters.partner import PartnerAdapter, PartnerAdapterError, WeexPartnerRestAdapter
 from .adapters.trade_guard import FailClosedTradeAdapter, TradeGuardAdapter
 from .adapters.trade_rest import WeexTradeRestAdapter
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink
@@ -85,6 +85,9 @@ from .trade_execution import (
     execute_granted_mutation,
 )
 
+if TYPE_CHECKING:
+    from .tools.broker_oauth import BrokerOAuthWorkflow
+
 LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 
 
@@ -101,13 +104,18 @@ class McpService:
         trade_adapter: TradeGuardAdapter,
         grant_consumer: GrantConsumer,
         audit_sink: AuditSink,
+        broker_workflow: BrokerOAuthWorkflow | None = None,
     ):
-        if any(
+        has_broker_tools = any(
             tool["name"].startswith("broker_oauth_")
             or tool["_meta"]["com.weex/mcp"]["module"] == "broker"
             for tool in registry.list_tools()
-        ):
-            raise ValueError("Broker OAuth tools are unavailable in MCP Core.")
+        )
+        if runtime_profile == "broker_server":
+            if broker_workflow is None:
+                raise ValueError("The Broker OAuth runtime profile requires an explicit Broker workflow.")
+        elif has_broker_tools or broker_workflow is not None:
+            raise ValueError("Broker OAuth tools require the explicit Broker composition.")
         self.settings = settings
         self.runtime_profile = runtime_profile
         self.registry = registry
@@ -117,6 +125,7 @@ class McpService:
         self.trade_adapter = trade_adapter
         self.grant_consumer = grant_consumer
         self.audit_sink = audit_sink
+        self._broker_workflow = broker_workflow
         self.compatibility_manifest = build_compatibility_manifest(
             package_version=__version__,
             runtime_profile=runtime_profile,
@@ -254,6 +263,7 @@ class McpService:
                 ("market", "public market data"),
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
+                ("broker", "Broker OAuth authorization and API key binding"),
                 ("trade", "grant-authorized direct trading"),
             )
             if module in modules
@@ -330,6 +340,11 @@ class McpService:
         if is_notification:
             return None
 
+        catalog_cache = (
+            {"cacheScope": "private", "ttlMs": 0}
+            if self.runtime_profile == "broker_server"
+            else {"cacheScope": "public", "ttlMs": 300_000}
+        )
         if method == "server/discover":
             return self._jsonrpc_result(
                 request_id,
@@ -337,8 +352,7 @@ class McpService:
                     "supportedVersions": [self.settings.protocol_version],
                     "capabilities": {"tools": {"listChanged": False}},
                     "instructions": self._instructions(),
-                    "cacheScope": "public",
-                    "ttlMs": 300_000,
+                    **catalog_cache,
                     "_meta": {
                         "io.modelcontextprotocol/serverInfo": {
                             "name": self.settings.server_name,
@@ -379,7 +393,7 @@ class McpService:
             tools = self._effective_tools()
             result: dict[str, Any] = {"tools": tools}
             if not is_legacy:
-                result.update({"cacheScope": "public", "ttlMs": 300_000})
+                result.update(catalog_cache)
             return self._jsonrpc_result(
                 request_id,
                 result,
@@ -402,14 +416,24 @@ class McpService:
                 and isinstance(context, AuthenticatedInvocationContext)
                 else None
             )
-            return self._jsonrpc_result(
+            broker_success = (
+                self.runtime_profile == "broker_server"
+                and name in {"broker_oauth_generate_authorization_url", "broker_oauth_exchange_code_for_api_key"}
+                and payload.get("ok") is True
+            )
+            response = self._jsonrpc_result(
                 request_id,
                 mcp_call_tool_result(
-                    payload,
+                    {"ok": True} if broker_success else payload,
                     transport_meta=transport_meta,
                 ),
                 protocol_version=active_protocol_version,
             )
+            if broker_success:
+                # The Broker receives the workflow's closed projection only in
+                # structuredContent. Keep it out of the duplicate text and data.
+                response["result"]["structuredContent"] = payload
+            return response
         return jsonrpc_error(request_id, -32601, f"Unsupported method: {method}")
 
     def _jsonrpc_result(
@@ -509,6 +533,8 @@ class McpService:
         try:
             validate_tool_arguments(arguments, tool.input_schema, defer_conditional=True)
         except SchemaValidationError as exc:
+            if tool.module == "broker":
+                return error_response("invalid_arguments", "The Broker OAuth request is invalid.")
             return self._finish_tool(
                 tool,
                 arguments,
@@ -593,6 +619,12 @@ class McpService:
             return get_advanced_klines(arguments, adapter=self.market_adapter)
         if name == "market_get_catalog":
             return get_catalog(arguments, adapter=self.market_adapter)
+
+        if self._broker_workflow is not None:
+            if name == "broker_oauth_generate_authorization_url":
+                return self._broker_workflow.start(arguments)
+            if name == "broker_oauth_exchange_code_for_api_key":
+                return self._broker_workflow.exchange(arguments)
 
         if context is None:
             return error_response(
@@ -688,6 +720,7 @@ def build_default_service(
     trade_adapter: TradeGuardAdapter | None = None,
     grant_consumer: GrantConsumer | None = None,
     audit_sink: AuditSink | None = None,
+    broker_workflow: BrokerOAuthWorkflow | None = None,
 ) -> McpService:
     if trade_enabled is not None and not isinstance(trade_enabled, bool):
         raise ValueError("trade_enabled must be a boolean.")
@@ -738,18 +771,21 @@ def build_default_service(
     if active_audit_sink is None:
         active_audit_sink = FileAuditSink(settings.audit_log_file) if settings.audit_log_file else LoggingAuditSink()
     active_partner_adapter = partner_adapter
-    # Spot accepts its explicit default port; Partner still requires an origin without a port.
-    spot_default_port = runtime_profile == "local_user" and settings.spot_base_url == f"{PARTNER_BASE_URL}:443"
-    if active_partner_adapter is None and not spot_default_port and any(
+    if active_partner_adapter is None and any(
         tool["_meta"]["com.weex/mcp"]["module"] == "partner"
         for tool in active_registry.list_tools()
     ):
-        active_partner_adapter = WeexPartnerRestAdapter(
-            secret_provider=active_secret_provider,
-            base_url=settings.spot_base_url,
-            timeout_seconds=settings.partner_timeout_seconds,
-            locale=settings.request_locale,
-        )
+        try:
+            active_partner_adapter = WeexPartnerRestAdapter(
+                secret_provider=active_secret_provider,
+                base_url=settings.spot_base_url,
+                timeout_seconds=settings.partner_timeout_seconds,
+                locale=settings.request_locale,
+            )
+        except PartnerAdapterError as exc:
+            # A valid Local User Spot route need not be a Partner origin.
+            if runtime_profile != "local_user" or exc.code != "partner_origin_invalid":
+                raise
 
     return McpService(
         settings=settings,
@@ -768,4 +804,5 @@ def build_default_service(
         trade_adapter=active_trade_adapter,
         grant_consumer=grant_consumer or FailClosedGrantConsumer(),
         audit_sink=active_audit_sink,
+        broker_workflow=broker_workflow,
     )

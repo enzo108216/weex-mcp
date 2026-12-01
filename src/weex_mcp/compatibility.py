@@ -6,9 +6,14 @@ from typing import Any
 
 MANIFEST_VERSION = 2
 TOOL_CONTRACT_VERSION = "2"
-_RUNTIME_PROFILES = frozenset({"default", "local_user"})
+_RUNTIME_PROFILES = frozenset({"default", "local_user", "broker_server"})
+_BROKER_TOOL_ARGUMENTS: dict[str, tuple[str, ...]] = {
+    "broker_oauth_generate_authorization_url": ("client_id", "redirect_uri"),
+    "broker_oauth_exchange_code_for_api_key": ("client_id", "client_secret", "redirect_uri", "code", "code_verifier"),
+}
+_BROKER_OPTIONAL_ARGUMENTS = {"broker_oauth_generate_authorization_url": ("oauth_security",)}
 _BOUNDARY_CANDIDATE_VERSIONS = {
-    "package": "0.3.8",
+    "package": "0.3.14",
     "tool_contract": "2",
     "manifest": "2",
     "output": "1",
@@ -28,7 +33,7 @@ _SOURCE_CATALOG_DIGESTS = {
 BOUNDARY_CONTRACT_CANDIDATE = {
     "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
     "schema_version": 2,
-    "boundary_contract_digest": "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+    "boundary_contract_digest": "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
     "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
     "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
@@ -57,7 +62,7 @@ def build_compatibility_manifest(
     if not isinstance(package_version, str) or not package_version.strip():
         raise ValueError("package_version must be a non-empty string.")
     if runtime_profile not in _RUNTIME_PROFILES:
-        raise ValueError("runtime_profile must be default or local_user.")
+        raise ValueError("runtime_profile must be default, local_user, or broker_server.")
     if not isinstance(tools, list):
         raise ValueError("tools must be a list.")
 
@@ -91,10 +96,8 @@ def build_compatibility_manifest(
             }
         )
 
-        metadata = tool.get("_meta")
-        weex_metadata = metadata.get("com.weex/mcp") if isinstance(metadata, dict) else None
-        module = weex_metadata.get("module") if isinstance(weex_metadata, dict) else None
-        if isinstance(module, str) and module:
+        module = _tool_module(tool)
+        if module is not None:
             modules.add(module)
 
         properties = input_schema.get("properties")
@@ -105,6 +108,7 @@ def build_compatibility_manifest(
         if isinstance(credential_schema, dict):
             credential_modes.update(_credential_modes(credential_schema))
 
+    _validate_broker_catalog(runtime_profile, tools)
     names.sort()
     schemas.sort(key=lambda item: item["name"])
     effective_trade_enabled = "trade" in modules
@@ -155,10 +159,19 @@ def build_boundary_static_manifest(
                 "_meta": tool.get("_meta"),
             }
         )
+    _validate_broker_catalog(composition_kind, projections)
     projections.sort(key=lambda item: item["name"])
     manifest: dict[str, Any] = {
         "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
-        "versions": dict(_BOUNDARY_CANDIDATE_VERSIONS),
+        "versions": {
+            "package": package_version,
+            "tool_contract": TOOL_CONTRACT_VERSION,
+            "manifest": str(MANIFEST_VERSION),
+            "broker_oauth": "2",
+        } if composition_kind == "broker_server" else {
+            **_BOUNDARY_CANDIDATE_VERSIONS,
+            "package": package_version,
+        },
         "package_version": package_version,
         "composition_kind": composition_kind,
         "tools": [item["name"] for item in projections],
@@ -174,21 +187,55 @@ def build_boundary_static_manifest(
         "tool_meta_digest": _digest(
             [{"name": item["name"], "_meta": item["_meta"]} for item in projections]
         ),
-        "boundary_contract_digest": BOUNDARY_CONTRACT_CANDIDATE[
-            "boundary_contract_digest"
-        ],
-        "direct_tools_digest": BOUNDARY_CONTRACT_CANDIDATE["direct_tools_digest"],
-        "legacy_mapping_digest": BOUNDARY_CONTRACT_CANDIDATE[
-            "legacy_mapping_digest"
-        ],
-        "inventory_digest": BOUNDARY_CONTRACT_CANDIDATE["inventory_digest"],
-        "matrix_digest": BOUNDARY_CONTRACT_CANDIDATE["matrix_digest"],
-        "source_catalog_digests": dict(_SOURCE_CATALOG_DIGESTS),
-        "credential_binding_version": 1,
-        "grant_consumer_version": 2,
     }
+    if composition_kind != "broker_server":
+        manifest.update({
+            "boundary_contract_digest": BOUNDARY_CONTRACT_CANDIDATE[
+                "boundary_contract_digest"
+            ],
+            "direct_tools_digest": BOUNDARY_CONTRACT_CANDIDATE["direct_tools_digest"],
+            "legacy_mapping_digest": BOUNDARY_CONTRACT_CANDIDATE[
+                "legacy_mapping_digest"
+            ],
+            "inventory_digest": BOUNDARY_CONTRACT_CANDIDATE["inventory_digest"],
+            "matrix_digest": BOUNDARY_CONTRACT_CANDIDATE["matrix_digest"],
+            "source_catalog_digests": dict(_SOURCE_CATALOG_DIGESTS),
+            "credential_binding_version": 1,
+            "grant_consumer_version": 2,
+        })
     manifest["manifest_digest"] = _digest(manifest)
     return manifest
+
+
+def _tool_module(tool: dict[str, Any]) -> str | None:
+    metadata = tool.get("_meta")
+    weex_metadata = metadata.get("com.weex/mcp") if isinstance(metadata, dict) else None
+    module = weex_metadata.get("module") if isinstance(weex_metadata, dict) else None
+    return module if isinstance(module, str) and module else None
+
+
+def _validate_broker_catalog(profile: str, tools: list[dict[str, Any]]) -> None:
+    if profile != "broker_server":
+        if any(tool["name"].startswith("broker_oauth_") or _tool_module(tool) == "broker" for tool in tools):
+            raise ValueError("Broker OAuth tools require the broker_server runtime profile.")
+        return
+    if len(tools) != len(_BROKER_TOOL_ARGUMENTS) or {tool["name"] for tool in tools} != _BROKER_TOOL_ARGUMENTS.keys():
+        raise ValueError("broker_server runtime profile requires exactly the two Broker OAuth tools.")
+    for tool in tools:
+        name = tool["name"]
+        arguments = _BROKER_TOOL_ARGUMENTS[name]
+        schema = tool.get("inputSchema")
+        if (
+            _tool_module(tool) != "broker"
+            or not isinstance(schema, dict)
+            or not isinstance(tool.get("outputSchema"), dict)
+            or schema.get("type") != "object"
+            or schema.get("additionalProperties") is not False
+            or not isinstance(properties := schema.get("properties", {}), dict)
+            or properties.keys() != {*arguments, *_BROKER_OPTIONAL_ARGUMENTS.get(name, ())}
+            or schema.get("required", []) != list(arguments)
+        ):
+            raise ValueError("broker_server runtime profile has an invalid Broker OAuth tool contract.")
 
 
 def _validate_runtime_profile(
@@ -199,7 +246,7 @@ def _validate_runtime_profile(
     delegated_authorization: bool,
     trade_enabled: bool,
 ) -> None:
-    if runtime_profile == "default":
+    if runtime_profile in {"default", "broker_server"}:
         return
     base_modules = {"account", "market", "partner"}
     expected_modules = base_modules | ({"trade"} if trade_enabled else set())

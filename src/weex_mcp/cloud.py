@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Mapping
 from typing import Any
 
 from .asgi_app import build_asgi_app
 from .service import build_default_service
-from .settings import Settings
+from .settings import Settings, SettingsError
 from .tool_registry import build_default_registry
+
+
+def _cloud_settings(source: Mapping[str, str]) -> tuple[Settings, bool]:
+    profile = source.get("WEEX_MCP_PROFILE", "default")
+    if profile not in {"default", "broker_server"}:
+        raise SettingsError("WEEX_MCP_PROFILE must be default or broker_server.")
+    broker = profile == "broker_server"
+    return Settings.from_environment(source, require_cloud=not broker), broker
 
 
 def build_cloud_app(
@@ -15,7 +24,13 @@ def build_cloud_app(
 ) -> Any:
     """Build the stateless cloud ASGI application from validated environment settings."""
 
-    settings = Settings.from_environment(environ, require_cloud=True)
+    source = os.environ if environ is None else environ
+    settings, broker = _cloud_settings(source)
+    if broker:
+        from .broker import build_broker_oauth_service
+
+        return build_asgi_app(service=build_broker_oauth_service(settings=settings))
+
     registry = build_default_registry(
         enabled_modules={"market"},
     )
@@ -45,7 +60,7 @@ def run_cloud_server(*, host: str = "127.0.0.1", port: int = 8080, workers: int 
 
     # Validate before importing or starting the server so invalid configuration
     # terminates immediately without creating workers with inconsistent secrets.
-    Settings.from_environment(require_cloud=True)
+    _cloud_settings(os.environ)
     try:
         uvicorn = importlib.import_module("uvicorn")
     except ModuleNotFoundError:

@@ -64,7 +64,7 @@ def mutation_outcome(
         safe_items = _safe_outcome_items(items, action=action)
         if safe_items is None:
             return {"class": "unknown", "write_attempted": True, "action": action}
-        aggregate = _aggregate_item_class(safe_items)
+        aggregate = _aggregate_item_class(safe_items, action=action)
         if aggregate is None or aggregate != outcome_class:
             return {"class": "unknown", "write_attempted": True, "action": action}
         outcome["items"] = safe_items
@@ -190,9 +190,12 @@ def _outcome_attempt_is_valid(outcome_class: str, write_attempted: bool) -> bool
     )
 
 
-def _aggregate_item_class(items: list[dict[str, Any]]) -> str | None:
+def _aggregate_item_class(items: list[dict[str, Any]], *, action: str) -> str | None:
     classes = {str(item["class"]) for item in items}
     if "unknown" in classes:
+        verified = {"accepted", "definitive_rejection"}
+        if action == "batch_order" and classes & verified and classes <= verified | {"unknown"}:
+            return "partial"
         return "unknown"
     if classes == {"accepted"}:
         return "accepted"

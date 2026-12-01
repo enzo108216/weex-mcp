@@ -142,14 +142,13 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertIn("read-only Partner queries", discovered["result"]["instructions"])
         self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
 
-    def test_explicit_spot_default_port_keeps_local_user_operational(self):
+    def test_spot_origins_without_partner_still_keep_local_user_operational(self):
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.adapters.partner import PartnerAdapterError
         from weex_mcp.secret_provider import ResolvedWeexCredential
         from weex_mcp.settings import Settings
 
-        spot_origin = "https://api-spot.weex.com:443"
         context = authenticated_context()
 
         def call(service, name, arguments, *, invocation_context=None):
@@ -164,8 +163,14 @@ class LocalRuntimeTests(unittest.TestCase):
             )
             return response["result"]["structuredContent"]
 
-        for trade_enabled, tool_count in ((False, 31), (True, 45)):
-            with self.subTest(trade_enabled=trade_enabled):
+        for spot_origin, trade_enabled, tool_count in (
+            ("https://api-spot.weex.com:443", False, 31),
+            ("https://custom-spot.weex.com", False, 31),
+            ("https://custom-spot.weex.com", True, 45),
+            ("https://api-spot.weex.com:444", False, 31),
+            ("https://example.weex.tech:443", False, 31),
+        ):
+            with self.subTest(spot_origin=spot_origin, trade_enabled=trade_enabled):
                 secret_provider = Mock()
                 secret_provider.resolve.return_value = ResolvedWeexCredential(
                     key_id="test-id",
@@ -211,20 +216,6 @@ class LocalRuntimeTests(unittest.TestCase):
                     prepared_request = account.call_args.args[0]
                     self.assertEqual(prepared_request["url"], f"{spot_origin}/api/v3/account")
                     self.assertTrue(prepared_request["headers"]["ACCESS-SIGN"])
-
-    def test_only_exact_production_spot_default_port_bypasses_local_partner_assembly(self):
-        from weex_mcp.adapters.partner import PartnerAdapterError
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.settings import Settings
-
-        local = self._local_module()
-        for other_origin in ("https://api-spot.weex.com:444", "https://example.weex.tech:443"):
-            with self.subTest(spot_base_url=other_origin), self.assertRaises(PartnerAdapterError) as caught:
-                local.build_local_user_service(
-                    settings=Settings(spot_base_url=other_origin),
-                    secret_provider=UnconfiguredSecretProvider(),
-                )
-            self.assertEqual(caught.exception.code, "partner_origin_invalid")
 
     def test_local_partner_schema_is_ref_only_and_dispatches_injected_adapter(self):
         from tests.context_helpers import authenticated_context

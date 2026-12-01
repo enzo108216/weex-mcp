@@ -29,7 +29,7 @@ from ..trade_execution import (
 )
 from .market import MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
-from .trade_guard import TradeMutationError, mutation_outcome
+from .trade_guard import TradeMutationError, _aggregate_item_class, mutation_outcome
 
 SPOT_BASE_URL = "https://api-spot.weex.com"
 FUTURES_BASE_URL = "https://api-contract.weex.com"
@@ -1048,7 +1048,7 @@ class WeexTradeRestAdapter:
         except HTTPError as exc:
             if mutation_action is None:
                 raise
-            raise _mutation_http_error(exc, details=mutation_details) from exc
+            raise _mutation_http_error(exc, action=mutation_action, details=mutation_details) from exc
         except TradeMutationError:
             raise
         except Exception as exc:
@@ -1083,12 +1083,17 @@ class WeexTradeRestAdapter:
         except WeexRestBusinessError as exc:
             if mutation_action is None:
                 raise
+            details = _merge_safe_details(mutation_details, **exc.safe_details())
+            if mutation_action == "batch_order" and not _is_confirmed_batch_order_rejection(payload):
+                raise _mutation_unknown_error(
+                    message="WEEX batch order response did not confirm a rejection.", details=details,
+                ) from exc
             raise TradeMutationError(
                 code="upstream_error",
                 message="WEEX explicitly rejected the mutation.",
                 outcome_class="definitive_rejection",
                 write_attempted=True,
-                details=_merge_safe_details(mutation_details, **exc.safe_details()),
+                details=details,
             ) from exc
         return payload
 
@@ -3179,15 +3184,7 @@ def _accepted_mutation_outcome(
         item_outcomes = _mutation_item_outcomes(action=action, items=items)
         if item_outcomes is None:
             return mutation_outcome(outcome_class="unknown", write_attempted=True, action=action)
-        classes = {item["class"] for item in item_outcomes}
-        if classes == {"accepted"}:
-            outcome_class = "accepted"
-        elif classes == {"definitive_rejection"}:
-            outcome_class = "definitive_rejection"
-        elif classes <= {"accepted", "definitive_rejection"}:
-            outcome_class = "partial"
-        else:
-            outcome_class = "unknown"
+        outcome_class = _aggregate_item_class(item_outcomes, action=action) or "unknown"
         return mutation_outcome(
             outcome_class=outcome_class,
             write_attempted=True,
@@ -3227,7 +3224,11 @@ def _mutation_item_outcomes(*, action: str, items: list[Any]) -> list[dict[str, 
         )
         if not client_order_id and not operation_reference:
             return None
-        if item.get("ok") is True:
+        if action == "batch_order" and item.get("status") == "unknown" and "ok" not in item:
+            item_outcome = mutation_outcome(
+                outcome_class="unknown", write_attempted=True, action=action, client_order_id=client_order_id,
+            )
+        elif item.get("ok") is True:
             item_outcome = mutation_outcome(
                 outcome_class="accepted",
                 write_attempted=True,
@@ -3346,17 +3347,59 @@ def _normalized_item_result(
     return result
 
 
+def _normalized_batch_order_item(item: dict[str, Any], *, market: str) -> dict[str, Any] | None:
+    raw_id = item.get("orderId")
+    if raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))):
+        return None
+    order_id = _optional_str(raw_id)
+    if order_id is not None and re.fullmatch(r"0|[1-9][0-9]*", order_id) is None:
+        return None
+    codes = set()
+    for field in ("errorCode", "code"):
+        value = item.get(field)
+        if value in (None, ""):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        if (code := str(value).strip()):
+            codes.add(code)
+    if len(codes) > 1:
+        return None
+    for field in ("errorMessage", "errorMsg", "msg"):
+        value = item.get(field)
+        if value is not None and not isinstance(value, str):
+            return None
+    explicit_error = bool(codes - SUCCESS_CODES) or any(
+        isinstance(value := item.get(field), str) and bool(value.strip())
+        for field in ("errorMessage", "errorMsg")
+    )
+    reported_success = item.get("success")
+    if "success" in item and type(reported_success) is not bool:
+        return None
+    if order_id and not explicit_error and (reported_success is True or market == "spot" and "success" not in item):
+        return _normalized_item_result(item, success=True)
+    if not order_id and not codes & SUCCESS_CODES and reported_success is not True:
+        if market == "futures" and reported_success is not False:
+            return None
+        message = item.get("msg")
+        if explicit_error or (reported_success is False and isinstance(message, str) and message.strip()):
+            return _normalized_item_result(item, success=False)
+    return None
+
+
 def _aggregate_items(*, action: str, endpoint: str, items: list[dict[str, Any]]) -> dict[str, Any]:
     succeeded = sum(item.get("ok") is True for item in items)
-    failed = len(items) - succeeded
+    failed = sum(item.get("ok") is False for item in items)
+    unknown = len(items) - succeeded - failed
     return {
         "action": action,
         "endpoint": endpoint,
-        "all_succeeded": failed == 0,
+        "all_succeeded": succeeded == len(items),
         "succeeded_count": succeeded,
         "failed_count": failed,
+        **({"unknown_count": unknown} if unknown else {}),
         "items": items,
-        "status": "accepted" if failed == 0 else "partially_accepted",
+        "status": "accepted" if succeeded == len(items) else "partially_accepted",
         "success": True,
     }
 
@@ -3379,7 +3422,7 @@ def _normalize_mutation_result(
             request_binding=request_binding,
         )
         if (
-            len(raw_items) != len(requested_identifiers)
+            (action != "batch_order" and len(raw_items) != len(requested_identifiers))
             or not raw_items
             or len(set(requested_identifiers)) != len(requested_identifiers)
         ):
@@ -3388,6 +3431,19 @@ def _normalize_mutation_result(
         response_by_identifier: dict[str, dict[str, Any]] = {}
         for item in raw_items:
             returned_identifier = _batch_response_identifier(item, identity_kind=identity_kind)
+            if action == "batch_order":
+                identity_values = [item.get(field) for field in ("clientOrderId", "origClientOrderId")]
+                if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in identity_values):
+                    raise WeexRestBusinessError(
+                        code="invalid_response", message="WEEX batch order response contained an invalid identity.",
+                        payload=payload,
+                    )
+                original_id = _optional_str(item.get("origClientOrderId"))
+                if original_id is not None and original_id != returned_identifier:
+                    raise WeexRestBusinessError(
+                        code="invalid_response", message="WEEX batch order response contained conflicting identities.",
+                        payload=payload,
+                    )
             if (
                 returned_identifier is None
                 or returned_identifier not in requested_set
@@ -3399,7 +3455,7 @@ def _normalize_mutation_result(
                     payload=payload,
                 )
             response_by_identifier[returned_identifier] = item
-        if set(response_by_identifier) != requested_set:
+        if action != "batch_order" and set(response_by_identifier) != requested_set:
             raise WeexRestBusinessError(
                 code="invalid_response",
                 message="WEEX batch response identities did not cover the request.",
@@ -3407,11 +3463,16 @@ def _normalize_mutation_result(
             )
         normalized: list[dict[str, Any]] = []
         for requested_identifier in requested_identifiers:
-            item = response_by_identifier[requested_identifier]
+            item = response_by_identifier.get(requested_identifier, {})
             if action == "batch_order":
-                success = item.get("success") is True if market == "futures" else (
-                    item.get("orderId") not in (None, "") and not item.get("errorCode") and not item.get("errorMsg")
-                )
+                if market == "spot" and item.get("symbol") not in (None, "", request_binding.get("symbol")):
+                    projected = None
+                else:
+                    projected = _normalized_batch_order_item(item, market=market)
+                if projected is None:
+                    normalized.append({"client_order_id": requested_identifier, "status": "unknown"})
+                    continue
+                item_result = projected
             else:
                 success = item.get("success") is True if market == "futures" else (
                     str(item.get("status") or "").upper() in {"CANCELED", "CANCELLED"}
@@ -3420,13 +3481,11 @@ def _normalize_mutation_result(
                         for field in ("orderId", "origClientOrderId", "clientOrderId")
                     )
                 )
-            if market == "futures" and item.get("success") not in {True, False}:
-                raise WeexRestBusinessError(code="invalid_response", message="WEEX batch item lacked a success boolean.", payload=payload)
-            item_result = _normalized_item_result(
-                item,
-                success=success,
-                allow_client_id_only_success=market == "spot" and action == "batch_cancel",
-            )
+                if market == "futures" and item.get("success") not in {True, False}:
+                    raise WeexRestBusinessError(code="invalid_response", message="WEEX batch item lacked a success boolean.", payload=payload)
+                item_result = _normalized_item_result(
+                    item, success=success, allow_client_id_only_success=market == "spot",
+                )
             item_result[
                 "requested_order_id" if identity_kind == "order_id" else "client_order_id"
             ] = requested_identifier
@@ -3441,6 +3500,10 @@ def _normalize_mutation_result(
                 elif success:
                     item_result["final_order_status"] = str(item["status"]).upper()
             normalized.append(item_result)
+        if not any("ok" in item for item in normalized):
+            raise WeexRestBusinessError(
+                code="invalid_response", message="WEEX batch order results could not be verified.", payload=payload,
+            )
         return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action == "cancel_scope":
@@ -3637,7 +3700,27 @@ def _default_transport(prepared: dict[str, Any], timeout_seconds: float) -> byte
         ) from exc
 
 
-def _mutation_http_error(exc: HTTPError, *, details: dict[str, Any] | None) -> TradeMutationError:
+def _is_confirmed_batch_order_rejection(payload: Any) -> bool:
+    if not isinstance(payload, dict) or payload.get("success", False) is not False:
+        return False
+    code = payload.get("code")
+    if type(code) not in (int, str):
+        return False
+    code = str(code).strip()
+    # The V3 error envelope uses negative business codes. Unknown and system
+    # errors do not establish that the write was rejected.
+    if re.fullmatch(r"-[1-9][0-9]{3,9}", code) is None or code in {"-1000", "-1054"}:
+        return False
+    if any(payload.get(key) is not None and not isinstance(payload[key], str) for key in ("msg", "message")):
+        return False
+    # A body carrying order evidence cannot be used as a whole-request denial.
+    return all(payload.get(key) is None for key in (
+        "orderList", "orderId", "clientOrderId", "origClientOrderId",
+        "data", "result", "response", "payload", "body",
+    ))
+
+
+def _mutation_http_error(exc: HTTPError, *, action: str, details: dict[str, Any] | None) -> TradeMutationError:
     error_body = exc.read()
     upstream_code = f"http_{exc.code}"
     explicit_rejection = False
@@ -3651,7 +3734,7 @@ def _mutation_http_error(exc: HTTPError, *, details: dict[str, Any] | None) -> T
                 raise_for_weex_business_error(payload)
             except WeexRestBusinessError as business_error:
                 upstream_code = business_error.safe_details()["upstream_code"]
-                explicit_rejection = True
+                explicit_rejection = action != "batch_order" or _is_confirmed_batch_order_rejection(payload)
     conservative_unknown_statuses = {408, 409, 425, 429}
     outcome_class = (
         "definitive_rejection"

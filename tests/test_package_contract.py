@@ -37,7 +37,7 @@ class PackageContractTests(unittest.TestCase):
         registry = json.loads((ROOT / "server.json").read_text())
         readme = (ROOT / "README.md").read_text()
 
-        self.assertEqual(__version__, "0.3.8")
+        self.assertEqual(__version__, "0.3.14")
         self.assertEqual(registry["name"], "io.github.weex-labs/weex-mcp")
         self.assertLessEqual(len(registry["description"]), 100)
         self.assertIn(f'<!-- mcp-name: {registry["name"]} -->', readme)
@@ -74,7 +74,7 @@ class PackageContractTests(unittest.TestCase):
             self.assertIn("BC-ERR-001", text)
             self.assertIn("BC-PARTNER-001", text)
             self.assertIn(
-                "sha256:1c17878863b52b5485486af96a6d15f47e10e93d1ffdfab7941598833412ca5d",
+                "sha256:6e09f652bf7d640b66b5c747133f1050abc2b632fc1dc901d4b2bb339b9d5f77",
                 text,
             )
             self.assertIn("not active runtime behavior", text)
@@ -111,10 +111,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("python -m pip install -e '.[dev,server]'", readme)
         for repository_file in ("DEPLOYMENT.md", "KNOWN_ISSUES.md", "LICENSE"):
             with self.subTest(repository_file=repository_file):
-                self.assertIn(
-                    f"https://github.com/weex-labs/weex-mcp/blob/main/{repository_file}",
-                    readme,
-                )
+                self.assertIn(f"]({repository_file})", readme)
 
     def test_external_staging_defect_has_a_complete_handoff_record(self):
         defect_record = ROOT / "KNOWN_ISSUES.md"
