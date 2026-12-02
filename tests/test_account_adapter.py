@@ -18,6 +18,52 @@ class FakeSecretProvider:
 
 
 class AccountAdapterTests(unittest.TestCase):
+    def test_spot_history_accepts_order_filter_without_symbol(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
+        )
+        common = {"market": "spot", "trading_mode": "live", "context": authenticated_context()}
+        adapter.get_orders(status="history", **common)
+        adapter.get_orders(status="history", order_id="123", page="2", **common)
+        adapter.get_trades(**common)
+        self.assertEqual(
+            [(r["url"].split("?")[0], r["query"]) for r in requests],
+            [
+                ("https://api-spot.weex.com/api/v3/allOrders", {}),
+                ("https://api-spot.weex.com/api/v3/allOrders", {"orderId": "123", "page": "2"}),
+                ("https://api-spot.weex.com/api/v3/myTrades", {}),
+            ],
+        )
+
+    def test_spot_history_enforces_200_records_and_90_days_before_transport(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
+        )
+        common = {
+            "market": "spot", "trading_mode": "live", "context": authenticated_context(), "symbol": "BTCUSDT",
+        }
+        ninety_days_ms = 90 * 24 * 60 * 60 * 1000
+        for method, extra in ((adapter.get_orders, {"status": "history"}), (adapter.get_trades, {})):
+            with self.subTest(method=method.__name__):
+                method(limit="200", start_time="0", end_time=str(ninety_days_ms), **common, **extra)
+                with self.assertRaises(ValueError):
+                    method(limit="201", **common, **extra)
+                with self.assertRaises(ValueError):
+                    method(start_time="0", end_time=str(ninety_days_ms + 1), **common, **extra)
+        self.assertEqual(len(requests), 2)
+
     def test_futures_order_history_enforces_90_day_catalog_window_before_transport(self):
         from tests.context_helpers import authenticated_context
 
@@ -480,7 +526,7 @@ class AccountAdapterTests(unittest.TestCase):
                     key, expected = resource
                     self.assertEqual(result[key], expected)
 
-    def test_official_demo_history_limits_the_page_before_resolving_credentials(self):
+    def test_standard_futures_history_limits_the_page_before_resolving_credentials(self):
         from tests.context_helpers import authenticated_context
 
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -495,17 +541,23 @@ class AccountAdapterTests(unittest.TestCase):
                     invocation_context=invocation_context, required_capabilities=required_capabilities,
                 )
 
-        adapter = WeexAccountRestAdapter(
-            secret_provider=RecordingSecretProvider(),
-            futures_base_url="https://api-sim.weex.com",
-            transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
-        )
-        common = {"market": "futures", "trading_mode": "demo", "status": "history", "context": authenticated_context()}
-        adapter.get_orders(limit="100", **common)
-        with self.assertRaisesRegex(ValueError, "limit must be between 1 and 100"):
-            adapter.get_orders(limit="101", **common)
-        self.assertEqual(len(resolutions), 1)
-        self.assertEqual([request["query"] for request in requests], [{"limit": "100"}])
+        for origin, mode in (
+            ("https://api-contract.weex.com", "live"),
+            ("https://api-sim.weex.com", "demo"),
+            ("https://stg-api-sim.weex.tech", "demo"),
+        ):
+            with self.subTest(origin=origin):
+                adapter = WeexAccountRestAdapter(
+                    secret_provider=RecordingSecretProvider(),
+                    futures_base_url=origin,
+                    transport=lambda prepared, _timeout: requests.append(prepared) or b"[]",
+                )
+                common = {"market": "futures", "trading_mode": mode, "status": "history", "context": authenticated_context()}
+                adapter.get_orders(limit="100", **common)
+                with self.assertRaisesRegex(ValueError, "limit must be between 1 and 100"):
+                    adapter.get_orders(limit="101", **common)
+        self.assertEqual(len(resolutions), 3)
+        self.assertEqual([request["query"] for request in requests], [{"limit": "100"}] * 3)
 
     def test_official_demo_history_rejects_a_mixed_page_for_a_requested_symbol(self):
         from tests.context_helpers import authenticated_context
@@ -812,7 +864,6 @@ class AccountAdapterTests(unittest.TestCase):
         }
 
         calls = (
-            lambda: adapter.get_orders(market="spot", status="history", **common),
             lambda: adapter.get_orders(market="spot", status="single", **common),
             lambda: adapter.get_orders(
                 market="spot",
@@ -822,7 +873,6 @@ class AccountAdapterTests(unittest.TestCase):
                 **common,
             ),
             lambda: adapter.get_orders(market="futures", status="single", **common),
-            lambda: adapter.get_trades(market="spot", **common),
         )
         for call in calls:
             with self.subTest(call=call):

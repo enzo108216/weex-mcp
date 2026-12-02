@@ -53,6 +53,7 @@ FUTURES_ALL_ALGO_ORDERS_PATH = "/capi/v3/allAlgoOrders"
 
 _DAY_MS = 24 * 60 * 60 * 1000
 _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
+_SPOT_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
 _FUTURES_TRADE_MAX_AGE_MS = 365 * _DAY_MS
@@ -372,7 +373,7 @@ class WeexAccountRestAdapter:
             market=normalized_market,
             status=normalized_status,
             filters=filters,
-            official_demo_history=official_demo_history,
+            legacy_demo_history=normalized_mode == "demo" and not official_demo_origin,
         )
         credential = self._resolve_credential(
             context=context,
@@ -452,8 +453,6 @@ class WeexAccountRestAdapter:
         _reject_spot_demo(normalized_market, normalized_mode)
         if normalized_market == "futures" and normalized_mode == "demo":
             raise ValueError("Demo futures does not expose a dedicated trade details endpoint in the local catalog.")
-        if normalized_market == "spot" and not filters.get("symbol"):
-            raise ValueError("symbol is required for spot trade history.")
         _validate_trade_filters(market=normalized_market, filters=filters)
         _validate_trade_numeric_filters(
             market=normalized_market,
@@ -1154,6 +1153,8 @@ def _build_orders_query(
         elif symbol:
             symbol = _normalize_symbol(str(symbol))
         _put_if_present(query, "symbol", symbol)
+        if market == "spot":
+            _put_if_present(query, "orderId", filters.get("order_id"))
         for source, target in (
             ("start_time", "startTime"),
             ("end_time", "endTime"),
@@ -1168,15 +1169,13 @@ def _build_orders_query(
 def _validate_order_filters(*, market: str, status: str, filters: dict[str, Any]) -> None:
     supported: dict[tuple[str, str], set[str]] = {
         ("spot", "open"): {"symbol"},
-        ("spot", "history"): {"symbol", "start_time", "end_time", "limit", "page"},
+        ("spot", "history"): {"symbol", "order_id", "start_time", "end_time", "limit", "page"},
         ("spot", "single"): {"order_id", "client_order_id"},
         ("futures", "open"): {"symbol", "order_id", "start_time", "end_time", "limit", "page"},
         ("futures", "history"): {"symbol", "start_time", "end_time", "limit", "page"},
         ("futures", "single"): {"order_id"},
     }
     _reject_unsupported_filters(filters=filters, supported=supported[(market, status)], resource="order")
-    if market == "spot" and status == "history" and not filters.get("symbol"):
-        raise ValueError("symbol is required for spot order history.")
     if status != "single":
         return
     if market == "spot":
@@ -1211,15 +1210,19 @@ def _validate_bill_filters(*, market: str, bill_type: str, filters: dict[str, An
 
 
 def _validate_order_numeric_filters(
-    *, market: str, status: str, filters: dict[str, Any], official_demo_history: bool = False,
+    *, market: str, status: str, filters: dict[str, Any], legacy_demo_history: bool = False,
 ) -> None:
     _validate_catalog_integer(filters.get("order_id"), field="order_id", minimum=1, maximum=9_223_372_036_854_775_807)
+    history_span_ms = _SPOT_HISTORY_MAX_RANGE_MS if market == "spot" else _FUTURES_ORDER_HISTORY_MAX_RANGE_MS
     _validate_time_range(
         filters,
-        maximum_span_ms=_FUTURES_ORDER_HISTORY_MAX_RANGE_MS if market == "futures" and status == "history" else None,
+        maximum_span_ms=history_span_ms if status == "history" else None,
     )
     if filters.get("limit") not in (None, ""):
-        maximum = 100 if market == "futures" and (status == "open" or official_demo_history) else 1000
+        if market == "spot":
+            maximum = 200
+        else:
+            maximum = 1000 if status == "history" and legacy_demo_history else 100
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
     if filters.get("page") not in (None, ""):
         minimum = 1 if market == "spot" else 0
@@ -1230,7 +1233,7 @@ def _validate_trade_numeric_filters(*, market: str, filters: dict[str, Any], now
     _validate_catalog_integer(filters.get("order_id"), field="order_id", minimum=1, maximum=9_223_372_036_854_775_807)
     _validate_time_range(
         filters,
-        maximum_span_ms=_FUTURES_TRADE_MAX_RANGE_MS if market == "futures" else None,
+        maximum_span_ms=_FUTURES_TRADE_MAX_RANGE_MS if market == "futures" else _SPOT_HISTORY_MAX_RANGE_MS,
         require_pair=False,
         minimum=_MILLISECOND_TIMESTAMP_MIN if market == "futures" else 0,
         allow_zero_pair=market == "futures",
@@ -1246,7 +1249,7 @@ def _validate_trade_numeric_filters(*, market: str, filters: dict[str, Any], now
             if start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
                 raise ValueError("Futures trade history cannot query more than 365 days in the past.")
     if filters.get("limit") not in (None, ""):
-        maximum = 100 if market == "futures" else 2_147_483_647
+        maximum = 100 if market == "futures" else 200
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
 
 

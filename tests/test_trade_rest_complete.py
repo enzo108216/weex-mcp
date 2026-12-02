@@ -21,13 +21,16 @@ class FakeSecretProvider:
 
 
 class FakeMarketRulesAdapter:
+    def __init__(self, **extra_rules):
+        self.extra_rules = extra_rules
+
     def get_exchange_info(self, *, market, symbol=None):
         rule = {"symbol": symbol or "BTCUSDT"}
         if market == "spot":
             rule.update({"status": "TRADING", "enableTrade": True, "stepSize": "0.001", "tickSize": "0.1", "minTradeAmount": "0.001"})
         else:
             rule.update({"quantityPrecision": 3, "pricePrecision": 1, "minOrderSize": "0.001", "minLeverage": 1, "maxLeverage": 100})
-        return {"market": market, "symbols": [rule]}
+        return {"market": market, "symbols": [rule | self.extra_rules]}
 
 
 class FixedFuturesCatalogAdapter:
@@ -503,6 +506,88 @@ class TradeRestCompleteTests(unittest.TestCase):
                 credential=self._credential(), context=self._context(),
             )
         self.assertIn("maximum", str(ctx.exception))
+
+    def test_futures_market_open_limit_applies_to_standard_single_orders(self):
+        cases = (
+            ("https://api-contract.weex.com", "live"),
+            ("https://api-sim.weex.com", "demo"),
+            ("https://stg-api-sim.weex.tech", "demo"),
+        )
+        for origin, mode in cases:
+            captured = {}
+            adapter = self._adapter(
+                {}, captured, futures_base_url=origin,
+                market_adapter=FakeMarketRulesAdapter(maxOrderSize="0.01", marketOpenLimitSize="0.005"),
+            )
+            for side, position_side in (("BUY", "LONG"), ("SELL", "SHORT")):
+                with self.subTest(origin=origin, side=side, position_side=position_side):
+                    arguments = {
+                        "market": "futures", "trading_mode": mode, "symbol": "BTCUSDT",
+                        "side": side, "position_side": position_side, "order_type": "MARKET",
+                        "quantity": "0.005", "client_order_id": "market-open-limit",
+                    }
+                    preview = adapter.preview_order(
+                        arguments=arguments, credential=self._credential(), context=self._context(),
+                    )
+                    self.assertEqual(preview["summary"]["request_body"]["quantity"], "0.005")
+                    with self.assertRaisesRegex(ValueError, "maximum market opening size"):
+                        adapter.preview_order(
+                            arguments=arguments | {"quantity": "0.006"},
+                            credential=self._credential(), context=self._context(),
+                        )
+            self.assertEqual(captured, {})
+
+    def test_futures_market_open_limit_preserves_other_single_orders(self):
+        cases = (
+            ("https://api-contract.weex.com", {"side": "SELL", "position_side": "LONG"}),
+            ("https://api-contract.weex.com", {"side": "BUY", "position_side": "SHORT"}),
+            ("https://api-contract.weex.com", {"order_type": "LIMIT", "price": "69000", "time_in_force": "GTC"}),
+            ("https://stg-api-contract.weex.tech", {"trading_mode": "demo"}),
+            ("https://api-contract.weex.com", {"market": "spot", "position_side": None}),
+        )
+        for origin, overrides in cases:
+            with self.subTest(origin=origin, order=overrides):
+                adapter = self._adapter(
+                    {}, {}, futures_base_url=origin,
+                    market_adapter=FakeMarketRulesAdapter(maxOrderSize="0.01", marketOpenLimitSize="0.005"),
+                )
+                arguments = {
+                    "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT",
+                    "side": "BUY", "position_side": "LONG", "order_type": "MARKET",
+                    "quantity": "0.006", "client_order_id": "outside-market-open-limit",
+                } | overrides
+                preview = adapter.preview_order(
+                    arguments=arguments, credential=self._credential(), context=self._context(),
+                )
+                self.assertEqual(preview["summary"]["request_body"]["quantity"], "0.006")
+
+    def test_futures_market_open_limit_applies_to_each_batch_leg(self):
+        captured = {}
+        adapter = self._adapter(
+            {}, captured,
+            market_adapter=FakeMarketRulesAdapter(maxOrderSize="0.01", marketOpenLimitSize="0.005"),
+        )
+        opening_order = {
+            "symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG", "order_type": "MARKET",
+            "quantity": "0.005", "client_order_id": "batch-market-open",
+        }
+        closing_order = opening_order | {
+            "side": "SELL", "quantity": "0.006", "client_order_id": "batch-market-close",
+        }
+        common = {"market": "futures", "trading_mode": "live"}
+        preview = adapter.preview_mutation(
+            action="batch_order", arguments=common | {"orders": [closing_order, opening_order]},
+            credential=self._credential(), context=self._context(),
+        )
+        body = preview["summary"]["request_body"]
+        self.assertEqual([order["quantity"] for order in body["batchOrders"]], ["0.006", "0.005"])
+        with self.assertRaisesRegex(ValueError, "maximum market opening size"):
+            adapter.preview_mutation(
+                action="batch_order",
+                arguments=common | {"orders": [closing_order, opening_order | {"quantity": "0.006"}]},
+                credential=self._credential(), context=self._context(),
+            )
+        self.assertEqual(captured, {})
 
     def test_futures_order_preview_accepts_real_catalog_shape_without_spot_status_fields(self):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter

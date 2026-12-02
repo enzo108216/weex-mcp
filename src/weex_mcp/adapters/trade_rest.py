@@ -151,7 +151,9 @@ class WeexTradeRestAdapter:
             symbol=catalog_symbol,
             market=market,
         )
-        _validate_order_rules(body, symbol_rule, market=market)
+        _validate_order_rules(
+            body, symbol_rule, market=market, apply_market_open_limit=binding["path"] == FUTURES_ORDER_PATH,
+        )
         return _preview(
             action="order",
             market=market,
@@ -691,7 +693,7 @@ class WeexTradeRestAdapter:
                 symbol=symbol,
                 market=market,
             )
-            _validate_order_rules(body, rule, market=market)
+            _validate_order_rules(body, rule, market=market, apply_market_open_limit=market == "futures")
             bodies.append(body)
         if market == "spot":
             assert spot_symbol is not None
@@ -2170,7 +2172,13 @@ def _find_symbol_rule(exchange_info: dict[str, Any], *, symbol: str, market: str
     raise ValueError("Symbol is not listed in WEEX exchange information.")
 
 
-def _validate_order_rules(body: dict[str, Any], rule: dict[str, Any], *, market: str) -> None:
+def _validate_order_rules(
+    body: dict[str, Any],
+    rule: dict[str, Any],
+    *,
+    market: str,
+    apply_market_open_limit: bool = False,
+) -> None:
     _validate_symbol_rule_shape(rule, market=market, order_type=str(body.get("type") or "").upper())
     try:
         quantity = Decimal(str(body["quantity"]))
@@ -2190,16 +2198,24 @@ def _validate_order_rules(body: dict[str, Any], rule: dict[str, Any], *, market:
     if minimum_quantity is not None and quantity < minimum_quantity:
         raise ValueError("quantity is below the WEEX minimum order size for this symbol.")
 
-    maximum = rule.get("maxTradeAmount" if market == "spot" else "maxOrderSize")
-    if maximum not in (None, ""):
+    limits = [("maxTradeAmount" if market == "spot" else "maxOrderSize", "order")]
+    if (
+        market == "futures" and apply_market_open_limit and body.get("type") == "MARKET"
+        and (body.get("side"), body.get("positionSide")) in {("BUY", "LONG"), ("SELL", "SHORT")}
+    ):
+        limits.append(("marketOpenLimitSize", "market opening"))
+    for field, size in limits:
+        maximum = rule.get(field)
+        if maximum in (None, ""):
+            continue
         try:
             maximum_quantity = Decimal(str(maximum))
         except (InvalidOperation, ValueError):
-            raise ValueError("Exchange information contained an invalid maximum order quantity.") from None
+            raise ValueError(f"Exchange information contained an invalid maximum {size} quantity.") from None
         if not maximum_quantity.is_finite() or maximum_quantity <= 0:
-            raise ValueError("Exchange information contained an invalid maximum order quantity.")
+            raise ValueError(f"Exchange information contained an invalid maximum {size} quantity.")
         if quantity > maximum_quantity:
-            raise ValueError("quantity exceeds the WEEX maximum order size for this symbol.")
+            raise ValueError(f"quantity exceeds the WEEX maximum {size} size for this symbol.")
 
     step_size = rule.get("stepSize")
     if step_size not in (None, ""):

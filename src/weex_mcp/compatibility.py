@@ -13,7 +13,7 @@ _BROKER_TOOL_ARGUMENTS: dict[str, tuple[str, ...]] = {
 }
 _BROKER_OPTIONAL_ARGUMENTS = {"broker_oauth_generate_authorization_url": ("oauth_security",)}
 _BOUNDARY_CANDIDATE_VERSIONS = {
-    "package": "0.3.17",
+    "package": "0.3.19",
     "tool_contract": "2",
     "manifest": "2",
     "output": "1",
@@ -23,7 +23,7 @@ _BOUNDARY_CANDIDATE_VERSIONS = {
     "grant": "2",
 }
 _SOURCE_CATALOG_DIGESTS = {
-    "contract": "sha256:7bb353ef83f9fcdf6edcc9e25078b1fad1896e1c207bc60bf86935cec52a732e",
+    "contract": "sha256:2c462bfb7694dc252e7c90c676701dc0482de9724aca378fca4f662e8065aa93",
     "partner": "sha256:7b8d50443adbf5992587f827d0f99515810b3ef4a6d829cf4e1b81021c321082",
     "spot": "sha256:e6835a8bdd983115c68e8a8afddf8e99461f7eb33a29bd15bd0a72e7712c516f",
 }
@@ -33,11 +33,11 @@ _SOURCE_CATALOG_DIGESTS = {
 BOUNDARY_CONTRACT_CANDIDATE = {
     "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
     "schema_version": 2,
-    "boundary_contract_digest": "sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8",
+    "boundary_contract_digest": "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
     "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
-    "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",
-    "matrix_digest": "sha256:e22f0bf10bdea948a2ae98cd9fab3dc6b0d09880fb3ca197af9dc7191d29e4e7",
+    "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
+    "matrix_digest": "sha256:dd4b579a7309561b431bac5b9ee96a904d3908ab79c51ea7117f4bf0d434c91b",
     "replacement_change_ids": ["BC-ERR-001", "BC-PARTNER-001"],
     "source_skill_baseline_commit": "0613fc9bb7593c5465780d795b6bf589f82944e7",
     "source_mcp_baseline_commit": "45c7bf5ae63db360cf6ec0e18d92806d3f416391",

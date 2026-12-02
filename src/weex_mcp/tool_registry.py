@@ -11,6 +11,7 @@ _LONG_MAX = 9_223_372_036_854_775_807
 _INTEGER_MAX = 2_147_483_647
 _DAY_MS = 24 * 60 * 60 * 1000
 _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
+_SPOT_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
 _MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
@@ -1196,10 +1197,10 @@ def build_default_registry(
         ),
         _account_endpoint_variant(
             market="spot", trading_mode="live", status="history",
-            required=("symbol",),
-            allowed=("symbol", "start_time", "end_time", "limit", "page"),
+            allowed=("symbol", "order_id", "start_time", "end_time", "limit", "page"),
+            maximum_time_range_ms=_SPOT_HISTORY_MAX_RANGE_MS,
             property_overrides={
-                "limit": _integer_string(minimum=1, maximum=1000),
+                "limit": _integer_string(minimum=1, maximum=200),
                 "page": _integer_string(minimum=1, maximum=_INTEGER_MAX),
             },
         ),
@@ -1221,7 +1222,7 @@ def build_default_registry(
             allowed=("symbol", "start_time", "end_time", "limit", "page"),
             maximum_time_range_ms=_FUTURES_ORDER_HISTORY_MAX_RANGE_MS,
             property_overrides={
-                "limit": _integer_string(minimum=1, maximum=1000),
+                "limit": _integer_string(minimum=1, maximum=100),
                 "page": _integer_string(minimum=0, maximum=_INTEGER_MAX),
             },
         ),
@@ -1256,9 +1257,10 @@ def build_default_registry(
     )
     account_trades_schema["oneOf"] = [
         _account_endpoint_variant(
-            market="spot", trading_mode="live", required=("symbol",),
+            market="spot", trading_mode="live",
             allowed=("symbol", "order_id", "start_time", "end_time", "limit"),
-            property_overrides={"limit": _integer_string(minimum=1, maximum=_INTEGER_MAX)},
+            property_overrides={"limit": _integer_string(minimum=1, maximum=200)},
+            maximum_time_range_ms=_SPOT_HISTORY_MAX_RANGE_MS,
         ),
         _account_endpoint_variant(
             market="futures", trading_mode="live",

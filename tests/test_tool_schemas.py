@@ -475,11 +475,16 @@ class ToolSchemaTests(unittest.TestCase):
                     "market": "spot",
                     "trading_mode": "live",
                     "status": "history",
-                    "symbol": "BTCUSDT",
-                    "limit": "1000",
+                    "order_id": "123",
+                    "limit": "200",
                     "page": "1",
                 },
                 {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "page": "0"},
+            ),
+            (
+                "account_get_orders",
+                {"market": "spot", "trading_mode": "live", "status": "history"},
+                {"market": "spot", "trading_mode": "live", "status": "history", "symbol": "BTCUSDT", "limit": "201"},
             ),
             (
                 "account_get_orders",
@@ -488,8 +493,8 @@ class ToolSchemaTests(unittest.TestCase):
             ),
             (
                 "account_get_orders",
-                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "1000", "page": "0"},
-                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "1001"},
+                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "100", "page": "0"},
+                {"market": "futures", "trading_mode": "live", "status": "history", "limit": "101"},
             ),
             (
                 "account_get_orders",
@@ -498,8 +503,8 @@ class ToolSchemaTests(unittest.TestCase):
             ),
             (
                 "account_get_trades",
-                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "2147483647"},
-                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "2147483648"},
+                {"market": "spot", "trading_mode": "live", "limit": "200"},
+                {"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "limit": "201"},
             ),
             (
                 "account_get_trades",
@@ -691,11 +696,11 @@ class ToolSchemaTests(unittest.TestCase):
             ),
             (
                 "account_get_orders",
-                {"market": "spot", "trading_mode": "live", "status": "history"},
+                {"market": "spot", "trading_mode": "live", "status": "history", "client_order_id": "client-1"},
             ),
             (
                 "account_get_trades",
-                {"market": "spot", "trading_mode": "live"},
+                {"market": "spot", "trading_mode": "live", "page": "1"},
             ),
         )
         for tool_name, arguments in invalid:
