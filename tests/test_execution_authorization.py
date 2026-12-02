@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 import json
 import unittest
+from unittest.mock import patch
 
 
 class RecordingTradeAdapter:
@@ -20,10 +21,6 @@ class RecordingTradeAdapter:
             context=context,
             required_permission="TRADE",
         )
-
-    def validate_trade_access(self, *, arguments, credential, context):
-        self.events.append("access")
-        return credential
 
     def preview_order(self, *, arguments, credential, credential_argument, context):
         self.events.append("preview")
@@ -216,13 +213,316 @@ class DelegatedExecutionTests(unittest.TestCase):
         )
 
         self.assertTrue(confirmed["ok"])
-        self.assertEqual(events, ["authorize", "preview", "access", "confirm"])
+        self.assertEqual(events, ["authorize", "preview", "confirm"])
         self.assertEqual(len(authorizer.calls), 1)
         call = authorizer.calls[0]
         self.assertEqual(call["delegated_ref"], {"ref": "opaque-authorization-ref"})
         self.assertEqual(call["execution"].summary["request_body"]["newClientOrderId"], "delegated-order-1")
         self.assertTrue(call["credential_fingerprint"].startswith("fp_"))
         self.assertEqual(confirmed["audit"]["authorization_id"], "authorization-1")
+
+    def test_delegated_authorization_expiry_returns_not_sent_before_confirmation(self):
+        from weex_mcp.execution_authorization import VerifiedExecutionAuthorization
+
+        fixed_now = 1_800_000_000
+        for expires_after, recheck_seconds, expected_events in (
+            (-1, 0, ["authorize"]),
+            (0, 0, ["authorize"]),
+            (1, 1, ["authorize", "preview"]),
+        ):
+            with self.subTest(expires_after=expires_after, recheck_seconds=recheck_seconds):
+                provider, events, adapter = self._components()
+                now = [fixed_now]
+                authorizer = RecordingAuthorizer(
+                    events,
+                    result=VerifiedExecutionAuthorization(
+                        authorization_id="test-authorization", scope_fingerprint="scope",
+                        expires_at=fixed_now + expires_after, audit_metadata={},
+                    ),
+                )
+                service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
+                service.approval_codec._time_func = lambda now=now: now[0]
+                arguments = self._arguments()
+                preview = self._call(service, "trade_preview_order", arguments)
+                events.clear()
+                original_preview = adapter.preview_order
+
+                def recheck(now=now, recheck_seconds=recheck_seconds, original_preview=original_preview, **kwargs):
+                    now[0] += recheck_seconds
+                    return original_preview(**kwargs)
+
+                with patch.object(adapter, "preview_order", side_effect=recheck):
+                    result = self._call(
+                        service, "trade_confirm_order",
+                        arguments | {
+                            "preview_id": preview["preview_id"],
+                            "delegated_authorization": {"ref": "opaque-authorization-ref"},
+                        },
+                    )
+
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "execution_authorization_expired")
+                self.assertEqual(result["outcome"]["class"], "not_sent")
+                self.assertFalse(result["outcome"]["write_attempted"])
+                self.assertEqual(events, expected_events)
+                self.assertEqual(adapter.execute_calls, 0)
+                self.assertEqual(len(authorizer.calls), 1)
+
+    def test_builtin_transport_stays_unsent_if_delegation_expires_during_signing(self):
+        from unittest.mock import Mock
+
+        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
+        from weex_mcp.execution_authorization import VerifiedExecutionAuthorization
+
+        provider, events, _ = self._components()
+        now = [1_800_000_000]
+        cutoff = now[0] + 1
+        transport = Mock(return_value=b'{"orderId":42,"clientOrderId":"delegated-order-1"}')
+        market = Mock()
+        market.get_exchange_info.return_value = {"symbols": [{
+            "symbol": "BTCUSDT", "status": "TRADING", "enableTrade": True, "stepSize": "0.001",
+            "tickSize": "0.1", "minTradeAmount": "0.001",
+        }]}
+
+        def sign_at_expiry():
+            now[0] = cutoff
+            return cutoff
+
+        adapter = WeexTradeRestAdapter(
+            secret_provider=provider, market_adapter=market, transport=transport, time_func=sign_at_expiry,
+        )
+        authorizer = RecordingAuthorizer(events, result=VerifiedExecutionAuthorization(
+            authorization_id="test-authorization", scope_fingerprint="scope", expires_at=cutoff, audit_metadata={},
+        ))
+        service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
+        service.approval_codec._time_func = lambda: now[0]
+        arguments = self._arguments()
+        preview = self._call(service, "trade_preview_order", arguments)
+        self.assertTrue(preview["ok"], preview.get("error"))
+        confirmed = self._call(service, "trade_confirm_order", arguments | {
+            "preview_id": preview["preview_id"], "delegated_authorization": {"ref": "opaque-authorization-ref"},
+        })
+        self.assertFalse(confirmed["ok"])
+        self.assertEqual(confirmed["error"]["code"], "execution_authorization_expired")
+        self.assertEqual(confirmed["outcome"]["class"], "not_sent")
+        self.assertFalse(confirmed["outcome"]["write_attempted"])
+        transport.assert_not_called()
+
+    def test_preview_token_expiring_during_recheck_blocks_interactive_and_delegated_confirm(self):
+        for confirmation in (
+            {"confirmation": {"accepted": True}},
+            {"delegated_authorization": {"ref": "opaque-authorization-ref"}},
+        ):
+            with self.subTest(confirmation=tuple(confirmation)):
+                provider, events, adapter = self._components()
+                authorizer = RecordingAuthorizer(events)
+                service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
+                now = [1_800_000_000]
+                service.approval_codec._time_func = lambda now=now: now[0]
+                arguments = self._arguments()
+                preview = self._call(service, "trade_preview_order", arguments)
+                cutoff = preview["expires_at"]
+                original_preview = adapter.preview_order
+                events.clear()
+
+                def recheck(now=now, cutoff=cutoff, original_preview=original_preview, **kwargs):
+                    now[0] = cutoff
+                    return original_preview(**kwargs)
+
+                with patch.object(adapter, "preview_order", side_effect=recheck):
+                    confirmed = self._call(
+                        service, "trade_confirm_order",
+                        arguments | {"preview_id": preview["preview_id"]} | confirmation,
+                    )
+
+                self.assertFalse(confirmed["ok"])
+                self.assertEqual(confirmed["error"]["code"], "approval_token_expired")
+                self.assertEqual(confirmed["outcome"]["class"], "not_sent")
+                self.assertFalse(confirmed["outcome"]["write_attempted"])
+                self.assertEqual(adapter.execute_calls, 0)
+                self.assertEqual(events[-1], "preview")
+
+    def test_builtin_transport_stays_unsent_if_preview_token_expires_during_signing(self):
+        from unittest.mock import Mock
+
+        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
+
+        for confirmation in (
+            {"confirmation": {"accepted": True}},
+            {"delegated_authorization": {"ref": "opaque-authorization-ref"}},
+        ):
+            with self.subTest(confirmation=tuple(confirmation)):
+                provider, events, _ = self._components()
+                now = [1_800_000_000]
+                cutoff = [None]
+                transport = Mock(return_value=b'{"orderId":42,"clientOrderId":"delegated-order-1"}')
+                market = Mock()
+                market.get_exchange_info.return_value = {"symbols": [{
+                    "symbol": "BTCUSDT", "status": "TRADING", "enableTrade": True, "stepSize": "0.001",
+                    "tickSize": "0.1", "minTradeAmount": "0.001",
+                }]}
+
+                def sign_at_expiry(now=now, cutoff=cutoff):
+                    now[0] = cutoff[0]
+                    return now[0]
+
+                adapter = WeexTradeRestAdapter(
+                    secret_provider=provider, market_adapter=market, transport=transport, time_func=sign_at_expiry,
+                )
+                service = self._service(provider=provider, adapter=adapter, authorizer=RecordingAuthorizer(events))
+                service.approval_codec._time_func = lambda now=now: now[0]
+                arguments = self._arguments()
+                preview = self._call(service, "trade_preview_order", arguments)
+                cutoff[0] = preview["expires_at"]
+                confirmed = self._call(
+                    service, "trade_confirm_order",
+                    arguments | {"preview_id": preview["preview_id"]} | confirmation,
+                )
+                self.assertFalse(confirmed["ok"])
+                self.assertEqual(confirmed["error"]["code"], "approval_token_expired")
+                self.assertEqual(confirmed["outcome"]["class"], "not_sent")
+                self.assertFalse(confirmed["outcome"]["write_attempted"])
+                transport.assert_not_called()
+
+    def test_delegated_authorizer_annotations_do_not_modify_signed_nested_values(self):
+        provider, events, adapter = self._components()
+
+        class AnnotatingAuthorizer(RecordingAuthorizer):
+            def authorize(self, **kwargs):
+                kwargs["execution"].summary["request_body"]["audit_only"] = True
+                kwargs["execution"].risk["alerts"].append("audit-only")
+                return super().authorize(**kwargs)
+
+        authorizer = AnnotatingAuthorizer(events)
+        service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
+        arguments = self._arguments()
+        preview = self._call(service, "trade_preview_order", arguments)
+        confirmed = self._call(service, "trade_confirm_order", arguments | {
+            "preview_id": preview["preview_id"], "delegated_authorization": {"ref": "opaque-authorization-ref"},
+        })
+
+        self.assertTrue(confirmed["ok"], confirmed.get("error"))
+        self.assertEqual(adapter.execute_calls, 1)
+        self.assertEqual(len(authorizer.calls), 1)
+
+    def test_delegated_close_all_accepts_an_acknowledged_signed_empty_body(self):
+        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
+        from weex_mcp.secret_provider import StaticMappingSecretProvider
+
+        calls = []
+        provider = StaticMappingSecretProvider({
+            "profile": {
+                "api_key": "AK", "api_secret": "SK", "api_passphrase": "PP",
+                "permissions": ["TRADE", "USER_DATA"],
+            }
+        })
+
+        def transport(prepared, _timeout):
+            calls.append((prepared["method"], prepared["body"]))
+            if prepared["method"] == "GET":
+                return b'[{"positionId":"7","symbol":"BTCUSDT","positionAmt":"0.001"}]'
+            return b'[{"positionId":"7","success":true,"successOrderId":"8"}]'
+
+        authorizer = RecordingAuthorizer([])
+        service = self._service(
+            provider=provider,
+            adapter=WeexTradeRestAdapter(secret_provider=provider, transport=transport),
+            authorizer=authorizer,
+        )
+        arguments = {
+            "market": "futures", "trading_mode": "live", "scope": "all",
+            "acknowledge_all_positions": True, "credential": self._arguments()["credential"],
+        }
+        preview = self._call(service, "trade_preview_close_positions", arguments)
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["summary"]["request_body"], {})
+        result = self._call(
+            service, "trade_confirm_close_positions",
+            arguments | {
+                "preview_id": preview["preview_id"],
+                "delegated_authorization": {"ref": "opaque-authorization-ref"},
+            },
+        )
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["outcome"]["class"], "accepted")
+        self.assertEqual(len(authorizer.calls), 1)
+        self.assertEqual(authorizer.calls[0]["execution"].summary["request_body"], {})
+        self.assertEqual(calls, [("GET", {}), ("GET", {}), ("POST", {})])
+
+    def test_preview_rejects_explicit_empty_permissions_before_resolving_credential(self):
+        provider, events, adapter = self._components()
+        service = self._service(provider=provider, adapter=adapter)
+        arguments = self._arguments()
+        arguments["credential"]["permissions"] = []
+
+        result = self._call(service, "trade_preview_order", arguments)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "permission_denied")
+        self.assertEqual(adapter.resolve_calls, 0)
+        self.assertEqual(events, [])
+
+    def test_declared_trade_only_permission_blocks_private_read_and_delegated_callback(self):
+        from unittest.mock import Mock
+        from urllib.parse import urlsplit
+
+        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
+        from weex_mcp.secret_provider import StaticMappingSecretProvider
+
+        provider = StaticMappingSecretProvider({"profile": {
+            "api_key": "AK", "api_secret": "SK", "api_passphrase": "PP",
+            "permissions": ["TRADE", "USER_DATA"],
+        }})
+        market = Mock()
+        market.get_exchange_info.return_value = {
+            "symbols": [{"symbol": "BTCUSDT", "minLeverage": 1, "maxLeverage": 100}],
+        }
+
+        def reply(prepared, _timeout):
+            path = urlsplit(prepared["url"]).path
+            if prepared["method"] == "GET" and path.endswith("/symbolConfig"):
+                return b'[{"symbol":"BTCUSDT","marginType":"CROSSED","separatedType":"COMBINED","crossLeverage":"5","isolatedLongLeverage":"3","isolatedShortLeverage":"3"}]'
+            if prepared["method"] == "GET" and path.endswith("/allPosition"):
+                return b'[{"positionId":"7","symbol":"BTCUSDT","positionAmt":"0.001","marginType":"ISOLATED","isolatedMargin":"10"}]'
+            raise AssertionError("TRADE-only confirmation must never dispatch a write")
+
+        transport = Mock(side_effect=reply)
+        adapter = WeexTradeRestAdapter(secret_provider=provider, market_adapter=market, transport=transport)
+        authorizer = RecordingAuthorizer([])
+        service = self._service(provider=provider, adapter=adapter, authorizer=authorizer)
+        base = {"market": "futures", "trading_mode": "live", "credential": self._arguments()["credential"]}
+        for action, fields in (
+            ("leverage", {"symbol": "BTCUSDT", "margin_mode": "cross", "leverage": "7"}),
+            ("close_positions", {"scope": "position", "position_id": "7"}),
+            ("position_margin", {"isolated_position_id": "7", "adjustment": "increase", "amount": "1"}),
+            ("auto_append_margin", {"position_id": "7", "enabled": True}),
+            ("margin_mode", {"symbol": "BTCUSDT", "margin_mode": "isolated", "separated_type": "SEPARATED"}),
+        ):
+            arguments = base | fields
+            preview_tool = f"trade_preview_{action}"
+            with self.subTest(action=action, phase="preview"):
+                transport.reset_mock()
+                limited = arguments | {"credential": base["credential"] | {"permissions": ["TRADE"]}}
+                preview = self._call(service, preview_tool, limited)
+                self.assertEqual(preview.get("error", {}).get("code"), "permission_denied")
+                self.assertNotIn("preview_id", preview)
+                transport.assert_not_called()
+            for approval in (
+                {"confirmation": {"accepted": True}},
+                {"delegated_authorization": {"ref": "opaque-authorization-ref"}},
+            ):
+                with self.subTest(action=action, phase=tuple(approval)):
+                    preview = self._call(service, preview_tool, arguments)
+                    self.assertTrue(preview["ok"], preview.get("error"))
+                    transport.reset_mock()
+                    authorizer.calls.clear()
+                    result = self._call(service, f"trade_confirm_{action}", limited | approval | {
+                        "preview_id": preview["preview_id"],
+                    })
+                    self.assertEqual(result.get("error", {}).get("code"), "permission_denied")
+                    self.assertEqual(result["outcome"]["class"], "not_sent")
+                    self.assertEqual(authorizer.calls, [])
+                    transport.assert_not_called()
 
     def test_missing_or_invalid_authorizer_fails_before_confirm_transport(self):
         arguments = self._arguments()
@@ -278,7 +578,7 @@ class DelegatedExecutionTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "approval_mismatch")
         self.assertEqual(len(authorizer.calls), 1)
-        self.assertEqual(events, ["authorize", "preview", "access"])
+        self.assertEqual(events, ["authorize", "preview"])
         self.assertEqual(adapter.execute_calls, 0)
 
     def test_action_or_credential_mismatch_fails_before_authorizer_and_network_recheck(self):

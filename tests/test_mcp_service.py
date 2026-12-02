@@ -104,9 +104,11 @@ class McpServiceTests(unittest.TestCase):
         self.assertTrue(response["result"]["ok"])
         self.assertIn("preview_id", response["result"])
         self.assertNotIn("approval_token", response["result"])
-        self.assertEqual(len(private_calls), 1)
-        self.assertEqual(private_calls[0]["method"], "GET")
-        self.assertEqual(private_calls[0]["url"], "https://api-spot.weex.com/api/v3/account")
+        self.assertEqual(private_calls, [])
+        self.assertEqual(
+            response["result"]["risk"]["upstream_trade_permission"],
+            "unverified_until_confirm",
+        )
         serialized = json.dumps(response, sort_keys=True)
         self.assertNotIn("AK_INLINE", serialized)
         self.assertNotIn("SK_INLINE", serialized)

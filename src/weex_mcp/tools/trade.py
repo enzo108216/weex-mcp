@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from ..adapters.rest_errors import WeexRestBusinessError
@@ -7,6 +10,7 @@ from ..adapters.trade_guard import (
     TradeAdapterError,
     TradeGuardAdapter,
     TradeMutationError,
+    _normalize_order_id,
     mutation_outcome,
     safe_outcome_identity,
 )
@@ -485,7 +489,13 @@ def _batch_outcome_items(
             return None
     else:
         return None
-    normalized = [_safe_identity(identity) for identity in identities]
+    try:
+        normalized = [
+            _normalize_order_id(identity) if identity_field == "operation_reference" else _safe_identity(identity)
+            for identity in identities
+        ]
+    except ValueError:
+        return None
     if any(identity is None for identity in normalized):
         return None
     concrete = [identity for identity in normalized if identity is not None]
@@ -564,6 +574,7 @@ def _confirm_trade_action(
             arguments,
             context=context,
             adapter=adapter,
+            action=action,
         )
         if isinstance(delegated_credential, dict):
             return delegated_credential
@@ -572,6 +583,7 @@ def _confirm_trade_action(
         signed_execution = _execution_from_signed_claims(
             claims,
             action=action,
+            arguments=arguments,
             credential_fingerprint=resolved_for_authorization.fingerprint,
             audit=authorization_audit,
         )
@@ -588,6 +600,9 @@ def _confirm_trade_action(
         if isinstance(authorization_result, dict):
             return authorization_result
         authorization = authorization_result
+        expiry_error = _delegated_expiry_error(authorization, approval_codec, audit=authorization_audit)
+        if expiry_error is not None:
+            return expiry_error
 
     prepared = _prepare_execution(
         arguments,
@@ -601,14 +616,18 @@ def _confirm_trade_action(
         return prepared
     execution, resolved, credential = prepared
     audit = context.audit_dict() | credential.safe_audit_dict()
+    if authorization is not None:
+        audit.update(authorization.safe_audit_dict())
+    write_deadline_error = partial(_write_deadline_error, approval_codec, claims["expires_at"], authorization)
+    if (deadline_error := write_deadline_error()) is not None:
+        return error_response(*deadline_error, audit=audit)
     if not _claims_match_execution(claims, execution=execution, credential_fingerprint=resolved.fingerprint):
         return error_response(
             "approval_mismatch",
             "Approval token does not match the confirmed trade request.",
             audit=audit,
         )
-    if authorization is not None:
-        audit.update(authorization.safe_audit_dict())
+    execution = replace(execution, _write_deadline_error=write_deadline_error)
     try:
         result = getattr(adapter, confirm_method)(
             execution=execution,
@@ -844,10 +863,13 @@ def _resolve_delegated_credential(
     *,
     context: TenantContext,
     adapter: TradeGuardAdapter,
+    action: str,
 ) -> tuple[ResolvedWeexCredential, CredentialContext] | dict[str, Any]:
     try:
         credential = CredentialContext.from_argument(arguments.get("credential"))
         credential.require_permission_if_declared("TRADE")
+        if _requires_user_data(action, arguments):
+            credential.require_permission_if_declared("USER_DATA")
     except CredentialError as exc:
         return error_response(exc.code, exc.message, audit=context.audit_dict())
     audit = context.audit_dict() | credential.safe_audit_dict()
@@ -878,6 +900,7 @@ def _execution_from_signed_claims(
     claims: dict[str, Any],
     *,
     action: str,
+    arguments: dict[str, Any],
     credential_fingerprint: str,
     audit: dict[str, Any],
 ) -> TradeExecution | dict[str, Any]:
@@ -911,7 +934,13 @@ def _execution_from_signed_claims(
         )
     binding_field = "request_query" if action in {"cancel_order", "cancel_scope", "conditional_cancel"} else "request_body"
     binding = summary.get(binding_field)
-    if not isinstance(binding, dict) or (not binding and action != "cancel_scope"):
+    market = summary["market"].strip().lower()
+    trading_mode = summary["trading_mode"].strip().lower()
+    if not isinstance(binding, dict) or (
+        not binding and not _allows_empty_trade_binding(
+            action=action, market=market, trading_mode=trading_mode, arguments=arguments,
+        )
+    ):
         return error_response(
             "approval_token_invalid",
             "Approval token is invalid.",
@@ -919,10 +948,10 @@ def _execution_from_signed_claims(
         )
     return TradeExecution(
         action=action,
-        market=summary["market"].strip().lower(),
-        trading_mode=summary["trading_mode"].strip().lower(),
-        summary=dict(summary),
-        risk=dict(risk),
+        market=market,
+        trading_mode=trading_mode,
+        summary=deepcopy(summary),
+        risk=deepcopy(risk),
         risk_signature=risk_signature,
     )
 
@@ -961,6 +990,38 @@ def _authorize_delegated_execution(
     return result
 
 
+def _delegation_active(authorization: VerifiedExecutionAuthorization, approval_codec: ApprovalTokenCodec) -> bool:
+    return int(approval_codec._time_func()) < authorization.expires_at
+
+
+def _delegated_expiry_error(
+    authorization: VerifiedExecutionAuthorization,
+    approval_codec: ApprovalTokenCodec,
+    *,
+    audit: dict[str, Any],
+) -> dict[str, Any] | None:
+    if _delegation_active(authorization, approval_codec):
+        return None
+    return error_response(
+        "execution_authorization_expired",
+        "Delegated execution authorization has expired.",
+        audit=audit,
+    )
+
+
+def _write_deadline_error(
+    approval_codec: ApprovalTokenCodec,
+    approval_expires_at: int,
+    authorization: VerifiedExecutionAuthorization | None,
+) -> tuple[str, str] | None:
+    now = int(approval_codec._time_func())
+    if now >= approval_expires_at:
+        return "approval_token_expired", "Approval token has expired."
+    if authorization is not None and now >= authorization.expires_at:
+        return "execution_authorization_expired", "Delegated execution authorization has expired."
+    return None
+
+
 def _prepare_execution(
     arguments: dict[str, Any],
     *,
@@ -970,9 +1031,12 @@ def _prepare_execution(
     required_fields: tuple[str, ...],
     preview_method: str,
 ) -> tuple[TradeExecution, ResolvedWeexCredential, CredentialContext] | dict[str, Any]:
+    requires_user_data = _requires_user_data(action, arguments)
     try:
         credential = CredentialContext.from_argument(arguments.get("credential"))
         credential.require_permission_if_declared("TRADE")
+        if requires_user_data:
+            credential.require_permission_if_declared("USER_DATA")
     except CredentialError as exc:
         return error_response(exc.code, exc.message, audit=context.audit_dict())
     audit = context.audit_dict() | credential.safe_audit_dict()
@@ -1026,12 +1090,26 @@ def _prepare_execution(
             details={"fields": missing},
             audit=audit,
         )
+    if action == "cancel_order" and all(
+        arguments.get(field) not in (None, "")
+        for field in ("order_id", "client_order_id")
+    ):
+        return error_response(
+            "invalid_arguments",
+            "Exactly one of order_id or client_order_id is required.",
+            audit=audit,
+        )
     try:
         resolved = _resolve_adapter_credential(
             adapter,
             credential=credential,
             credential_argument=dict(arguments["credential"]),
             context=context,
+        )
+        resolved = _validate_resolved_trade_permission(
+            resolved=resolved,
+            credential_kind=credential.kind,
+            requires_user_data=requires_user_data,
         )
         preview_call = getattr(adapter, preview_method)
         preview_kwargs = {
@@ -1045,6 +1123,8 @@ def _prepare_execution(
         preview_result = preview_call(**preview_kwargs)
         summary = _validated_preview_summary(preview_result, action=action, arguments=arguments)
         risk = _validated_preview_risk(preview_result)
+        if credential.kind == "plaintext":
+            risk = _mark_plaintext_trade_permission_unverified(risk)
         execution = TradeExecution(
             action=action,
             market=str(summary["market"]).strip().lower(),
@@ -1052,12 +1132,6 @@ def _prepare_execution(
             summary=summary,
             risk=risk,
             risk_signature=str(preview_result["risk_signature"]),
-        )
-        resolved = _validate_adapter_access(
-            adapter,
-            resolved=resolved,
-            arguments=arguments,
-            context=context,
         )
         return execution, resolved, credential
     except TradeAdapterError as exc:
@@ -1157,21 +1231,46 @@ def _resolve_adapter_credential(
     return resolved
 
 
-def _validate_adapter_access(
-    adapter: TradeGuardAdapter,
+def _requires_user_data(action: str, arguments: dict[str, Any]) -> bool:
+    return action in {"update_leverage", "close_positions", "position_margin", "auto_append_margin"} or (
+        action == "change_margin_mode" and not _is_missing(arguments, "separated_type")
+    )
+
+
+def _validate_resolved_trade_permission(
     *,
     resolved: ResolvedWeexCredential,
-    arguments: dict[str, Any],
-    context: TenantContext,
+    credential_kind: str,
+    requires_user_data: bool,
 ) -> ResolvedWeexCredential:
-    access_validator = getattr(adapter, "validate_trade_access", None)
-    if callable(access_validator):
-        resolved = access_validator(arguments=arguments, credential=resolved, context=context)
-        if not isinstance(resolved, ResolvedWeexCredential) or not resolved.fingerprint:
-            raise TradeAdapterError("credential_resolution_failed", "Trade adapter returned an invalid verified credential.")
-    if "TRADE" not in resolved.permissions:
-        raise TradeAdapterError("permission_denied", "Resolved credential does not allow TRADE.")
+    if credential_kind != "plaintext":
+        required = {"TRADE"}
+        if requires_user_data:
+            required.add("USER_DATA")
+        missing = sorted(required - resolved.permissions)
+        if missing:
+            raise TradeAdapterError(
+                "permission_denied",
+                f"Resolved credential does not allow {', '.join(missing)}.",
+            )
     return resolved
+
+
+def _mark_plaintext_trade_permission_unverified(risk: dict[str, Any]) -> dict[str, Any]:
+    marked = dict(risk)
+    raw_alerts = marked.get("alerts", [])
+    if not isinstance(raw_alerts, list) or any(not isinstance(item, str) for item in raw_alerts):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="Trade adapter preview risk alerts were invalid.",
+        )
+    alert = "upstream_trade_permission_unverified_until_confirm"
+    alerts = list(raw_alerts)
+    if alert not in alerts:
+        alerts.append(alert)
+    marked["alerts"] = alerts
+    marked["upstream_trade_permission"] = "unverified_until_confirm"
+    return marked
 
 
 def _validated_preview_summary(preview_result: Any, *, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1197,12 +1296,29 @@ def _validated_preview_summary(preview_result: Any, *, action: str, arguments: d
     query_actions = {"cancel_order", "cancel_scope", "conditional_cancel"}
     binding_field = "request_query" if action in query_actions else "request_body"
     binding = summary.get(binding_field)
-    if not isinstance(binding, dict) or (not binding and action != "cancel_scope"):
+    if not isinstance(binding, dict) or (
+        not binding and not _allows_empty_trade_binding(
+            action=action, market=expected_market, trading_mode=expected_trading_mode, arguments=arguments,
+        )
+    ):
         raise WeexRestBusinessError(
             code="invalid_response",
             message=f"Trade adapter preview did not contain the execution {binding_field}.",
         )
     return summary
+
+
+def _allows_empty_trade_binding(
+    *, action: str, market: str, trading_mode: str, arguments: dict[str, Any],
+) -> bool:
+    return action == "cancel_scope" or (
+        action == "close_positions"
+        and market == "futures"
+        and trading_mode == "live"
+        and str(arguments.get("scope") or "").strip().lower() == "all"
+        and arguments.get("acknowledge_all_positions") is True
+        and all(arguments.get(field) in (None, "") for field in ("symbol", "position_id"))
+    )
 
 
 def _validated_preview_risk(preview_result: dict[str, Any]) -> dict[str, Any]:

@@ -292,7 +292,7 @@ class ExtendedToolTests(unittest.TestCase):
                     api_key="AK_FAKE",
                     api_secret="SK_FAKE",
                     api_passphrase="PP_FAKE",
-                    permissions=frozenset(["TRADE"]),
+                    permissions=frozenset(["USER_DATA", "TRADE"]),
                     fingerprint="leverage-fp",
                 )
 
@@ -345,7 +345,7 @@ class ExtendedToolTests(unittest.TestCase):
                         "symbol": "BTCUSDT",
                         "margin_mode": "cross",
                         "leverage": "5",
-                        "credential": self._trade_credential(),
+                        "credential": self._trade_credential() | {"permissions": ["TRADE", "USER_DATA"]},
                     },
                 },
             },

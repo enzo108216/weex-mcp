@@ -291,11 +291,11 @@ def _integer_string(*, minimum: int, maximum: int) -> dict[str, Any]:
     }
 
 
-def _positive_decimal_string() -> dict[str, Any]:
+def _positive_decimal_string(*, pattern: str = _DECIMAL_STRING_PATTERN) -> dict[str, Any]:
     return {
         "type": "string",
         "minLength": 1,
-        "pattern": _DECIMAL_STRING_PATTERN,
+        "pattern": pattern,
         "x-weex-positiveDecimal": True,
     }
 
@@ -305,8 +305,13 @@ def _nonnegative_decimal_string() -> dict[str, Any]:
         "type": "string",
         "minLength": 1,
         "pattern": _DECIMAL_STRING_PATTERN,
+        "anyOf": [{"pattern": _ZERO_DECIMAL_PATTERN}, {"pattern": _STRICT_POSITIVE_DECIMAL_PATTERN}],
         "x-weex-nonnegativeDecimal": True,
     }
+
+
+def _zero_decimal_string() -> dict[str, Any]:
+    return {"type": "string", "minLength": 1, "pattern": _ZERO_DECIMAL_PATTERN, "x-weex-decimalZero": True}
 
 
 @dataclass(frozen=True)
@@ -1075,8 +1080,9 @@ def build_default_registry(
     trade_cancel_preview_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
+        "x-weex-deferConditionalValidation": True,
         "required": ["market", "trading_mode", "credential"],
-        "anyOf": [
+        "oneOf": [
             {"required": ["order_id"]},
             {"required": ["client_order_id"]},
         ],
@@ -1098,10 +1104,10 @@ def build_default_registry(
             "symbol": {"type": "string", "minLength": 1},
             "margin_mode": {"type": "string", "enum": ["cross", "isolated", "CROSS", "CROSSED", "ISOLATED"]},
             "position_side": {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]},
-            "leverage": _positive_decimal_string(),
-            "cross_leverage": _positive_decimal_string(),
-            "isolated_long_leverage": _positive_decimal_string(),
-            "isolated_short_leverage": _positive_decimal_string(),
+            "leverage": _positive_decimal_string(pattern=_STRICT_POSITIVE_DECIMAL_PATTERN),
+            "cross_leverage": _positive_decimal_string(pattern=_STRICT_POSITIVE_DECIMAL_PATTERN),
+            "isolated_long_leverage": _positive_decimal_string(pattern=_STRICT_POSITIVE_DECIMAL_PATTERN),
+            "isolated_short_leverage": _positive_decimal_string(pattern=_STRICT_POSITIVE_DECIMAL_PATTERN),
             "credential": credential_schema,
         },
         "oneOf": [
@@ -1265,6 +1271,18 @@ def build_default_registry(
             {"properties": {"conditional_type": {"enum": ["STOP", "TAKE_PROFIT", "stop", "take_profit"]}}, "required": ["conditional_type", "price"]},
             {"properties": {"conditional_type": {"enum": ["STOP_MARKET", "TAKE_PROFIT_MARKET", "stop_market", "take_profit_market"]}}, "required": ["conditional_type"], "allOf": [{"not": {"required": ["price"]}}]},
         ],
+        "allOf": [
+            {
+                "oneOf": [
+                    {"not": {"required": [working]}},
+                    {"required": [trigger, working]},
+                ]
+            }
+            for trigger, working in (
+                ("preset_take_profit_price", "tp_working_type"),
+                ("preset_stop_loss_price", "sl_working_type"),
+            )
+        ],
     }
     trade_conditional_cancel_preview_schema: dict[str, Any] = {
         "type": "object",
@@ -1288,7 +1306,7 @@ def build_default_registry(
             "symbol": {"type": "string", "minLength": 1},
             "client_algo_id": client_id_schema,
             "plan_type": {"type": "string", "enum": ["TAKE_PROFIT", "STOP_LOSS", "take_profit", "stop_loss"]},
-            "trigger_price": _positive_decimal_string(),
+            "trigger_price": _positive_decimal_string(pattern=_STRICT_POSITIVE_DECIMAL_PATTERN),
             "execute_price": _nonnegative_decimal_string(),
             "quantity": _nonnegative_decimal_string(),
             "position_side": {"type": "string", "enum": ["LONG", "SHORT", "long", "short"]},
@@ -1304,8 +1322,23 @@ def build_default_registry(
                 "allOf": [
                     {"not": {"required": ["order_id"]}},
                     {"oneOf": [
-                        {"required": ["quantity"], "properties": {"quantity": _positive_decimal_string()}, "allOf": [{"not": {"required": ["acknowledge_full_position"]}}]},
-                        {"required": ["acknowledge_full_position"], "properties": {"acknowledge_full_position": {"const": True}, "quantity": {"const": "0"}}},
+                        {"required": ["quantity"], "properties": {"quantity": _positive_decimal_string(pattern=_STRICT_POSITIVE_DECIMAL_PATTERN)}, "allOf": [{"not": {"required": ["acknowledge_full_position"]}}]},
+                        {
+                            "required": ["acknowledge_full_position"],
+                            "properties": {
+                                "acknowledge_full_position": {"const": True},
+                                "quantity": _zero_decimal_string(),
+                            },
+                            "allOf": [{
+                                "oneOf": [
+                                    {"not": {"required": ["execute_price"]}},
+                                    {
+                                        "required": ["execute_price"],
+                                        "properties": {"execute_price": _zero_decimal_string()},
+                                    },
+                                ]
+                            }],
+                        },
                     ]},
                 ],
             },
@@ -1867,14 +1900,14 @@ def build_default_registry(
                 name="trade_preview_leverage",
                 module="trade",
                 permission="TRADE",
-                description="Precheck a futures leverage update and return a short-lived signed preview_id.",
+                description="Precheck a futures leverage update using current account state; credential refs require USER_DATA and TRADE.",
                 input_schema=trade_leverage_preview_schema,
             ),
             ToolDefinition(
                 name="trade_confirm_leverage",
                 module="trade",
                 permission="TRADE",
-                description="Recheck a complete leverage request, validate its preview_id, then execute it.",
+                description="Recheck and execute a bound leverage update; credential refs require USER_DATA and TRADE.",
                 input_schema=trade_leverage_confirm_schema,
             ),
             ToolDefinition(
@@ -1903,12 +1936,12 @@ def build_default_registry(
             ToolDefinition(name="trade_confirm_conditional_cancel", module="trade", permission="TRADE", description="Recheck and submit a bound conditional-order cancellation.", input_schema=trade_conditional_cancel_confirm_schema),
             ToolDefinition(name="trade_preview_tp_sl", module="trade", permission="TRADE", description="Precheck a standalone Futures TP/SL placement or modification.", input_schema=trade_tp_sl_preview_schema),
             ToolDefinition(name="trade_confirm_tp_sl", module="trade", permission="TRADE", description="Recheck and submit a bound standalone Futures TP/SL mutation.", input_schema=trade_tp_sl_confirm_schema),
-            ToolDefinition(name="trade_preview_close_positions", module="trade", permission="TRADE", description="Precheck an explicitly scoped Futures position close.", input_schema=trade_close_positions_preview_schema),
-            ToolDefinition(name="trade_confirm_close_positions", module="trade", permission="TRADE", description="Recheck and submit a bound Futures position close.", input_schema=trade_close_positions_confirm_schema),
-            ToolDefinition(name="trade_preview_position_margin", module="trade", permission="TRADE", description="Precheck an isolated-position margin adjustment.", input_schema=trade_position_margin_preview_schema),
-            ToolDefinition(name="trade_confirm_position_margin", module="trade", permission="TRADE", description="Recheck and submit a bound isolated-position margin adjustment.", input_schema=trade_position_margin_confirm_schema),
-            ToolDefinition(name="trade_preview_auto_append_margin", module="trade", permission="TRADE", description="Precheck an isolated-position auto-append margin update.", input_schema=trade_auto_append_margin_preview_schema),
-            ToolDefinition(name="trade_confirm_auto_append_margin", module="trade", permission="TRADE", description="Recheck and submit a bound auto-append margin update.", input_schema=trade_auto_append_margin_confirm_schema),
+            ToolDefinition(name="trade_preview_close_positions", module="trade", permission="TRADE", description="Precheck an explicitly scoped Futures position close; credential refs require USER_DATA and TRADE.", input_schema=trade_close_positions_preview_schema),
+            ToolDefinition(name="trade_confirm_close_positions", module="trade", permission="TRADE", description="Recheck and submit a bound Futures position close; credential refs require USER_DATA and TRADE.", input_schema=trade_close_positions_confirm_schema),
+            ToolDefinition(name="trade_preview_position_margin", module="trade", permission="TRADE", description="Precheck an isolated-position margin adjustment; credential refs require USER_DATA and TRADE.", input_schema=trade_position_margin_preview_schema),
+            ToolDefinition(name="trade_confirm_position_margin", module="trade", permission="TRADE", description="Recheck and submit a bound isolated-position margin adjustment; credential refs require USER_DATA and TRADE.", input_schema=trade_position_margin_confirm_schema),
+            ToolDefinition(name="trade_preview_auto_append_margin", module="trade", permission="TRADE", description="Precheck an isolated-position auto-append margin update; credential refs require USER_DATA and TRADE.", input_schema=trade_auto_append_margin_preview_schema),
+            ToolDefinition(name="trade_confirm_auto_append_margin", module="trade", permission="TRADE", description="Recheck and submit a bound auto-append margin update; credential refs require USER_DATA and TRADE.", input_schema=trade_auto_append_margin_confirm_schema),
         ]
     return ToolRegistry([tool for tool in tool_definitions if tool.module in active_modules])
 

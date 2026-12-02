@@ -15,6 +15,7 @@ _OUTCOME_CLASSES = frozenset({"not_sent", "definitive_rejection", "accepted", "u
 _ITEM_OUTCOME_CLASSES = frozenset({"not_sent", "definitive_rejection", "accepted", "unknown"})
 _MACHINE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _IDENTITY_PATTERN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
+_ORDER_ID_PATTERN = re.compile(r"^[0-9]+$")
 _SAFE_DETAIL_FIELDS = frozenset(
     {
         "upstream_code",
@@ -213,6 +214,16 @@ def safe_outcome_identity(value: Any) -> str | None:
         return None
     normalized = str(value).strip()
     return normalized if _IDENTITY_PATTERN.fullmatch(normalized) else None
+
+
+def _normalize_order_id(value: Any) -> str:
+    normalized = str(value or "").strip()
+    if not _ORDER_ID_PATTERN.fullmatch(normalized):
+        raise ValueError("order_id must be a numeric WEEX order ID.")
+    order_id = int(normalized)
+    if not 0 < order_id <= 9223372036854775807:
+        raise ValueError("order_id is outside the WEEX positive Long range.")
+    return str(order_id)
 
 
 class TradeGuardAdapter(Protocol):

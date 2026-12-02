@@ -64,6 +64,7 @@ from .tools.partner import (
     verify_referrals,
 )
 from .tools.trade import (
+    confirm_action_for_tool,
     confirm_cancel_order,
     confirm_leverage,
     confirm_margin_mode,
@@ -489,6 +490,16 @@ class McpService:
             "permission": tool.permission,
             "success": bool(result.get("ok")),
         }
+        if tool.module == "trade" and confirm_action_for_tool(tool.name) is not None:
+            outcome = result.get("outcome")
+            event["success"] = False
+            if isinstance(outcome, dict):
+                outcome_class = outcome.get("class")
+                write_attempted = outcome.get("write_attempted")
+                if outcome_class in ("accepted", "definitive_rejection", "not_sent", "partial", "unknown") and isinstance(write_attempted, bool):
+                    event["outcome_class"] = outcome_class
+                    event["write_attempted"] = write_attempted
+                    event["success"] = bool(result.get("ok")) and outcome_class == "accepted"
         if context is not None:
             event.update(context.audit_dict())
         if not result.get("ok") and isinstance(result.get("error"), dict):

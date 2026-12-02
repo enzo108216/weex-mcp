@@ -131,6 +131,13 @@ def _validate_value(*, key: str, value: Any, property_schema: dict[str, Any]) ->
                 raise SchemaValidationError("Tool argument must be a decimal string.", {"field": key}) from None
             if not parsed_decimal.is_finite() or parsed_decimal < 0:
                 raise SchemaValidationError("Tool argument must be a non-negative decimal string.", {"field": key})
+        if property_schema.get("x-weex-decimalZero"):
+            try:
+                parsed_decimal = Decimal(value.strip())
+            except (InvalidOperation, ValueError):
+                raise SchemaValidationError("Tool argument must be a decimal zero string.", {"field": key}) from None
+            if not parsed_decimal.is_finite() or parsed_decimal != 0:
+                raise SchemaValidationError("Tool argument must equal decimal zero.", {"field": key})
 
     enum = property_schema.get("enum")
     if enum is not None and value not in enum:

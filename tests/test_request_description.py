@@ -119,24 +119,61 @@ class RequestDescriptionTests(unittest.TestCase):
                         arguments=arguments,
                     )
 
-    def test_description_rejects_simple_leverage_that_requires_live_state(self):
+    def test_transfer_description_matches_whole_second_downstream_boundary(self):
         from weex_mcp.local import describe_request
         from weex_mcp.request_description import RequestDescriptionError
 
-        with self.assertRaises(RequestDescriptionError) as exc_info:
+        description = describe_request(
+            settings=self.settings(),
+            name="account_get_transfer_records",
+            arguments={
+                "market": "spot",
+                "trading_mode": "live",
+                "after": "2000",
+                "before": "3000",
+            },
+        )
+
+        self.assertEqual(description["query"], {"after": 3, "before": 2})
+        self.assertEqual(
+            description["url"],
+            "https://local-spot.weex.tech/api/v3/account/transferRecords?after=3&before=2",
+        )
+        with self.assertRaisesRegex(RequestDescriptionError, "whole-second"):
             describe_request(
                 settings=self.settings(),
-                name="trade_preview_leverage",
-                arguments={
-                    "market": "futures",
-                    "trading_mode": "live",
-                    "symbol": "BTCUSDT",
-                    "margin_mode": "cross",
-                    "leverage": "5",
-                },
+                name="account_get_transfer_records",
+                arguments={"market": "spot", "trading_mode": "live", "after": "1501", "before": "3999"},
             )
 
-        self.assertEqual(exc_info.exception.code, "description_requires_live_state")
+    def test_description_rejects_all_leverage_requests_that_require_live_state(self):
+        from weex_mcp.local import describe_request
+        from weex_mcp.request_description import RequestDescriptionError
+
+        for arguments in (
+            {
+                "market": "futures",
+                "trading_mode": "live",
+                "symbol": "BTCUSDT",
+                "margin_mode": "cross",
+                "leverage": "5",
+            },
+            {
+                "market": "futures",
+                "trading_mode": "live",
+                "symbol": "BTCUSDT",
+                "cross_leverage": "5",
+            },
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(RequestDescriptionError) as exc_info:
+                    describe_request(
+                        settings=self.settings(),
+                        name="trade_preview_leverage",
+                        arguments=arguments,
+                    )
+
+                self.assertEqual(exc_info.exception.code, "description_requires_live_state")
 
     def test_all_local_read_and_trade_preview_routes_are_describable(self):
         from weex_mcp.local import describe_request
@@ -170,7 +207,6 @@ class RequestDescriptionTests(unittest.TestCase):
         trade_cases = {
             "trade_preview_order": ({"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "1", "client_order_id": "order-1"}, "/api/v3/order"),
             "trade_preview_cancel_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/order"),
-            "trade_preview_leverage": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "cross_leverage": "5"}, "/capi/v3/account/leverage"),
             "trade_preview_margin_mode": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "margin_mode": "cross"}, "/capi/v3/account/marginType"),
             "trade_preview_batch_order": ({"market": "futures", "trading_mode": "live", "orders": [{"symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG", "order_type": "MARKET", "quantity": "1", "client_order_id": "batch-1"}]}, "/capi/v3/batchOrders"),
             "trade_preview_batch_cancel": ({"market": "spot", "trading_mode": "live", "order_ids": ["1"]}, "/api/v3/order/batch"),
@@ -184,7 +220,7 @@ class RequestDescriptionTests(unittest.TestCase):
         }
 
         self.assertEqual(len(read_cases), 24)
-        self.assertEqual(len(trade_cases), 13)
+        self.assertEqual(len(trade_cases), 12)
         for name, (arguments, path) in {**read_cases, **trade_cases}.items():
             with self.subTest(name=name):
                 description = describe_request(

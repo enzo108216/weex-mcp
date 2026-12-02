@@ -1138,7 +1138,27 @@ class ToolSchemaTests(unittest.TestCase):
         self.assertNotIn("module", tools["trade_preview_order"]["annotations"])
         self.assertIn("_meta", tools["trade_preview_order"])
 
-    def test_leverage_schema_supports_simple_and_explicit_atomic_modes(self):
+    def test_published_leverage_schema_rejects_nonpositive_strings_in_standard_validators(self):
+        from jsonschema import Draft202012Validator
+
+        from weex_mcp.tool_registry import build_default_registry
+
+        registry = build_default_registry()
+        base = {
+            "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "margin_mode": "cross",
+            "credential": {"type": "credential_ref", "key_id": "fixture", "ref": "fixture"},
+        }
+        for name in ("trade_preview_leverage", "trade_confirm_leverage"):
+            tool = registry.get_tool(name)
+            validator = Draft202012Validator(tool.input_schema)
+            common = base if name == "trade_preview_leverage" else {**base, "preview_id": "signed", "confirmation": {"accepted": True}}
+            for field in ("leverage", "cross_leverage", "isolated_long_leverage", "isolated_short_leverage"):
+                with self.subTest(tool=name, field=field):
+                    self.assertTrue(validator.is_valid({**common, field: " +2.0e0 "}))
+                    for value in ("0", " -0.0e23 ", ".0e1", "-1"):
+                        self.assertFalse(validator.is_valid({**common, field: value}), value)
+
+    def test_leverage_schema_supports_simple_and_explicit_current_modes(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
         from weex_mcp.tool_registry import build_default_registry
 
@@ -1220,11 +1240,11 @@ class ToolSchemaTests(unittest.TestCase):
         self.assertNotIn("symbol", schema["properties"])
         self.assertIn(
             {"required": ["order_id"]},
-            schema["anyOf"],
+            schema["oneOf"],
         )
         self.assertIn(
             {"required": ["client_order_id"]},
-            schema["anyOf"],
+            schema["oneOf"],
         )
         credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
         validate_tool_arguments(
@@ -1241,6 +1261,101 @@ class ToolSchemaTests(unittest.TestCase):
                 {"market": "spot", "trading_mode": "live", "client_order_id": "x" * 37, "credential": credential},
                 schema,
             )
+        with self.assertRaises(SchemaValidationError):
+            validate_tool_arguments(
+                {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "order_id": "1001",
+                    "client_order_id": "client-1",
+                    "credential": credential,
+                },
+                schema,
+            )
+
+    def test_full_position_tp_sl_schema_rejects_positive_execute_price(self):
+        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
+        schema = tools["trade_preview_tp_sl"]["inputSchema"]
+        base = {
+            "market": "futures",
+            "trading_mode": "live",
+            "operation": "place",
+            "symbol": "BTCUSDT",
+            "client_algo_id": "tp-full-1",
+            "plan_type": "TAKE_PROFIT",
+            "trigger_price": "100",
+            "position_side": "LONG",
+            "acknowledge_full_position": True,
+            "credential": {"type": "credential_ref", "key_id": "key", "ref": "ref"},
+        }
+
+        validate_tool_arguments(base, schema)
+        for zero in ("0", "0.0", "+0", "0e0"):
+            with self.subTest(zero=zero):
+                validate_tool_arguments(
+                    base | {"quantity": zero, "execute_price": zero},
+                    schema,
+                )
+        with self.assertRaises(SchemaValidationError):
+            validate_tool_arguments(
+                base | {"quantity": "0.0", "execute_price": "99"},
+                schema,
+            )
+
+    def test_conditional_working_type_schema_requires_its_matching_tp_sl_price(self):
+        from jsonschema import Draft202012Validator
+
+        from weex_mcp.tool_registry import build_default_registry
+
+        registry = build_default_registry()
+        base = {
+            "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
+            "position_side": "LONG", "conditional_type": "STOP_MARKET", "quantity": "0.001",
+            "trigger_price": "48000", "client_algo_id": "algo-1",
+            "credential": {"type": "credential_ref", "key_id": "key", "ref": "ref"},
+        }
+        for name in ("trade_preview_conditional_order", "trade_confirm_conditional_order"):
+            validator = Draft202012Validator(registry.get_tool(name).input_schema)
+            arguments = base if name.startswith("trade_preview_") else base | {
+                "preview_id": "signed", "confirmation": {"accepted": True},
+            }
+            for working, paired, other in (
+                ("tp_working_type", "preset_take_profit_price", "preset_stop_loss_price"),
+                ("sl_working_type", "preset_stop_loss_price", "preset_take_profit_price"),
+            ):
+                with self.subTest(name=name, working=working):
+                    self.assertFalse(validator.is_valid(arguments | {working: "MARK_PRICE", other: "49000"}))
+                    self.assertTrue(validator.is_valid(arguments | {paired: "49000"}))
+                    self.assertTrue(validator.is_valid(arguments | {working: "MARK_PRICE", paired: "49000"}))
+
+    def test_public_tp_sl_schema_matches_full_position_quantity_and_execution(self):
+        from jsonschema import Draft202012Validator
+
+        from weex_mcp.tool_registry import build_default_registry
+
+        registry = build_default_registry()
+        base = {
+            "market": "futures", "trading_mode": "live", "operation": "place", "symbol": "BTCUSDT",
+            "client_algo_id": "tp-full-1", "plan_type": "TAKE_PROFIT", "trigger_price": "100", "position_side": "LONG",
+            "credential": {"type": "credential_ref", "key_id": "key", "ref": "ref"},
+        }
+        for tool in ("trade_preview_tp_sl", "trade_confirm_tp_sl"):
+            with self.subTest(tool=tool):
+                validator = Draft202012Validator(registry.get_tool(tool).input_schema)
+                common = base if tool == "trade_preview_tp_sl" else base | {
+                    "preview_id": "signed", "confirmation": {"accepted": True},
+                }
+                full = common | {"acknowledge_full_position": True}
+                self.assertTrue(validator.is_valid(full))
+                for zero in ("0", "-0.000e3", "+.00", " 0.0E-2 "):
+                    self.assertTrue(validator.is_valid(full | {"quantity": zero, "execute_price": zero}), zero)
+                    self.assertFalse(validator.is_valid(common | {"quantity": zero}), zero)
+                for fields in ({"execute_price": "99"}, {"quantity": "0", "execute_price": ".2"}, {"quantity": "1"}):
+                    self.assertFalse(validator.is_valid(full | fields), fields)
+                self.assertTrue(validator.is_valid(common | {"quantity": "1e-2", "execute_price": "99"}))
 
     def test_private_tool_schemas_reject_runtime_unsupported_market_mode_combinations(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments

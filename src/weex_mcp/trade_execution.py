@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -14,6 +15,10 @@ class TradeExecution:
     summary: dict[str, Any]
     risk: dict[str, Any]
     risk_signature: str
+    # Host-only deadline check. Never part of the signed or public payload.
+    _write_deadline_error: Callable[[], tuple[str, str] | None] | None = field(
+        default=None, kw_only=True, repr=False, compare=False,
+    )
 
 
 def canonical_payload_bytes(payload: dict[str, Any]) -> bytes:

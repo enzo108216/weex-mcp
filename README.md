@@ -394,10 +394,12 @@ MCP request or response bodies.
 Trade operations use a stateless preview-and-confirm sequence:
 
 1. A preview request validates required fields, market rules, and action-specific
-   parameters without private network access. It then authenticates the
-   request-scoped key through a signed, read-only WEEX request and requires
-   `canTrade=true`. Spot uses `GET /api/v3/account`; futures live and demo use
-   `GET /capi/v3/account/accountConfig`.
+   parameters without submitting a private write. A trusted credential resolver
+   must attest `TRADE` for credential references. Plaintext credentials cannot
+   prove their upstream API-key permissions without writing, so the preview risk
+   explicitly records `upstream_trade_permission=unverified_until_confirm`.
+   Actions that depend on private account state, including leverage and position
+   mutations, still perform their documented USER_DATA reads before preview.
 2. The response returns a short-lived, HMAC-signed `preview_id`, an
    execution summary, and risk information.
 3. A confirmation request resubmits the complete action parameters, the same
@@ -405,22 +407,41 @@ Trade operations use a stateless preview-and-confirm sequence:
    client migration, confirm tools also accept the deprecated `approval_token`
    alias when `preview_id` is not present.
 4. The service first validates the token signature and expiry, then resolves
-   the credential again, repeats all pre-execution validation (including the
-   read-only `canTrade` probe), compares the token binding, and only then
-   invokes the write adapter.
+   the credential again, repeats all pre-execution validation, compares the
+   token binding, and only then invokes the write adapter. The selected WEEX
+   write endpoint is the authority for the plaintext key's actual Spot or
+   Futures trading permission.
 
 The optional `credential.permissions` request field can only narrow a call; it
-does not prove what WEEX granted to the API key. A failed authentication,
-`canTrade=false`, or malformed permission response never produces a preview
-ID. Preview itself sends no private write request.
+does not prove what WEEX granted to the API key. Omitting it for plaintext does
+not make the preview claim that permission was verified; an explicit list that
+omits `TRADE` still fails locally. Preview itself sends no private write request.
 
 Explicit confirmation uses the language-independent object
 `{"accepted": true}`. Confirmation is still bound to the signed preview and
 does not replace the requirement to display the preview to the user.
 
-Preview IDs can be replayed until expiry. Order operations therefore
-require a stable `client_order_id` for exchange-side correlation and recovery.
-The package does not claim exactly-once execution semantics.
+Preview IDs can be replayed until expiry. Ordinary and batch order placement
+require a stable `client_order_id` for exchange-side correlation and recovery;
+Futures conditional-order and TP/SL placement use `client_algo_id`. Preserve
+the original identifiers when querying an order after an uncertain result.
+Leverage, margin, and position mutations require read-back of the affected
+configuration or position. The package does not claim exactly-once execution
+semantics.
+
+Trade confirmation tool results include an `outcome` object; protocol and HTTP
+transport errors may omit it. `outcome.class` is
+`not_sent` when no write was attempted, `definitive_rejection` when the write
+was rejected, `accepted` when the upstream acknowledged it, `unknown` when its
+result cannot be established, or `partial` for a batch containing both accepted
+and rejected items. `outcome.write_attempted` records whether a write was
+attempted; `accepted` alone does not establish a fill or final cancellation.
+
+When present, `operation_reference` and `reconcile_identity` identify the
+order or position to check through the corresponding read-only tool. Inspect
+each `outcome.items` entry for batch results; an aggregate status does not
+establish every item's final state. Reconcile `unknown` results before
+considering another write.
 
 MCP tool arguments use stable snake_case names for callers, while the REST
 adapters translate them to WEEX's official request fields before signing. For
@@ -430,6 +451,51 @@ example, `client_order_id` maps to `newClientOrderId`, `position_side` maps to
 `scope`, `acknowledge_all_symbols`, `acknowledge_all_positions`, and
 `acknowledge_full_position` are MCP-only guard fields; they are never forwarded
 to WEEX.
+
+Leverage preview always reads the current symbol configuration. Its
+`margin_mode` argument is an expected-current-mode guard, not an instruction to
+change mode. A mismatch fails before the leverage write; callers must complete
+and confirm `trade_*_margin_mode` first, then request a new leverage preview.
+Both simple and explicit leverage requests preserve inactive leverage fields
+from the current configuration.
+
+Margin mode changes that explicitly set `separated_type` also require a
+readable symbol configuration. The adapter verifies that access before the
+write and checks the resulting configuration after it. A margin-mode change
+without `separated_type` keeps its existing permissions.
+
+When modifying a Futures TP/SL order, omitted execution price and trigger
+source mean market execution and contract price. The preview includes both
+effective values. Supply the original values explicitly if they should stay
+unchanged. An attached TP/SL source requires its corresponding trigger price.
+
+Market adapters preserve WEEX's documented zero placeholders. Collection
+endpoints represent valid no-data results as `[]`; Futures scalar price and
+open-interest no-data results use `null`. Negative, non-finite, duplicate, mismatched, or
+unrequested market identities remain invalid responses.
+
+Normalized Futures account data uses strings for Long identifiers: position
+and opening order IDs, order and conditional order IDs, trade IDs, income bill
+IDs, and the bill cursor ID. Spot Account order and trade IDs also use strings.
+Pass these strings back unchanged. Diagnostic
+`raw` retains upstream types and may lose precision in JavaScript clients.
+
+Futures order history returns `pagination.status: "unverified"` in both live
+and demo modes. The adapter still forwards the requested page, but the pinned
+upstream may ignore it for ordinary accounts. Do not infer completeness from
+successful responses or repeated pages.
+
+`account_get_transfer_records` accepts inclusive Unix millisecond bounds:
+`after` is the lower bound and `before` is the upper bound. Each supplied bound
+must be a multiple of 1000. The adapter converts them to seconds and sends the
+lower bound as downstream `before` and the upper bound as downstream `after`.
+Sub-second bounds, a range that reverses the downstream default seven-day
+window, and a range reaching the downstream maximum span fail locally.
+`limit` is capped at 500 and `from_type` uses the documented Spot account-type enum.
+
+`partner_query_sub_channel_transactions` uses calendar dates in `YYYY-MM-DD`
+format. Its start date must be earlier than its end date and within the
+downstream 90-day lookback window.
 
 ## Project layout
 

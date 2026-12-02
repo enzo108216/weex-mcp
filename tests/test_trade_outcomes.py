@@ -32,9 +32,6 @@ class OutcomeAdapter:
         )
         return replace(resolved, permissions=frozenset(["TRADE"]))
 
-    def validate_trade_access(self, *, arguments, credential, context):
-        return credential
-
     def preview_order(self, *, arguments, credential, credential_argument, context):
         return {
             "risk_signature": "order-risk",
@@ -243,6 +240,44 @@ class TradeOutcomeWireTests(unittest.TestCase):
         )
         self._assert_outcome(rejected, outcome_class="definitive_rejection", attempted=True, action="batch_order")
 
+    def test_trade_confirmation_audit_uses_typed_outcome_without_raw_evidence(self):
+        from weex_mcp.audit import MemoryAuditSink
+        from weex_mcp.service import build_default_service
+
+        sink = MemoryAuditSink()
+        adapter = OutcomeAdapter()
+        service = build_default_service(trade_enabled=True, trade_adapter=adapter, audit_sink=sink)
+        accepted = {"ok": True, "order_id": "order-1", "client_order_id": "batch-a"}
+        rejected = {"ok": False, "client_order_id": "batch-b", "error": {"code": "REJECTED"}}
+        arguments = self._batch()
+        for outcome, items in (
+            ("accepted", [accepted, accepted | {"order_id": "order-2", "client_order_id": "batch-b"}]),
+            ("partial", [accepted, rejected]),
+            ("definitive_rejection", [rejected | {"client_order_id": "batch-a"}, rejected]),
+            ("unknown", None),
+            ("not_sent", None),
+        ):
+            with self.subTest(outcome=outcome):
+                adapter.confirm_result = {"success": True, "raw": {"original": "RAW_AUDIT_MARKER"}}
+                if items is not None:
+                    adapter.confirm_result["items"] = items
+                preview = self._call(service, "trade_preview_batch_order", arguments)
+                self.assertTrue(preview["ok"])
+                self.assertTrue(sink.events[-1]["success"])
+                self.assertNotIn("outcome_class", sink.events[-1])
+                result = self._call(service, "trade_confirm_batch_order", arguments | {
+                    "preview_id": "invalid-token" if outcome == "not_sent" else preview["preview_id"],
+                    "confirmation": {"accepted": True},
+                })
+                attempted = outcome != "not_sent"
+                self._assert_outcome(result, outcome_class=outcome, attempted=attempted, action="batch_order")
+                audit = sink.events[-1]
+                self.assertIs(audit["success"], outcome == "accepted")
+                self.assertEqual(audit.get("outcome_class"), outcome)
+                self.assertIs(audit.get("write_attempted"), attempted)
+                self.assertNotIn("RAW_AUDIT_MARKER", json.dumps(audit))
+                self.assertNotIn("batch-a", json.dumps(audit))
+
     def test_valid_batch_early_and_global_failures_include_per_leg_outcomes(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError
         from weex_mcp.secret_provider import SecretProviderError
@@ -341,6 +376,22 @@ class TradeOutcomeWireTests(unittest.TestCase):
 
                 self._assert_outcome(result, outcome_class="not_sent", attempted=False, action="batch_order")
                 self.assertNotIn("items", result["outcome"])
+
+    def test_batch_cancel_not_sent_outcomes_use_unique_numeric_order_identities(self):
+        from weex_mcp.service import build_default_service
+
+        service = build_default_service(trade_enabled=False, trade_adapter=OutcomeAdapter())
+        arguments = {
+            "market": "futures", "trading_mode": "live", "credential": self._credential(),
+            "preview_id": "not-checked-while-disabled", "confirmation": {"accepted": True},
+        }
+        duplicate = self._call(service, "trade_confirm_batch_cancel", arguments | {"order_ids": ["1", "001"]})
+        self._assert_outcome(duplicate, outcome_class="not_sent", attempted=False, action="batch_cancel")
+        self.assertNotIn("items", duplicate["outcome"])
+
+        distinct = self._call(service, "trade_confirm_batch_cancel", arguments | {"order_ids": ["001", "002"]})
+        self._assert_outcome(distinct, outcome_class="not_sent", attempted=False, action="batch_cancel")
+        self.assertEqual([item["operation_reference"] for item in distinct["outcome"]["items"]], ["1", "2"])
 
     def test_batch_post_dispatch_requires_complete_items_for_releasable_aggregate(self):
         from weex_mcp.service import build_default_service
@@ -765,6 +816,8 @@ class TradeRestOutcomeTests(unittest.TestCase):
                     "symbol": "BTCUSDT",
                     "marginType": "CROSSED",
                     "crossLeverage": "5",
+                    "isolatedLongLeverage": "1",
+                    "isolatedShortLeverage": "1",
                     "success": True,
                 }
             ).encode()
@@ -785,6 +838,8 @@ class TradeRestOutcomeTests(unittest.TestCase):
                         "symbol": "BTCUSDT",
                         "marginType": "CROSSED",
                         "crossLeverage": "5",
+                        "isolatedLongLeverage": "1",
+                        "isolatedShortLeverage": "1",
                     },
                 },
                 risk={"status": "review_required"},

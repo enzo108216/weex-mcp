@@ -86,7 +86,7 @@ class StatelessTradeAdapter:
             result = self._preview(
                 "update_leverage", arguments, binding_name="request_body", binding=body
             )
-            result["summary"]["leverage_mode"] = "explicit_atomic"
+            result["summary"]["leverage_mode"] = "explicit_current_mode"
             return result
         body = {
             "symbol": arguments["symbol"],
@@ -493,7 +493,7 @@ class StatelessTradeTests(unittest.TestCase):
                 self.assertEqual(adapter.preview_actions, [action, action])
                 self.assertEqual(adapter.execute_actions, [action])
 
-    def test_explicit_atomic_leverage_preview_token_binds_every_field(self):
+    def test_explicit_current_mode_leverage_preview_token_binds_every_field(self):
         from weex_mcp.service import build_default_service
 
         adapter = StatelessTradeAdapter()
@@ -563,6 +563,78 @@ class StatelessTradeTests(unittest.TestCase):
         self.assertEqual(missing_confirm["outcome"]["class"], "not_sent")
         self.assertFalse(missing_confirm["outcome"]["write_attempted"])
         self.assertEqual(adapter.execute_calls, 0)
+
+    def test_state_dependent_trade_ref_requires_user_data_before_preview(self):
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.service import build_default_service
+
+        class TradeOnlyRefAdapter(StatelessTradeAdapter):
+            def resolve_credential(self, *, credential_argument, context):
+                return ResolvedWeexCredential(
+                    key_id="trade-only",
+                    api_key="AK",
+                    api_secret="SK",
+                    api_passphrase="PP",
+                    permissions=frozenset({"TRADE"}),
+                    fingerprint="fp-trade-only",
+                )
+
+        adapter = TradeOnlyRefAdapter()
+        result = self._call(
+            build_default_service(trade_enabled=True, trade_adapter=adapter),
+            "trade_preview_leverage",
+            {
+                "market": "futures",
+                "trading_mode": "live",
+                "symbol": "BTCUSDT",
+                "margin_mode": "cross",
+                "leverage": "5",
+                "credential": {
+                    "type": "credential_ref",
+                    "key_id": "trade-only",
+                    "ref": "trade-only-ref",
+                },
+            },
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "permission_denied")
+        self.assertEqual(adapter.preview_calls, 0)
+
+        class ReadTradeRefAdapter(TradeOnlyRefAdapter):
+            def resolve_credential(self, *, credential_argument, context):
+                resolved = super().resolve_credential(
+                    credential_argument=credential_argument,
+                    context=context,
+                )
+                return ResolvedWeexCredential(
+                    key_id=resolved.key_id,
+                    api_key=resolved.api_key,
+                    api_secret=resolved.api_secret,
+                    api_passphrase=resolved.api_passphrase,
+                    permissions=frozenset({"USER_DATA", "TRADE"}),
+                    fingerprint=resolved.fingerprint,
+                )
+
+        allowed = ReadTradeRefAdapter()
+        accepted = self._call(
+            build_default_service(trade_enabled=True, trade_adapter=allowed),
+            "trade_preview_leverage",
+            {
+                "market": "futures",
+                "trading_mode": "live",
+                "symbol": "BTCUSDT",
+                "margin_mode": "cross",
+                "leverage": "5",
+                "credential": {
+                    "type": "credential_ref",
+                    "key_id": "read-trade",
+                    "ref": "read-trade-ref",
+                },
+            },
+        )
+        self.assertTrue(accepted["ok"])
+        self.assertEqual(allowed.preview_calls, 1)
 
     def test_leverage_mixed_modes_reach_adapter_validation_without_mutation(self):
         from weex_mcp.service import build_default_service
