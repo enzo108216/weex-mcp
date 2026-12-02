@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .adapters.account import AccountAdapter, _normalize_demo_symbol_for_display
-from .adapters.market import FUTURES_DEMO_BASE_URL
+from .adapters.market import FUTURES_STANDARD_DEMO_ORIGINS
 from .invocation_context import AuthenticatedInvocationContext
 from .tools.account import (
     get_conditional_orders,
@@ -766,7 +766,7 @@ def _manual_template(
 def _uses_legacy_demo_route(prepared: PreparedMutation, account_adapter: AccountAdapter) -> bool:
     return (
         prepared.trading_mode == "demo"
-        and getattr(account_adapter, "futures_base_url", None) != FUTURES_DEMO_BASE_URL
+        and getattr(account_adapter, "futures_base_url", None) not in FUTURES_STANDARD_DEMO_ORIGINS
     )
 
 

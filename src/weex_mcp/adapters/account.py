@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..invocation_context import AuthenticatedInvocationContext
 from ..secret_provider import SecretProvider, resolve_bound_credential
-from .market import FUTURES_DEMO_BASE_URL
+from .market import FUTURES_STANDARD_DEMO_ORIGINS
 from .rest_errors import (
     WeexHttpResponse,
     WeexRestBusinessError,
@@ -228,7 +228,7 @@ class WeexAccountRestAdapter:
 
     @property
     def _uses_official_demo_origin(self) -> bool:
-        return self.futures_base_url == FUTURES_DEMO_BASE_URL
+        return self.futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS
 
     def get_balance(
         self,

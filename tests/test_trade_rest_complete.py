@@ -1252,3 +1252,30 @@ class TradeRestCompleteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class StageStandardDemoOriginTests(unittest.TestCase):
+    def test_stage_sim_is_standard_demo_but_other_routes_do_not_change(self):
+        from weex_mcp.adapters.trade_rest import build_trade_request_binding
+
+        args = {
+            "market": "futures", "trading_mode": "demo", "symbol": "BTCUSDT",
+            "side": "BUY", "position_side": "LONG", "order_type": "LIMIT",
+            "quantity": "0.001", "price": "57023.11", "time_in_force": "FOK",
+            "client_order_id": "stage-demo-binding-test",
+        }
+        for origin, path, symbol in [
+            ("https://stg-api-sim.weex.tech", "/capi/v3/order", "BTCUSDT"),
+            ("https://api-sim.weex.com", "/capi/v3/order", "BTCUSDT"),
+            ("https://stg-api-contract.weex.tech", "/capi/v3/sim/order", "BTCSUSDT"),
+        ]:
+            with self.subTest(origin=origin):
+                found = build_trade_request_binding("order", args, futures_base_url=origin)
+                self.assertEqual(found["path"], path)
+                self.assertEqual(found["body"]["symbol"], symbol)
+        with self.assertRaises(ValueError):
+            build_trade_request_binding(
+                "order", {**args, "trading_mode": "live"},
+                futures_base_url="https://stg-api-sim.weex.tech",
+            )

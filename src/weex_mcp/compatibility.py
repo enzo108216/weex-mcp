@@ -13,7 +13,7 @@ _BROKER_TOOL_ARGUMENTS: dict[str, tuple[str, ...]] = {
 }
 _BROKER_OPTIONAL_ARGUMENTS = {"broker_oauth_generate_authorization_url": ("oauth_security",)}
 _BOUNDARY_CANDIDATE_VERSIONS = {
-    "package": "0.3.15",
+    "package": "0.3.17",
     "tool_contract": "2",
     "manifest": "2",
     "output": "1",
@@ -33,7 +33,7 @@ _SOURCE_CATALOG_DIGESTS = {
 BOUNDARY_CONTRACT_CANDIDATE = {
     "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
     "schema_version": 2,
-    "boundary_contract_digest": "sha256:4c84e71807ca11f2b2d899be57d4ace8b49bf6ae9f6634f17bd9b23c21b06c32",
+    "boundary_contract_digest": "sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8",
     "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
     "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
     "inventory_digest": "sha256:95737d9647cdecd8eae2d67a9fbb823cc9b56753522459fa55603cfea73fddc1",

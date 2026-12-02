@@ -6,7 +6,7 @@ WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
 public market data and Host-composed private account, Partner, and trading
 operations.
 
-Version `0.3.15` is an unpublished candidate. The same wheel supports
+Version `0.3.17` is an unpublished candidate. The same wheel supports
 Trader's Local User runtime and the Broker OAuth service. T18 and production
 use are not authorized.
 
@@ -48,7 +48,7 @@ use are not authorized.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:4c84e71807ca11f2b2d899be57d4ace8b49bf6ae9f6634f17bd9b23c21b06c32`.
+`sha256:f257b07c480e0306ae6038edd10f59cd9198d36dc691f0e8b70b4d525db24cc8`.
 That proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
@@ -74,13 +74,13 @@ python3 skills/weex-trader-skill/scripts/verify_mcp_boundary_pair.py --mcp-root 
 Install the verified local wheel from the directory that contains it:
 
 ```bash
-python -m pip install './weex_mcp-0.3.15-py3-none-any.whl'
+python -m pip install './weex_mcp-0.3.17-py3-none-any.whl'
 ```
 
 For HTTP serving, install the same wheel with the `server` extra instead:
 
 ```bash
-python -m pip install './weex_mcp-0.3.15-py3-none-any.whl[server]'
+python -m pip install './weex_mcp-0.3.17-py3-none-any.whl[server]'
 ```
 
 For published versions, use `python -m pip install weex-mcp`, or

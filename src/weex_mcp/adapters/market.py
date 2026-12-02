@@ -21,6 +21,7 @@ from .rest_errors import (
 SPOT_BASE_URL = "https://api-spot.weex.com"
 FUTURES_BASE_URL = "https://api-contract.weex.com"
 FUTURES_DEMO_BASE_URL = "https://api-sim.weex.com"
+FUTURES_STANDARD_DEMO_ORIGINS = frozenset({FUTURES_DEMO_BASE_URL, "https://stg-api-sim.weex.tech"})
 SPOT_SYMBOL_PRICE_PATH = "/api/v3/market/ticker/price"
 FUTURES_SYMBOL_PRICE_PATH = "/capi/v3/market/symbolPrice"
 SPOT_DEPTH_PATH = "/api/v3/market/depth"

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from . import __version__
-from .adapters.market import FUTURES_BASE_URL, FUTURES_DEMO_BASE_URL, SPOT_BASE_URL
+from .adapters.market import FUTURES_BASE_URL, FUTURES_STANDARD_DEMO_ORIGINS, SPOT_BASE_URL
 
 
 class SettingsError(ValueError):
@@ -78,8 +78,8 @@ class Settings:
             raise SettingsError("The futures simulation origin cannot be used as WEEX_SPOT_BASE_URL.")
         object.__setattr__(self, "spot_base_url", spot_origin)
         futures_origin = _normalize_https_origin(self.futures_base_url, "WEEX_FUTURES_BASE_URL")
-        if _uses_futures_demo_host(futures_origin) and futures_origin != FUTURES_DEMO_BASE_URL:
-            raise SettingsError(f"Use the canonical futures simulation origin {FUTURES_DEMO_BASE_URL}.")
+        if _uses_futures_demo_host(futures_origin) and futures_origin not in FUTURES_STANDARD_DEMO_ORIGINS:
+            raise SettingsError("Use a canonical futures simulation origin.")
         object.__setattr__(self, "futures_base_url", futures_origin)
         if not isinstance(self.audit_log_file, str):
             raise SettingsError("audit_log_file must be a string.")
@@ -255,7 +255,7 @@ def _uses_futures_demo_host(origin: str) -> bool:
         canonical = hostname.encode("idna").decode("ascii").rstrip(".")
     except UnicodeError:
         return False
-    return canonical == urlsplit(FUTURES_DEMO_BASE_URL).hostname
+    return canonical in {urlsplit(value).hostname for value in FUTURES_STANDARD_DEMO_ORIGINS}
 
 
 def _normalize_https_origin(value: str, name: str) -> str:

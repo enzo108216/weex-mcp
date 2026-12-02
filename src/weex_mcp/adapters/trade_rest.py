@@ -27,7 +27,7 @@ from ..trade_execution import (
     canonical_object_digest,
     canonical_payload_hash,
 )
-from .market import FUTURES_DEMO_BASE_URL, MarketPriceAdapter, WeexMarketRestAdapter
+from .market import FUTURES_STANDARD_DEMO_ORIGINS, MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
 from .trade_guard import TradeMutationError, _aggregate_item_class, mutation_outcome
 
@@ -987,7 +987,7 @@ class WeexTradeRestAdapter:
         """Authenticate the request key through a read-only endpoint before preview."""
 
         market, trading_mode = _normalize_market_mode(arguments)
-        if market == "futures" and self.futures_base_url == FUTURES_DEMO_BASE_URL and (
+        if market == "futures" and self.futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS and (
             trading_mode != "demo" or action != "order"
         ):
             raise ValueError("The official Futures simulation origin only supports demo single-order placement here.")
@@ -2373,7 +2373,7 @@ def build_trade_request_binding(
     """Build one credential-free Trade wire binding without live facts or I/O."""
 
     market, trading_mode = _normalize_market_mode(arguments)
-    if market == "futures" and futures_base_url == FUTURES_DEMO_BASE_URL and action != "order":
+    if market == "futures" and futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS and action != "order":
         raise ValueError("The official Futures simulation origin only supports demo single-order placement here.")
     query: dict[str, Any] = {}
     body: dict[str, Any] = {}
@@ -2734,7 +2734,7 @@ def _order_path(
 ) -> str:
     if market == "spot":
         return SPOT_ORDER_PATH
-    if futures_base_url == FUTURES_DEMO_BASE_URL:
+    if futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS:
         if trading_mode != "demo":
             raise ValueError("The official Futures simulation origin requires demo trading_mode.")
         return FUTURES_ORDER_PATH
