@@ -7,6 +7,8 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .adapters.trade_guard import _ProvenPrewriteRejection
+
 _CANONICAL_ARGUMENTS_DOMAIN = b"weex-mcp/canonical-arguments/v1\0"
 _RISK_FACTS_DOMAIN = b"weex-mcp/risk-facts/v1\0"
 _PREPARED_ARTIFACT_DOMAIN = b"weex-mcp/prepared-artifact/v1\0"
@@ -396,6 +398,7 @@ def execute_granted_mutation(
             now=now,
         )
 
+    rejection_proof: dict[str, str] | None = None
     try:
         outcome = write(final_prepared)
     except Exception as exc:
@@ -417,6 +420,20 @@ def execute_granted_mutation(
             bool(write_attempted),
             _grant_disposition(outcome_class),
         )
+        if (
+            type(exc) is _ProvenPrewriteRejection
+            and outcome_class == "definitive_rejection"
+            and write_attempted is True
+            and final_prepared.trading_mode == "live"
+            and tool_name in {
+                "trade_place_order", "trade_place_batch_orders", "trade_place_conditional_order", "trade_place_tp_sl",
+            }
+        ):
+            rejection_proof = {
+                "version": "1",
+                "kind": "upstream_prewrite_denial",
+                "upstream_code": exc.upstream_code,
+            }
     if not _valid_execution_outcome(outcome):
         outcome = _execution_outcome("unknown", True, "review_required")
     outcome_class = str(outcome["class"])
@@ -437,6 +454,7 @@ def execute_granted_mutation(
         terminal_state=terminal_state,
         outcome=outcome,
         now=now,
+        rejection_proof=rejection_proof,
     )
 
 
@@ -489,18 +507,25 @@ def _finalize_or_recover(
     terminal_state: str,
     outcome: dict[str, Any],
     now: Callable[[], int],
+    rejection_proof: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     outcome_digest = _plain_digest(outcome)
     try:
-        finalized = grant_consumer.finalize(
-            grant_id=active_grant.grant_id,
-            principal_id=principal_id,
-            account_binding_id=account_binding_id,
-            tool_name=tool_name,
-            claim_id=claim.claim_id,
-            terminal_state=terminal_state,
-            outcome_digest=outcome_digest,
-        )
+        settlement = {
+            "grant_id": active_grant.grant_id,
+            "principal_id": principal_id,
+            "account_binding_id": account_binding_id,
+            "tool_name": tool_name,
+            "claim_id": claim.claim_id,
+            "terminal_state": terminal_state,
+            "outcome_digest": outcome_digest,
+        }
+        if rejection_proof is not None and callable(
+            finalize_proven_rejection := getattr(grant_consumer, "finalize_proven_rejection", None)
+        ):
+            finalized = finalize_proven_rejection(**settlement, rejection_proof=rejection_proof)
+        else:
+            finalized = grant_consumer.finalize(**settlement)
         if finalized is not None:
             raise PreparedMutationError("grant consumer returned an invalid finalize result")
         return outcome

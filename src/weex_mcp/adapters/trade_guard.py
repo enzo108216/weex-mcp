@@ -110,6 +110,20 @@ class TradeMutationError(RuntimeError):
         )
 
 
+class _ProvenPrewriteRejection(TradeMutationError):
+    """Internal marker for a verified upstream denial before order handling."""
+
+    def __init__(self, *, upstream_code: str, details: dict[str, Any]) -> None:
+        super().__init__(
+            code="upstream_error",
+            message="WEEX explicitly rejected the mutation.",
+            outcome_class="definitive_rejection",
+            write_attempted=True,
+            details=details,
+        )
+        self.upstream_code = upstream_code
+
+
 def _safe_mutation_details(details: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(details, dict):
         return {}

@@ -29,7 +29,7 @@ from ..trade_execution import (
 )
 from .market import FUTURES_STANDARD_DEMO_ORIGINS, MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
-from .trade_guard import TradeMutationError, _aggregate_item_class, mutation_outcome
+from .trade_guard import TradeMutationError, _aggregate_item_class, _ProvenPrewriteRejection, mutation_outcome
 
 SPOT_BASE_URL = "https://api-spot.weex.com"
 FUTURES_BASE_URL = "https://api-contract.weex.com"
@@ -54,6 +54,20 @@ FUTURES_MODIFY_TP_SL_PATH = "/capi/v3/modifyTpSlOrder"
 FUTURES_CLOSE_POSITIONS_PATH = "/capi/v3/closePositions"
 FUTURES_POSITION_MARGIN_PATH = "/capi/v3/account/positionMargin"
 FUTURES_AUTO_APPEND_MARGIN_PATH = "/capi/v3/account/modifyAutoAppendMargin"
+_PREWRITE_DENIAL_PLACEMENTS = frozenset({
+    ("spot", "order", SPOT_ORDER_PATH),
+    ("spot", "batch_order", SPOT_BATCH_ORDER_PATH),
+    ("futures", "order", FUTURES_ORDER_PATH),
+    ("futures", "batch_order", FUTURES_BATCH_ORDER_PATH),
+    ("futures", "conditional_order", FUTURES_ALGO_ORDER_PATH),
+    ("futures", "tp_sl", FUTURES_PLACE_TP_SL_PATH),
+})
+# OpenAPI V3 CommonErrorCode: these statuses originate in checks before the
+# placement endpoint runs. Auth errors also mapped from gRPC are excluded.
+_PREWRITE_DENIAL_HTTP_STATUS = {
+    -1044: 401, -1046: 401, -1049: 401,
+    -1052: 403, -1056: 403, -1060: 403,
+}
 
 _EXPLICIT_LEVERAGE_FIELD_MAP = (
     ("cross_leverage", "crossLeverage"),
@@ -1041,8 +1055,9 @@ class WeexTradeRestAdapter:
         mutation_action: str | None = None,
         mutation_details: dict[str, Any] | None = None,
     ) -> Any:
+        base_url = self.spot_base_url if market == "spot" else self.futures_base_url
         prepared = _prepare_signed_request(
-            base_url=self.spot_base_url if market == "spot" else self.futures_base_url,
+            base_url=base_url,
             method=method,
             path=path,
             query=query,
@@ -1063,12 +1078,25 @@ class WeexTradeRestAdapter:
                     write_attempted=False,
                     details=mutation_details,
                 )
+        transport = self.transport
         try:
-            raw_bytes = self.transport(prepared, self.timeout_seconds)
+            raw_bytes = transport(prepared, self.timeout_seconds)
         except HTTPError as exc:
             if mutation_action is None:
                 raise
-            raise _mutation_http_error(exc, action=mutation_action, details=mutation_details) from exc
+            official_origin = SPOT_BASE_URL if market == "spot" else FUTURES_BASE_URL
+            raise _mutation_http_error(
+                exc,
+                action=mutation_action,
+                details=mutation_details,
+                verify_prewrite_denial=(
+                    transport is _default_transport
+                    and method == "POST"
+                    and (market, mutation_action, path) in _PREWRITE_DENIAL_PLACEMENTS
+                    and base_url in (official_origin, f"{official_origin}:443")
+                    and exc.geturl() == prepared["url"]
+                ),
+            ) from exc
         except TradeMutationError:
             raise
         except Exception as exc:
@@ -3792,13 +3820,24 @@ def _is_confirmed_batch_order_rejection(payload: Any) -> bool:
     ))
 
 
-def _mutation_http_error(exc: HTTPError, *, action: str, details: dict[str, Any] | None) -> TradeMutationError:
+def _mutation_http_error(
+    exc: HTTPError, *, action: str, details: dict[str, Any] | None, verify_prewrite_denial: bool = False,
+) -> TradeMutationError:
     error_body = exc.read()
     upstream_code = f"http_{exc.code}"
     explicit_rejection = False
+    duplicate_field = False
+    payload: Any = None
+
+    def decode_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate_field
+        result = dict(pairs)
+        duplicate_field |= len(result) != len(pairs)
+        return result
+
     if error_body:
         try:
-            payload = json.loads(error_body.decode("utf-8"))
+            payload = json.loads(error_body.decode("utf-8"), object_pairs_hook=decode_object)
         except (UnicodeDecodeError, json.JSONDecodeError):
             payload = None
         if payload is not None:
@@ -3813,6 +3852,20 @@ def _mutation_http_error(exc: HTTPError, *, action: str, details: dict[str, Any]
         if explicit_rejection and 400 <= exc.code < 500 and exc.code not in conservative_unknown_statuses
         else "unknown"
     )
+    safe_details = _merge_safe_details(details, upstream_code=upstream_code, http_status=exc.code)
+    if (
+        outcome_class == "definitive_rejection"
+        and verify_prewrite_denial
+        and not duplicate_field
+        and isinstance(payload, dict)
+        and (payload.keys() == {"code", "msg"} or payload.keys() == {"code", "msg", "data"})
+        and payload.get("data") is None
+        and type(denial_code := payload["code"]) is int
+        and _PREWRITE_DENIAL_HTTP_STATUS.get(denial_code) == exc.code
+        and isinstance(payload["msg"], str)
+        and payload["msg"].strip()
+    ):
+        return _ProvenPrewriteRejection(upstream_code=str(denial_code), details=safe_details)
     message = (
         "WEEX explicitly rejected the mutation."
         if outcome_class == "definitive_rejection"
@@ -3823,7 +3876,7 @@ def _mutation_http_error(exc: HTTPError, *, action: str, details: dict[str, Any]
         message=message,
         outcome_class=outcome_class,
         write_attempted=True,
-        details=_merge_safe_details(details, upstream_code=upstream_code, http_status=exc.code),
+        details=safe_details,
     )
 
 

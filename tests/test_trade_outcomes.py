@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
+from unittest import mock
 from urllib.error import HTTPError
 
 
@@ -694,22 +696,32 @@ class TradeRestOutcomeTests(unittest.TestCase):
                     self.assertEqual(unknown["reconciliation"]["identity"], {"client_order_id": "batch-c"})
                     self.assertNotIn("upstream_order_id", unknown)
 
-    def _dispatch_spot_batch(self, body, *, http_status=200, clients=("batch-a", "batch-b")):
+    def _dispatch_spot_batch(
+        self, body, *, http_status=200, clients=("batch-a", "batch-b"), proof_hook=None, recover_calls=None,
+        spot_base_url="https://api-spot.weex.com", built_in_transport=False,
+    ):
         from jsonschema import Draft202012Validator
         from tests.test_trade_rest_complete import FakeMarketRulesAdapter
 
+        from weex_mcp.adapters.trade_rest import _NO_REDIRECT_OPENER
         from weex_mcp.execution_authorization import ExecutionGrant, GrantClaim, IssuedGrant
         from weex_mcp.local import build_local_user_service
         from weex_mcp.settings import Settings
 
         writes = []
 
-        def transport(request, _timeout):
-            writes.append((request["method"], request["url"]))
+        def respond(method, url):
+            writes.append((method, url))
             wire = json.dumps(body).encode() if not isinstance(body, bytes) else body
             if http_status >= 400:
-                raise HTTPError(request["url"], http_status, "error", hdrs=None, fp=BytesIO(wire))
+                raise HTTPError(url, http_status, "error", hdrs=None, fp=BytesIO(wire))
             return wire
+
+        def transport(request, _timeout):
+            return respond(request["method"], request["url"])
+
+        def open_request(request, *, timeout):
+            return BytesIO(respond(request.get_method(), request.full_url))
 
         class Consumer:
             def __init__(self):
@@ -724,12 +736,19 @@ class TradeRestOutcomeTests(unittest.TestCase):
             def finalize(self, **kwargs):
                 self.terminal_states.append(kwargs["terminal_state"])
 
-        adapter, _credential, context = self._components(transport)
+            def recover(self, **kwargs):
+                if recover_calls is not None:
+                    recover_calls.append(kwargs)
+
+        adapter, _credential, context = self._components(None if built_in_transport else transport)
+        adapter.spot_base_url = spot_base_url
         rules = FakeMarketRulesAdapter()
         adapter.market_adapter = rules
         consumer = Consumer()
+        if proof_hook is not None:
+            consumer.finalize_proven_rejection = proof_hook
         service = build_local_user_service(
-            settings=Settings(trade_enabled=True),
+            settings=Settings(trade_enabled=True, spot_base_url=spot_base_url),
             secret_provider=adapter.secret_provider,
             market_adapter=rules,
             trade_adapter=adapter,
@@ -744,29 +763,190 @@ class TradeRestOutcomeTests(unittest.TestCase):
                 for client in clients
             ],
         }
-        now = int(time.time() * 1000)
-        prepared = service.prepare_mutation(tool_name=tool, arguments=arguments, invocation_context=context, now_ms=now)
-        grant = ExecutionGrant(
-            grant_id="grant-batch",
-            state="ISSUED",
-            principal_id=context.principal.principal_id,
-            account_binding_id=context.account_binding.account_binding_id,
-            credential_fingerprint=context.credential_binding.credential_fingerprint,
-            tool_name=tool,
-            prepared_artifact_digest=prepared.prepared_artifact_digest,
-            execution_binding_digest=prepared.execution_binding_digest,
-            issued_at=now,
-            expires_at=prepared.expires_at,
-        )
-        consumer.issued = IssuedGrant(grant, prepared, now)
-        response = service.handle_jsonrpc(
-            {"jsonrpc": "2.0", "id": "batch", "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
-            context=replace(context, execution_grant=grant),
-        )
+        opener_patch = mock.patch.object(_NO_REDIRECT_OPENER, "open", side_effect=open_request) if built_in_transport else nullcontext()
+        with opener_patch:
+            now = int(time.time() * 1000)
+            prepared = service.prepare_mutation(tool_name=tool, arguments=arguments, invocation_context=context, now_ms=now)
+            grant = ExecutionGrant(
+                grant_id="grant-batch",
+                state="ISSUED",
+                principal_id=context.principal.principal_id,
+                account_binding_id=context.account_binding.account_binding_id,
+                credential_fingerprint=context.credential_binding.credential_fingerprint,
+                tool_name=tool,
+                prepared_artifact_digest=prepared.prepared_artifact_digest,
+                execution_binding_digest=prepared.execution_binding_digest,
+                issued_at=now,
+                expires_at=prepared.expires_at,
+            )
+            consumer.issued = IssuedGrant(grant, prepared, now)
+            response = service.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": "batch", "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+                context=replace(context, execution_grant=grant),
+            )
         payload = response["result"]["structuredContent"]
         Draft202012Validator(service.registry.get_tool(tool).output_schema).validate(payload)
-        self.assertEqual(writes, [("POST", "https://api-spot.weex.com/api/v3/order/batch")])
+        self.assertEqual(writes, [("POST", f"{spot_base_url}/api/v3/order/batch")])
         return payload, consumer.terminal_states
+
+    def test_proven_whole_batch_denial_is_finalized_by_the_optional_host_hook_only(self):
+        from weex_mcp.trade_execution import canonical_object_digest
+
+        for status, codes in ((401, (-1044, -1046, -1049)), (403, (-1052, -1056, -1060))):
+            for code in codes:
+                with self.subTest(status=status, code=code):
+                    proofs = []
+                    body = {"code": code, "msg": "Authorization rejected.", "data": None}
+                    payload, legacy_states = self._dispatch_spot_batch(
+                        body, http_status=status, proof_hook=lambda proofs=proofs, **kwargs: proofs.append(kwargs),
+                        built_in_transport=True,
+                    )
+                    self.assertEqual(payload["outcome"]["class"], "definitive_rejection")
+                    self.assertEqual(legacy_states, [])
+                    self.assertEqual(len(proofs), 1)
+                    self.assertEqual(proofs[0], {
+                        "grant_id": "grant-batch",
+                        "principal_id": "user",
+                        "account_binding_id": "account_a",
+                        "tool_name": "trade_place_batch_orders",
+                        "claim_id": "claim-batch",
+                        "terminal_state": "DEFINITIVE_REJECTION",
+                        "outcome_digest": canonical_object_digest(payload["outcome"]),
+                        "rejection_proof": {
+                            "version": "1",
+                            "kind": "upstream_prewrite_denial",
+                            "upstream_code": str(code),
+                        },
+                    })
+                    self.assertNotIn("rejection_proof", json.dumps(payload))
+                    legacy_payload, legacy_states = self._dispatch_spot_batch(body, http_status=status, built_in_transport=True)
+                    self.assertEqual(legacy_payload, payload)
+                    self.assertEqual(legacy_states, ["DEFINITIVE_REJECTION"])
+
+    def test_injected_transport_cannot_mint_a_rejection_proof_for_an_official_origin(self):
+        proofs = []
+        payload, legacy_states = self._dispatch_spot_batch(
+            {"code": -1052, "msg": "Insufficient permissions."}, http_status=403,
+            proof_hook=lambda **kwargs: proofs.append(kwargs),
+        )
+
+        self.assertEqual(payload["outcome"]["class"], "definitive_rejection")
+        self.assertEqual(proofs, [])
+        self.assertEqual(legacy_states, ["DEFINITIVE_REJECTION"])
+
+    def test_weak_contradictory_and_itemized_rejections_cannot_trigger_the_proof_hook(self):
+        for status, body in (
+            (200, {"code": -1044, "msg": "Invalid key."}),
+            (403, {"code": -1044, "msg": "Wrong HTTP status."}),
+            (401, {"code": -1047, "msg": "Possibly a downstream failure."}),
+            (403, {"code": -1051, "msg": "Possibly a downstream failure."}),
+            (403, {"code": -1054, "msg": "System error."}),
+            (401, {"code": "-1044", "msg": "Unexpected code type."}),
+            (401, {"code": -1044, "msg": " "}),
+            (401, {"code": -1044, "msg": "Unexpected fields.", "success": False}),
+            (401, b'{"code":-1044,"code":-1044,"msg":"Duplicate field."}'),
+            (401, {"code": -1044, "msg": "Contradictory denial.", "data": {"orderId": 42}}),
+            (401, {"data": {"code": -1044, "msg": "Only nested code."}}),
+            (503, {"code": -1044, "msg": "Unknown gateway result."}),
+            (200, {"orderList": [
+                {"clientOrderId": "batch-a", "orderId": 123},
+                {"clientOrderId": "batch-b", "errorCode": -1052, "errorMsg": "Denied."},
+            ]}),
+            (200, {"orderList": [
+                {"clientOrderId": "batch-a", "errorCode": -1052},
+                {"clientOrderId": "batch-b", "errorCode": -1052},
+            ]}),
+            (200, {"orderList": [
+                {"clientOrderId": "batch-a", "errorCode": -1052},
+                {"clientOrderId": "batch-a", "errorCode": -1052},
+            ]}),
+        ):
+            with self.subTest(status=status, body=body):
+                proofs = []
+                _payload, legacy_states = self._dispatch_spot_batch(
+                    body, http_status=status, proof_hook=lambda proofs=proofs, **kwargs: proofs.append(kwargs),
+                    built_in_transport=True,
+                )
+                self.assertEqual(proofs, [])
+                self.assertEqual(len(legacy_states), 1)
+
+    def test_only_the_official_spot_origin_can_produce_a_whole_rejection_proof(self):
+        for origin, expected_proofs in (
+            ("https://api-spot.weex.com:443", 1),
+            ("https://stg-spotpro-openapi.weex.tech", 0),
+            ("https://api-spot.weex.com:8443", 0),
+        ):
+            with self.subTest(origin=origin):
+                proofs = []
+                payload, _legacy_states = self._dispatch_spot_batch(
+                    {"code": -1052, "msg": "Insufficient permissions."}, http_status=403,
+                    proof_hook=lambda proofs=proofs, **kwargs: proofs.append(kwargs), spot_base_url=origin,
+                    built_in_transport=True,
+                )
+                self.assertEqual(payload["outcome"]["class"], "definitive_rejection")
+                self.assertEqual(len(proofs), expected_proofs)
+
+    def test_official_placement_denial_is_bound_to_the_actual_write_route(self):
+        from weex_mcp.adapters.trade_guard import _ProvenPrewriteRejection
+        from weex_mcp.adapters.trade_rest import _NO_REDIRECT_OPENER
+        from weex_mcp.trade_execution import TradeExecution
+
+        spot_order = {
+            "symbol": "BTCUSDT", "side": "BUY", "type": "MARKET", "quantity": "1", "newClientOrderId": "market-order",
+        }
+        futures_order = spot_order | {"positionSide": "LONG"}
+        for market, action, path, body, expected in (
+            ("spot", "order", "/api/v3/order", spot_order, True),
+            ("spot", "batch_order", "/api/v3/order/batch", {"symbol": "BTCUSDT", "orderList": [spot_order]}, True),
+            ("futures", "order", "/capi/v3/order", futures_order, True),
+            ("futures", "batch_order", "/capi/v3/batchOrders", {"batchOrders": [futures_order]}, True),
+            ("futures", "conditional_order", "/capi/v3/algoOrder", {"clientAlgoId": "plan"}, True),
+            ("futures", "tp_sl", "/capi/v3/placeTpSlOrder", {"clientAlgoId": "plan"}, True),
+            ("futures", "tp_sl", "/capi/v3/modifyTpSlOrder", {"orderId": "1"}, False),
+        ):
+            for same_url in (True, False):
+                with self.subTest(action=action, path=path, same_url=same_url):
+                    writes = []
+
+                    def open_request(request, *, timeout, same_url=same_url, writes=writes):
+                        writes.append(request.get_method())
+                        raise HTTPError(
+                            request.full_url if same_url else "https://other.invalid/changed-route",
+                            403, "error", hdrs=None, fp=BytesIO(b'{"code":-1052,"msg":"Insufficient permissions."}'),
+                        )
+
+                    adapter, credential, context = self._components(None)
+                    execution = TradeExecution(
+                        action=action, market=market, trading_mode="live",
+                        summary={"action": action, "endpoint": path, "request_body": body},
+                        risk={"status": "review_required"}, risk_signature="risk",
+                    )
+                    confirm = adapter.confirm_order if action == "order" else adapter.confirm_mutation
+                    with mock.patch.object(_NO_REDIRECT_OPENER, "open", side_effect=open_request):
+                        error = self._capture_mutation_error(
+                            partial(confirm, execution=execution, credential=credential, context=context),
+                        )
+                    self.assertEqual(writes, ["POST"])
+                    self.assertEqual(error.outcome_class, "definitive_rejection")
+                    self.assertEqual(isinstance(error, _ProvenPrewriteRejection), expected and same_url)
+
+    def test_proof_hook_failure_recovers_as_unknown_without_legacy_finalize(self):
+        recoveries = []
+        attempts = []
+
+        def reject_proof(**kwargs):
+            attempts.append(kwargs)
+            raise RuntimeError("proof persistence failed")
+
+        payload, legacy_states = self._dispatch_spot_batch(
+            {"code": -1052, "msg": "Insufficient permissions."}, http_status=403,
+            proof_hook=reject_proof, recover_calls=recoveries,
+            built_in_transport=True,
+        )
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(legacy_states, [])
+        self.assertEqual(payload["outcome"]["class"], "unknown")
 
     def test_batch_dispatch_projects_confirmed_whole_rejection_to_every_leg(self):
         for http_status, code in ((200, "-1140"), (400, -1140)):
