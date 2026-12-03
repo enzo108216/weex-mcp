@@ -1055,6 +1055,14 @@ class WeexTradeRestAdapter:
         )
         if mutation_action is not None:
             prepared["_mutation_action"] = mutation_action
+            if credential.valid_until is not None and credential.valid_until <= int(self.time_func() * 1000):
+                raise TradeMutationError(
+                    code="credential_invalid",
+                    message="Credential binding expired before the WEEX mutation was sent.",
+                    outcome_class="not_sent",
+                    write_attempted=False,
+                    details=mutation_details,
+                )
         try:
             raw_bytes = self.transport(prepared, self.timeout_seconds)
         except HTTPError as exc:

@@ -4,6 +4,7 @@ import json
 import time
 import unittest
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -174,6 +175,29 @@ class TradeRestOutcomeTests(unittest.TestCase):
             credential=resolved,
             context=context,
         )
+
+    def test_order_expiring_after_signing_is_not_sent(self):
+        from unittest.mock import Mock
+
+        for remaining_ms in (0, 1000):
+            with self.subTest(remaining_ms=remaining_ms):
+                transport = Mock(return_value=b'{"success":true,"orderId":"100","clientOrderId":"rest-order-1"}')
+                adapter, resolved, context = self._components(transport)
+                deadline = 3_000_000_000
+                adapter.time_func = Mock(side_effect=(deadline - 2, deadline - remaining_ms / 1000))
+                confirm = partial(
+                    adapter.confirm_order, execution=self._order_execution(), credential=resolved, context=context
+                )
+
+                if remaining_ms:
+                    confirm()
+                    transport.assert_called_once()
+                else:
+                    error = self._capture_mutation_error(confirm)
+                    self.assertEqual(error.code, "credential_invalid")
+                    self.assertEqual(error.outcome_class, "not_sent")
+                    self.assertFalse(error.write_attempted)
+                    transport.assert_not_called()
 
     def test_order_mutation_classifies_rejection_and_uncertain_transport_failures(self):
         def http_error(status, body=b"{}"):

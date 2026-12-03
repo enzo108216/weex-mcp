@@ -4,7 +4,7 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09`.
+`sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58`.
 That proposal marker is not active runtime behavior. This source branch
 contains MCP Core T5-T11 and the approved local `0.3.8` repair candidate with
 grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`
@@ -26,7 +26,7 @@ fallback, shadow write, or dual send is allowed.
 | Local User, Trade off | 31 | Trusted context and credential binding |
 | Local User, Trade on | 45 | 31 reads plus 14 Direct mutations and a GrantConsumer |
 | Explicit Broker OAuth embedding | 2 OAuth tools | External Broker Host authenticates and controls access |
-| `serve`, `WEEX_MCP_PROFILE=broker_server` (`0.3.19`) | 2 OAuth tools | External Broker Host controls access, callbacks, and credential storage |
+| `serve`, `WEEX_MCP_PROFILE=broker_server` (`0.3.20`) | 2 OAuth tools | External Broker Host controls access, callbacks, and credential storage |
 
 The 38-definition non-Partner registry is a library projection, not the basic
 runtime catalog. The Broker composition is separate from Default, stdio,
@@ -157,7 +157,7 @@ storage is uncertain, keep the callback consumed and reconcile in the Host.
 
 ### Broker OAuth serve configuration
 
-Start the `0.3.19` candidate in Broker mode:
+Start the `0.3.20` candidate in Broker mode:
 
 ```bash
 WEEX_MCP_PROFILE=broker_server weex-mcp serve
@@ -227,7 +227,7 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.3.19` is an unpublished unified candidate. Broker `serve` and Trader
+Version `0.3.20` is an unpublished unified candidate. Broker `serve` and Trader
 can install the same verified wheel; Trader uses its Local User composition
 regardless of the server profile environment setting. The prior
 `0.3.13`, `0.3.12`, `0.3.11`, and `0.3.9` candidates remain unpublished.

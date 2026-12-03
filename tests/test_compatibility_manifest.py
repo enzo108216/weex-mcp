@@ -71,7 +71,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             {
                 "status": "CANDIDATE_NEEDS_IMPLEMENTATION",
                 "schema_version": 2,
-                "boundary_contract_digest": "sha256:3c84f0c2017dc6f6b2a42b235463489fe10ca07a808330ea1d6c25b832214c09",
+                "boundary_contract_digest": "sha256:50ab356f9111213320c8f0dd140c2a494bc0611d88c39dff390bdec8d61e8c58",
                 "direct_tools_digest": "sha256:3a1bb1e3e1e042dbe1c63195608a490c48b7958a8590b99fdd0df5a7b6160f7a",
                 "legacy_mapping_digest": "sha256:1ad4fede4ae9211dcd9e1e6d87ccffbe09b77eb183d71cadeb8cf0c63f9c1821",
                 "inventory_digest": "sha256:f1a5ce38131aceac8492a364a8d5154e18188c63ebbc8ffe00fdb20bbebf7877",
@@ -384,7 +384,7 @@ class CompatibilityManifestTests(unittest.TestCase):
         from weex_mcp import __version__
 
         server = json.loads((ROOT / "server.json").read_text())
-        self.assertEqual(__version__, "0.3.19")
+        self.assertEqual(__version__, "0.3.20")
         self.assertEqual(server["version"], __version__)
         self.assertEqual(server["packages"][0]["version"], __version__)
         self.assertTrue((ROOT / "src" / "weex_mcp" / "compatibility.py").is_file())
@@ -407,7 +407,7 @@ class CompatibilityManifestTests(unittest.TestCase):
             with self.subTest(document="README", required=required):
                 self.assertIn(required, readme)
         for required in (
-            "0.3.19",
+            "0.3.20",
             "unpublished",
             "manifest_digest",
             "tool_set_digest",
