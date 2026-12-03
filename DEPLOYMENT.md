@@ -4,7 +4,7 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:393fe37f8f4922e2be7961bae7b68811ebd693d55d9ba41e69f543cf41a4071f`.
+`sha256:752addda3a45b916e7617bb83356a4b3e17c4f2c9a07399ba8bc170afac8cdee`.
 That proposal marker is not active runtime behavior. This source branch
 contains MCP Core T5-T11 and the approved local `0.3.8` repair candidate with
 grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`
@@ -26,7 +26,7 @@ fallback, shadow write, or dual send is allowed.
 | Local User, Trade off | 31 | Trusted context and credential binding |
 | Local User, Trade on | 45 | 31 reads plus 14 Direct mutations and a GrantConsumer |
 | Explicit Broker OAuth embedding | 2 OAuth tools | External Broker Host authenticates and controls access |
-| `serve`, `WEEX_MCP_PROFILE=broker_server` (`0.3.21`) | 2 OAuth tools | External Broker Host controls access, callbacks, and credential storage |
+| `serve`, `WEEX_MCP_PROFILE=broker_server` (`0.1.0`) | 2 OAuth tools | External Broker Host controls access, callbacks, and credential storage |
 
 The 38-definition non-Partner registry is a library projection, not the basic
 runtime catalog. The Broker composition is separate from Default, stdio,
@@ -164,7 +164,7 @@ storage is uncertain, keep the callback consumed and reconcile in the Host.
 
 ### Broker OAuth serve configuration
 
-Start the `0.3.21` candidate in Broker mode:
+Start the `0.1.0` candidate in Broker mode:
 
 ```bash
 WEEX_MCP_PROFILE=broker_server weex-mcp serve
@@ -234,7 +234,7 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.3.21` is an unpublished unified candidate. Broker `serve` and Trader
+Version `0.1.0` is an unpublished unified candidate. Broker `serve` and Trader
 can install the same verified wheel; Trader uses its Local User composition
 regardless of the server profile environment setting. The prior
 `0.3.13`, `0.3.12`, `0.3.11`, and `0.3.9` candidates remain unpublished.
