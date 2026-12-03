@@ -5,18 +5,14 @@ from __future__ import annotations
 
 import getpass
 import json
-import os
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
-from urllib.request import Request, urlopen
 
-
-def read_service_token() -> str:
-    for line in Path(".env").read_text().splitlines():
-        if line.startswith("WEEX_SERVICE_AUTH_TOKEN="):
-            return line.split("=", 1)[1]
-    raise RuntimeError("WEEX_SERVICE_AUTH_TOKEN is missing")
+if __package__:
+    from ._acceptance_http import call_mcp_tool, read_service_token
+else:
+    from _acceptance_http import call_mcp_tool, read_service_token
 
 
 def read_credentials() -> list[tuple[str, dict[str, str]]]:
@@ -39,25 +35,7 @@ def read_credentials() -> list[tuple[str, dict[str, str]]]:
 def call_tool(token: str, name: str, arguments: dict[str, Any], request_id: int) -> dict[str, Any]:
     if not name.startswith("trade_preview_") and name != "account_get_positions":
         raise RuntimeError(f"unsafe tool blocked by preview acceptance driver: {name}")
-    mcp_url = os.environ.get("WEEX_MCP_URL", "http://127.0.0.1:8080/mcp")
-    payload = {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    }
-    request = Request(
-        mcp_url,
-        data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "MCP-Protocol-Version": "2025-06-18",
-        },
-        method="POST",
-    )
-    with urlopen(request, timeout=20) as response:
-        return json.load(response)["result"]
+    return call_mcp_tool(token, name, arguments, request_id, timeout=20)
 
 
 def summarize(result: dict[str, Any]) -> dict[str, Any]:
@@ -163,7 +141,7 @@ def cases(context: dict[str, str]) -> list[tuple[str, str, dict[str, Any]]]:
     return output
 
 
-def main() -> None:
+def main() -> int:
     token = read_service_token()
     credentials = read_credentials()
     position_context = load_position_context(token, credentials)
@@ -187,12 +165,13 @@ def main() -> None:
                 attempt = {"credential": label, "ok": False, "transport_error": f"{type(exc).__name__}: {exc}"}
             output.append({"case": case, "tool": tool, "attempt": attempt})
             print(json.dumps(output[-1], ensure_ascii=False), flush=True)
-            if attempt["ok"]:
+            if attempt["ok"] and attempt.get("preview_id_issued") is True:
                 completed.add(case)
     missing = sorted(all_case_names - completed)
     Path("/tmp/wwld-15863-trade-preview.json").write_text(json.dumps(output, ensure_ascii=False, indent=2))
     print(json.dumps({"expected": len(all_case_names), "passed": len(completed), "missing": missing}, ensure_ascii=False))
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

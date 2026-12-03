@@ -539,6 +539,12 @@ Unit tests use injected transports and adapters. Network-dependent demo smoke
 execution requires explicit authorization and is not part of the default test
 suite.
 
+The three MCP HTTP acceptance drivers use HTTPS for remote endpoints and a
+direct connection for loopback HTTP. Redirects are refused. Export
+`WEEX_SERVICE_AUTH_TOKEN` or set it to a literal value in `.env` (or the file
+selected by `WEEX_MCP_ENV_FILE`). Write acceptance requires confirmed zero-fill
+cleanup; changes without a verified restoration path remain incomplete.
+
 Generated `build/`, `dist/`, `*.egg-info/`, virtual environments, `.env`, and
 local logs are ignored. Do not commit real service secrets or WEEX credentials.
 
@@ -550,14 +556,22 @@ local logs are ignored. Do not commit real service secrets or WEEX credentials.
   numeric settings, allowed origins, and HTTPS upstream origins.
 - HTTP `/mcp` returns 401: supply the configured service bearer token. This is
   not a WEEX API key.
-- A modern HTTP request reports `header_mismatch`: send the negotiated
-  `MCP-Protocol-Version` and required modern request metadata, or perform a
-  supported legacy `initialize` first.
+- An HTTP request reports `header_mismatch`: modern requests need
+  `MCP-Protocol-Version: 2026-07-28` and the required modern metadata and method
+  headers. Legacy HTTP `initialize` may omit the version header; every later
+  request must send `MCP-Protocol-Version` with the version returned by
+  `initialize`.
 - A preview ID becomes invalid after restart or rotation: local instances
   without an explicit approval secret generate a per-process secret; cloud
   replicas must share one configured secret. Rotation invalidates old tokens.
 - A Trade result is unknown after a timeout: do not blindly retry. Reconcile by
-  the stable `client_order_id` through a read-only query before any new write.
+  the original order identity (`client_order_id` for ordinary/batch placement,
+  `client_algo_id` for conditional/TP/SL placement, or the exchange order ID).
+  For configuration or position mutations, read back the affected state before
+  considering another write.
+- Futures `cancel_submitted` and `cancel_pending` mean the cancellation was
+  acknowledged. Check the order by its original identifier for final status.
+  In batches, inspect each outcome; some orders may still be open.
 - A Broker OAuth API-key result is unknown: do not retry `create-api`; the key
   may already be bound and its one-time secret response may be unrecoverable.
 - Container readiness fails: run `docker compose config`, inspect `/readyz`, and

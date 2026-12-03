@@ -5,18 +5,14 @@ from __future__ import annotations
 
 import getpass
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
-from urllib.request import Request, urlopen
 
-
-def read_service_token() -> str:
-    for line in Path(".env").read_text().splitlines():
-        if line.startswith("WEEX_SERVICE_AUTH_TOKEN="):
-            return line.split("=", 1)[1]
-    raise RuntimeError("WEEX_SERVICE_AUTH_TOKEN is missing")
+if __package__:
+    from ._acceptance_http import call_mcp_tool, read_service_token
+else:
+    from _acceptance_http import call_mcp_tool, read_service_token
 
 
 def read_credentials() -> list[tuple[str, dict[str, str]]]:
@@ -40,25 +36,7 @@ def read_credentials() -> list[tuple[str, dict[str, str]]]:
 
 
 def call_tool(token: str, name: str, arguments: dict[str, Any], request_id: int) -> dict[str, Any]:
-    mcp_url = os.environ.get("WEEX_MCP_URL", "http://127.0.0.1:8080/mcp")
-    payload = {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
-    }
-    request = Request(
-        mcp_url,
-        data=json.dumps(payload, ensure_ascii=False).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "MCP-Protocol-Version": "2025-06-18",
-        },
-        method="POST",
-    )
-    with urlopen(request, timeout=20) as response:
-        return json.load(response)["result"]
+    return call_mcp_tool(token, name, arguments, request_id, timeout=20)
 
 
 def summarize(result: dict[str, Any]) -> dict[str, Any]:
@@ -82,7 +60,7 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def main() -> None:
+def main() -> int:
     now = int(time.time() * 1000)
     start = now - 24 * 60 * 60 * 1000
     cases = [
@@ -129,8 +107,10 @@ def main() -> None:
         output.append({"case": case, "tool": tool, "arguments": arguments, "attempts": attempts})
         print(json.dumps(output[-1], ensure_ascii=False), flush=True)
     Path("/tmp/wwld-15863-account.json").write_text(json.dumps(output, ensure_ascii=False, indent=2))
-    print(json.dumps({"total": len(output), "passed": sum(any(a["ok"] for a in row["attempts"]) for row in output)}, ensure_ascii=False))
+    passed = sum(any(attempt["ok"] for attempt in row["attempts"]) for row in output)
+    print(json.dumps({"total": len(cases), "passed": passed}, ensure_ascii=False))
+    return 0 if passed == len(cases) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

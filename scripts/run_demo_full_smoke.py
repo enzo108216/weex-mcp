@@ -14,6 +14,7 @@ import json
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -41,6 +42,16 @@ ALLOWED_DEMO_PRIVATE_REQUESTS = frozenset(
         ("GET", "/capi/v3/sim/position/allPosition"),
         ("GET", "/capi/v3/sim/order/history"),
         ("POST", "/capi/v3/sim/order"),
+    }
+)
+
+
+REQUIRED_DEMO_TOOLS = frozenset(
+    {
+        "market_get_symbol_price", "market_get_depth", "market_get_klines", "market_get_exchange_info",
+        "account_get_balance", "account_get_positions", "account_get_orders", "account_get_trades", "account_get_bills",
+        "trade_preview_order", "trade_confirm_order", "trade_preview_cancel_order",
+        "trade_preview_leverage", "trade_preview_margin_mode",
     }
 )
 
@@ -148,19 +159,33 @@ def _walk_mappings(value: Any):
             yield from _walk_mappings(item)
 
 
-def _find_order(history_result: dict[str, Any], *, order_id: str, client_order_id: str | None) -> dict[str, Any] | None:
-    aliases = {order_id}
-    if client_order_id:
-        aliases.add(client_order_id)
-    for item in _walk_mappings(_data(history_result).get("orders")):
-        identifiers = {
-            str(item.get(key))
-            for key in ("orderId", "order_id", "clientOrderId", "client_order_id", "newClientOrderId")
-            if item.get(key) not in (None, "")
-        }
-        if aliases & identifiers:
-            return dict(item)
-    return None
+def _exchange_order_id(value: Any) -> str | None:
+    if type(value) not in (str, int):
+        return None
+    text = str(value)
+    if not (0 < len(text) <= 19 and text.isascii() and text.isdigit() and text[0] != "0"):
+        return None
+    return text if int(text) <= 2**63 - 1 else None
+
+
+def _find_order(history_result: dict[str, Any], *, order_id: str, client_order_id: str) -> dict[str, Any] | None:
+    rows = _data(history_result).get("orders")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise SmokeFailure("demo order history was not a valid list")
+    found = None
+    for row in rows:
+        order_ids = [_exchange_order_id(row[key]) for key in ("orderId", "order_id") if key in row]
+        client_ids = [row[key] for key in ("clientOrderId", "client_order_id", "newClientOrderId") if key in row]
+        if order_id not in order_ids and client_order_id not in client_ids:
+            continue
+        if (
+            found is not None or not order_ids or not client_ids
+            or any(value != order_id for value in order_ids)
+            or any(value != client_order_id for value in client_ids)
+        ):
+            raise SmokeFailure("demo order history contained conflicting identities")
+        found = row
+    return found
 
 
 def _order_status(order: Mapping[str, Any] | None) -> str:
@@ -172,30 +197,48 @@ def _order_status(order: Mapping[str, Any] | None) -> str:
     return "UNKNOWN"
 
 
+def _demo_display_symbol(value: Any) -> str:
+    if not isinstance(value, str) or not value.isascii() or not value.isalnum():
+        return ""
+    symbol = value.upper()
+    return symbol[:-5] + "USDT" if symbol.endswith("SUSDT") else symbol
+
+
+def _demo_quantity(value: Any) -> Decimal | None:
+    if type(value) not in (str, int):
+        return None
+    try:
+        quantity = Decimal(value)
+    except InvalidOperation:
+        return None
+    return quantity if quantity.is_finite() and quantity >= 0 else None
+
+
 def _position_exposure(positions_result: dict[str, Any], *, base_symbol: str) -> list[dict[str, str]]:
-    base = base_symbol.upper().replace("USDT", "")
+    target = _demo_display_symbol(base_symbol)
     positions = _data(positions_result).get("positions")
+    if not isinstance(positions, list) or any(not isinstance(item, dict) for item in positions):
+        raise SmokeFailure("demo positions were not a valid list")
     exposure: list[dict[str, str]] = []
-    for item in _walk_mappings(positions):
-        symbol = str(item.get("symbol") or item.get("contractCode") or "").upper()
-        if base not in symbol or "USDT" not in symbol:
+    for item in positions:
+        symbols = {_demo_display_symbol(item[key]) for key in ("symbol", "contractCode") if item.get(key) is not None}
+        if len(symbols) != 1 or "" in symbols:
+            raise SmokeFailure("demo position had an unverified symbol")
+        symbol = next(iter(symbols))
+        if symbol != target:
             continue
-        quantity_key = next(
-            (
-                key
-                for key in ("positionAmt", "positionAmount", "position", "quantity", "size", "total")
-                if item.get(key) not in (None, "")
-            ),
-            None,
-        )
-        side = str(item.get("positionSide") or item.get("holdSide") or item.get("side") or "UNKNOWN").upper()
-        exposure.append(
-            {
-                "symbol": symbol,
-                "side": side,
-                "quantity": str(item.get(quantity_key)) if quantity_key else "UNKNOWN",
-            }
-        )
+        quantities = [
+            _demo_quantity(item[key]) for key in ("positionAmt", "positionAmount", "position", "quantity", "size", "total")
+            if item.get(key) is not None
+        ]
+        if not quantities or None in quantities or len(set(quantities)) != 1:
+            raise SmokeFailure("target demo position had an unverified quantity")
+        if quantities[0] == 0:
+            continue
+        sides = {str(item[key]).upper() for key in ("positionSide", "holdSide", "side") if item.get(key) is not None}
+        if sides not in ({"LONG"}, {"SHORT"}):
+            raise SmokeFailure("target demo position had an unverified side")
+        exposure.append({"symbol": symbol, "side": next(iter(sides)), "quantity": str(quantities[0])})
     return sorted(exposure, key=lambda item: (item["symbol"], item["side"], item["quantity"]))
 
 
@@ -226,17 +269,66 @@ def _wait_for_order(
     *,
     demo_symbol: str,
     order_id: str,
-    client_order_id: str | None,
+    confirmation: dict[str, Any],
     attempts: int = 12,
 ) -> dict[str, Any] | None:
+    expected_quantity = _demo_quantity(confirmation["quantity"])
+    deadline = time.monotonic() + attempts * 0.5
     for attempt in range(attempts):
+        if attempt and time.monotonic() >= deadline:
+            break
         history = _history_call(service, context, credential, demo_symbol=demo_symbol)
-        found = _find_order(history, order_id=order_id, client_order_id=client_order_id)
+        found = _find_order(history, order_id=order_id, client_order_id=confirmation["client_order_id"])
         if found is not None:
-            return found
+            if (
+                not expected_quantity
+                or _demo_display_symbol(found.get("symbol")) != _demo_display_symbol(confirmation["symbol"])
+                or found.get("side") != confirmation["side"]
+                or found.get("positionSide") != confirmation["position_side"]
+            ):
+                raise SmokeFailure("demo history did not match the submitted symbol and side")
+            if found.get("status") not in ("NEW", "PARTIALLY_FILLED"):
+                return found
+            if found.get("executedQty") is not None:
+                executed = _demo_quantity(found["executedQty"])
+                if executed is None or executed > expected_quantity:
+                    raise SmokeFailure("demo history showed an invalid executed quantity")
         if attempt + 1 < attempts:
-            time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
     return None
+
+
+def _require_demo_fill(
+    service: McpService,
+    context: TenantContext,
+    credential: dict[str, Any],
+    *,
+    demo_symbol: str,
+    result: dict[str, Any],
+    confirmation: dict[str, Any],
+) -> dict[str, Any]:
+    exchange = result.get("result")
+    client_id = confirmation["client_order_id"]
+    if not isinstance(exchange, dict) or exchange.get("client_order_id") != client_id:
+        raise SmokeFailure("demo order receipt did not identify the submitted order")
+    order_id = _exchange_order_id(exchange.get("exchange_order_id"))
+    if order_id is None:
+        raise SmokeFailure("demo order receipt did not identify the submitted order")
+    order = _wait_for_order(
+        service, context, credential, demo_symbol=demo_symbol, order_id=order_id, confirmation=confirmation,
+    )
+    if order is None:
+        raise SmokeFailure("submitted demo order did not reach a terminal status in history")
+    expected_quantity = _demo_quantity(confirmation["quantity"])
+    if (
+        order.get("status") != "FILLED"
+        or _demo_quantity(order.get("executedQty")) != expected_quantity
+    ):
+        raise SmokeFailure("demo history did not prove a full fill for the submitted symbol and side")
+    return order
 
 
 def _submit_demo_market_order(
@@ -275,17 +367,26 @@ def _submit_demo_market_order(
         "preview_id": preview["preview_id"],
         "confirmation": {"accepted": True},
     }
-    confirmed = _expect_ok(
-        _call_tool(service, context, "trade_confirm_order", confirmation),
-        tool="trade_confirm_order",
-    )
-    return preview, confirmed, confirmation
+    unknown = f"{label} confirm outcome unknown for {symbol} {side} {position_side}; client order ID {client_order_id}"
+    try:
+        confirmed = _call_tool(service, context, "trade_confirm_order", confirmation)
+    except OSError as exc:
+        if not isinstance(exc, TimeoutError) and not isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise
+        raise SmokeFailure(f"{unknown} (transport timeout)") from None
+    outcome = confirmed.get("outcome")
+    if isinstance(outcome, dict) and outcome.get("class") == "unknown":
+        raise SmokeFailure(unknown)
+    return preview, _expect_ok(confirmed, tool="trade_confirm_order"), confirmation
 
 
 def run_full_smoke(*, api_key: str, api_secret: str, api_passphrase: str, symbol: str, quantity: str) -> dict[str, Any]:
     secrets = (api_key, api_secret, api_passphrase)
     if any(not value for value in secrets):
         raise SmokeFailure("all three credential values are required")
+    expected_quantity = _demo_quantity(quantity)
+    if not expected_quantity:
+        raise SmokeFailure("demo quantity must be positive")
 
     provider = RequestSecretProvider()
     private_transport = DemoOnlyPrivateTransport()
@@ -320,9 +421,14 @@ def run_full_smoke(*, api_key: str, api_secret: str, api_passphrase: str, symbol
     demo_symbol = normalized_symbol[:-4] + "SUSDT" if normalized_symbol.endswith("USDT") else normalized_symbol
 
     listed = service.handle_jsonrpc({"jsonrpc": "2.0", "id": "smoke-list", "method": "tools/list", "params": {}}, context=context)
-    tool_names = [tool["name"] for tool in listed["result"]["tools"]]
-    if len(tool_names) != 17:
-        raise SmokeFailure(f"tools/list returned {len(tool_names)} tools instead of 17")
+    listing = listed.get("result") if isinstance(listed, dict) else None
+    tools = listing.get("tools") if isinstance(listing, dict) else None
+    if not isinstance(tools, list) or any(not isinstance(tool, dict) or not isinstance(tool.get("name"), str) for tool in tools):
+        raise SmokeFailure("tools/list returned an invalid catalog")
+    tool_names = {tool["name"] for tool in tools}
+    missing = REQUIRED_DEMO_TOOLS - tool_names
+    if missing:
+        raise SmokeFailure(f"tools/list is missing required demo tools: {', '.join(sorted(missing))}")
 
     market_results: dict[str, dict[str, Any]] = {}
     for market in ("spot", "futures"):
@@ -353,8 +459,13 @@ def run_full_smoke(*, api_key: str, api_secret: str, api_passphrase: str, symbol
         _call_tool(service, context, "account_get_positions", {"market": "futures", "trading_mode": "demo", "credential": credential}),
         tool="account_get_positions",
     )
+    try:
+        initial_exposure = _position_exposure(initial_positions, base_symbol=normalized_symbol)
+    except SmokeFailure as exc:
+        raise SmokeFailure(f"could not verify the target demo baseline: {exc}") from exc
+    if initial_exposure:
+        raise SmokeFailure("target demo baseline is not flat; use a dedicated, flat position before opening")
     initial_history = _history_call(service, context, credential, demo_symbol=demo_symbol)
-    initial_exposure = _position_exposure(initial_positions, base_symbol=normalized_symbol)
 
     unsupported_cases = [
         ("account_get_balance", {"market": "spot", "trading_mode": "demo", "credential": credential}),
@@ -375,15 +486,8 @@ def run_full_smoke(*, api_key: str, api_secret: str, api_passphrase: str, symbol
             raise SmokeFailure(f"{tool} reached a private endpoint before rejecting unsupported demo capability")
         unsupported_results.append({"tool": tool, "error_code": code, "network_calls": 0})
 
-    open_result: dict[str, Any] | None = None
-    close_result: dict[str, Any] | None = None
-    open_order: dict[str, Any] | None = None
-    close_order: dict[str, Any] | None = None
-    cleanup_error: str | None = None
-    main_error: BaseException | None = None
-
     try:
-        _, open_result, _ = _submit_demo_market_order(
+        _, open_result, open_confirmation = _submit_demo_market_order(
             service,
             context,
             credential,
@@ -393,82 +497,66 @@ def run_full_smoke(*, api_key: str, api_secret: str, api_passphrase: str, symbol
             quantity=quantity,
             label="open",
         )
-        open_exchange = dict(open_result.get("result") or {})
-        open_order_id = str(open_exchange.get("exchange_order_id") or "")
-        if not open_order_id:
-            raise SmokeFailure("open order result did not contain exchange_order_id")
-        open_order = _wait_for_order(
+        open_order = _require_demo_fill(
+            service, context, credential, demo_symbol=demo_symbol, result=open_result, confirmation=open_confirmation,
+        )
+        opened_exposure: list[dict[str, str]] = []
+        deadline = time.monotonic() + 6.0
+        for attempt in range(12):
+            if attempt and time.monotonic() >= deadline:
+                break
+            opened_positions = _expect_ok(
+                _call_tool(service, context, "account_get_positions", {"market": "futures", "trading_mode": "demo", "credential": credential}),
+                tool="account_get_positions after open",
+            )
+            opened_exposure = _position_exposure(opened_positions, base_symbol=normalized_symbol)
+            if opened_exposure or attempt == 11:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+        if (
+            len(opened_exposure) != 1 or opened_exposure[0]["side"] != "LONG"
+            or _demo_quantity(opened_exposure[0]["quantity"]) != expected_quantity
+        ):
+            raise SmokeFailure("target demo position delta did not match the verified open fill")
+
+        _, close_result, close_confirmation = _submit_demo_market_order(
             service,
             context,
             credential,
-            demo_symbol=demo_symbol,
-            order_id=open_order_id,
-            client_order_id=str(open_exchange.get("client_order_id") or "") or None,
+            symbol=normalized_symbol,
+            side="SELL",
+            position_side="LONG",
+            quantity=quantity,
+            label="close",
         )
-        if open_order is None:
-            raise SmokeFailure("open demo order was not found in order history")
-    except BaseException as exc:
-        main_error = exc
-    finally:
-        if open_result is not None:
-            try:
-                _, close_result, _ = _submit_demo_market_order(
-                    service,
-                    context,
-                    credential,
-                    symbol=normalized_symbol,
-                    side="SELL",
-                    position_side="LONG",
-                    quantity=quantity,
-                    label="close",
-                )
-                close_exchange = dict(close_result.get("result") or {})
-                close_order_id = str(close_exchange.get("exchange_order_id") or "")
-                if not close_order_id:
-                    raise SmokeFailure("close order result did not contain exchange_order_id")
-                close_order = _wait_for_order(
-                    service,
-                    context,
-                    credential,
-                    demo_symbol=demo_symbol,
-                    order_id=close_order_id,
-                    client_order_id=str(close_exchange.get("client_order_id") or "") or None,
-                )
-                if close_order is None:
-                    raise SmokeFailure("close demo order was not found in order history")
-            except BaseException as exc:
-                cleanup_error = f"{exc.__class__.__name__}: {exc}"
-
-    if main_error is not None:
-        if cleanup_error:
-            raise SmokeFailure(f"{main_error}; cleanup also failed: {cleanup_error}") from main_error
-        raise main_error
-    if cleanup_error:
-        raise SmokeFailure(f"demo cleanup failed: {cleanup_error}")
-
-    final_positions = initial_positions
-    final_exposure = initial_exposure
-    position_restored = False
-    for attempt in range(12):
-        final_positions = _expect_ok(
-            _call_tool(service, context, "account_get_positions", {"market": "futures", "trading_mode": "demo", "credential": credential}),
-            tool="account_get_positions final",
+        close_order = _require_demo_fill(
+            service, context, credential, demo_symbol=demo_symbol, result=close_result, confirmation=close_confirmation,
         )
-        final_exposure = _position_exposure(final_positions, base_symbol=normalized_symbol)
-        if final_exposure == initial_exposure:
-            position_restored = True
-            break
-        if attempt < 11:
-            time.sleep(0.5)
-    if not position_restored:
-        raise SmokeFailure("target symbol exposure did not return to the initial snapshot after cleanup")
+
+        for attempt in range(12):
+            final_positions = _expect_ok(
+                _call_tool(service, context, "account_get_positions", {"market": "futures", "trading_mode": "demo", "credential": credential}),
+                tool="account_get_positions final",
+            )
+            final_exposure = _position_exposure(final_positions, base_symbol=normalized_symbol)
+            if final_exposure == initial_exposure:
+                break
+            if attempt < 11:
+                time.sleep(0.5)
+        else:
+            raise SmokeFailure("target symbol exposure did not return to the initial snapshot after cleanup")
+    except Exception as exc:
+        raise SmokeFailure(f"demo order sequence requires manual review: {exc}") from exc
 
     open_exchange = dict(open_result.get("result") or {})
     close_exchange = dict(close_result.get("result") or {})
     report = {
         "ok": True,
         "scope": "local_mcp_with_weex_futures_demo",
-        "tools": {"count": len(tool_names), "stable": True},
+        "tools": {"count": len(tools), "required_tools_available": True},
         "market": market_results,
         "account": {
             "balance_items": len(_data(initial_balance).get("balances", [])),
@@ -495,7 +583,7 @@ def run_full_smoke(*, api_key: str, api_secret: str, api_passphrase: str, symbol
             "position": {
                 "before": initial_exposure,
                 "after": final_exposure,
-                "restored": position_restored,
+                "restored": True,
             },
         },
         "private_requests": [{"method": method, "path": path} for method, path in private_transport.calls],
