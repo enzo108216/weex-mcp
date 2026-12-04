@@ -86,7 +86,7 @@ class DirectOutputContractTests(unittest.TestCase):
         self.assertEqual(manifest["versions"]["package"], __version__)
         self.assertEqual(
             manifest["boundary_contract_digest"],
-            "sha256:752addda3a45b916e7617bb83356a4b3e17c4f2c9a07399ba8bc170afac8cdee",
+            "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0",
         )
         self.assertEqual(manifest["grant_consumer_version"], 2)
         self.assertRegex(manifest["manifest_digest"], r"^sha256:[0-9a-f]{64}$")

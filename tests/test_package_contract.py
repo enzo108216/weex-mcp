@@ -74,7 +74,7 @@ class PackageContractTests(unittest.TestCase):
             self.assertIn("BC-ERR-001", text)
             self.assertIn("BC-PARTNER-001", text)
             self.assertIn(
-                "sha256:752addda3a45b916e7617bb83356a4b3e17c4f2c9a07399ba8bc170afac8cdee",
+                "sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0",
                 text,
             )
             self.assertIn("not active runtime behavior", text)

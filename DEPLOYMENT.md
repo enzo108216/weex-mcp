@@ -4,7 +4,7 @@
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:752addda3a45b916e7617bb83356a4b3e17c4f2c9a07399ba8bc170afac8cdee`.
+`sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0`.
 That proposal marker is not active runtime behavior. This source branch
 contains MCP Core T5-T11 and the approved local `0.3.8` repair candidate with
 grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`

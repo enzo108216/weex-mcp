@@ -48,7 +48,7 @@ use are not authorized.
 
 The tracked cross-repository proposal record remains
 `CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
-`sha256:752addda3a45b916e7617bb83356a4b3e17c4f2c9a07399ba8bc170afac8cdee`.
+`sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0`.
 That proposal marker is excluded from active compatibility v2. It is
 not active runtime behavior. The active static manifest status is
 `CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
