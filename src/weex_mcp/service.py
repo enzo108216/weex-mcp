@@ -1,29 +1,41 @@
 from __future__ import annotations
 
 import logging
-import secrets
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
 from .adapters.account import AccountAdapter, WeexAccountRestAdapter
-from .adapters.broker_oauth import BrokerOAuthAdapter, WeexBrokerOAuthAdapter
 from .adapters.market import MarketPriceAdapter, WeexMarketRestAdapter
-from .adapters.partner import PartnerAdapter, WeexPartnerRestAdapter
+from .adapters.partner import PartnerAdapter, PartnerAdapterError, WeexPartnerRestAdapter
 from .adapters.trade_guard import FailClosedTradeAdapter, TradeGuardAdapter
 from .adapters.trade_rest import WeexTradeRestAdapter
-from .approval_token import ApprovalTokenCodec
-from .audit import AuditSink, FileAuditSink, LoggingAuditSink, make_fingerprint
-from .compatibility import build_compatibility_manifest
-from .credential_context import CredentialContext, CredentialError
-from .execution_authorization import ExecutionAuthorizer, FailClosedExecutionAuthorizer
-from .protocol import LEGACY_PROTOCOL_VERSIONS, legacy_initialize_version, validate_jsonrpc_envelope
-from .response import error_response, jsonrpc_error, jsonrpc_result, mcp_call_tool_result
+from .audit import AuditSink, FileAuditSink, LoggingAuditSink
+from .compatibility import (
+    build_boundary_static_manifest,
+    build_compatibility_manifest,
+)
+from .execution_authorization import (
+    ExecutionGrant,
+    FailClosedGrantConsumer,
+    GrantConsumer,
+    GrantRecovery,
+)
+from .invocation_context import AuthenticatedInvocationContext
+from .protocol import validate_jsonrpc_envelope
+from .reconciliation import ReconciliationResult, reconcile_prepared_mutation
+from .response import (
+    build_transport_meta,
+    error_response,
+    jsonrpc_error,
+    jsonrpc_result,
+    mcp_call_tool_result,
+)
 from .schema_validation import SchemaValidationError, validate_tool_arguments
-from .secret_provider import RequestSecretProvider, SecretProvider
+from .secret_provider import SecretProvider, UnconfiguredSecretProvider
 from .settings import Settings
-from .tenant_context import TenantContext
 from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
 from .tools.account import (
     get_balance,
@@ -38,7 +50,6 @@ from .tools.account import (
     get_trades,
     get_transfer_records,
 )
-from .tools.broker_oauth import exchange_code_for_api_key, generate_authorization_url
 from .tools.market import (
     get_advanced_klines,
     get_book_ticker,
@@ -64,30 +75,21 @@ from .tools.partner import (
     verify_referrals,
 )
 from .tools.trade import (
-    confirm_action_for_tool,
-    confirm_cancel_order,
-    confirm_leverage,
-    confirm_margin_mode,
-    confirm_mutation,
-    confirm_order,
-    not_sent_outcome_for_confirm,
-    preview_cancel_order,
-    preview_leverage,
-    preview_margin_mode,
-    preview_mutation,
-    preview_order,
+    _DIRECT_PREPARE_SPECS,
+    _execute_direct_mutation,
+)
+from .tools.trade import (
+    prepare_mutation as prepare_direct_mutation,
+)
+from .trade_execution import (
+    PreparedMutation,
+    execute_granted_mutation,
 )
 
+if TYPE_CHECKING:
+    from .tools.broker_oauth import BrokerOAuthWorkflow
 
-def _route_approval_binding(*, host_kind: str, settings: Settings) -> dict[str, str]:
-    return {
-        "host_kind": host_kind,
-        "route_fingerprint": make_fingerprint(
-            "approval_route",
-            settings.spot_base_url,
-            settings.futures_base_url,
-        ),
-    }
+LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 
 
 class McpService:
@@ -97,30 +99,151 @@ class McpService:
         settings: Settings,
         runtime_profile: str,
         registry: ToolRegistry,
-        approval_codec: ApprovalTokenCodec,
         market_adapter: MarketPriceAdapter,
-        broker_oauth_adapter: BrokerOAuthAdapter | None,
         account_adapter: AccountAdapter,
         partner_adapter: PartnerAdapter | None,
         trade_adapter: TradeGuardAdapter,
-        execution_authorizer: ExecutionAuthorizer,
+        grant_consumer: GrantConsumer,
         audit_sink: AuditSink,
+        broker_workflow: BrokerOAuthWorkflow | None = None,
     ):
+        has_broker_tools = any(
+            tool["name"].startswith("broker_oauth_")
+            or tool["_meta"]["com.weex/mcp"]["module"] == "broker"
+            for tool in registry.list_tools()
+        )
+        if runtime_profile == "broker_server":
+            if broker_workflow is None:
+                raise ValueError("The Broker OAuth runtime profile requires an explicit Broker workflow.")
+        elif has_broker_tools or broker_workflow is not None:
+            raise ValueError("Broker OAuth tools require the explicit Broker composition.")
         self.settings = settings
         self.runtime_profile = runtime_profile
         self.registry = registry
-        self.approval_codec = approval_codec
         self.market_adapter = market_adapter
-        self.broker_oauth_adapter = broker_oauth_adapter
         self.account_adapter = account_adapter
         self.partner_adapter = partner_adapter
         self.trade_adapter = trade_adapter
-        self.execution_authorizer = execution_authorizer
+        self.grant_consumer = grant_consumer
         self.audit_sink = audit_sink
+        self._broker_workflow = broker_workflow
         self.compatibility_manifest = build_compatibility_manifest(
             package_version=__version__,
             runtime_profile=runtime_profile,
             tools=self._effective_tools(),
+        )
+        self.boundary_static_manifest = build_boundary_static_manifest(
+            package_version=__version__,
+            composition_kind=runtime_profile,
+            tools=self._effective_tools(),
+        )
+
+    def prepare_mutation(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        invocation_context: AuthenticatedInvocationContext,
+        now_ms: int | None = None,
+    ) -> PreparedMutation:
+        if not self.settings.trade_enabled:
+            raise ValueError("Trade module is disabled.")
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        return prepare_direct_mutation(
+            tool_name=tool_name,
+            arguments=arguments,
+            context=invocation_context,
+            adapter=self.trade_adapter,
+            now_ms=active_now,
+        )
+
+    def execute_mutation(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        invocation_context: AuthenticatedInvocationContext,
+        write: Callable[[PreparedMutation], dict[str, Any]],
+        now: Callable[[], int] | None = None,
+    ) -> dict[str, Any]:
+        active_now = now if now is not None else (lambda: int(time.time() * 1000))
+        return execute_granted_mutation(
+            tool_name=tool_name,
+            arguments=arguments,
+            invocation_context=invocation_context,
+            grant_consumer=self.grant_consumer,
+            final_prepare=lambda: self.prepare_mutation(
+                tool_name=tool_name,
+                arguments=arguments,
+                invocation_context=invocation_context,
+                now_ms=active_now(),
+            ),
+            write=write,
+            now=active_now,
+        )
+
+    def recover_mutation(
+        self,
+        *,
+        tool_name: str,
+        invocation_context: AuthenticatedInvocationContext,
+        now_ms: int | None = None,
+    ) -> GrantRecovery:
+        if not isinstance(tool_name, str) or not tool_name:
+            raise ValueError("tool_name must be a non-empty string.")
+        if (
+            not isinstance(invocation_context, AuthenticatedInvocationContext)
+            or invocation_context.account_binding is None
+            or invocation_context.credential_binding is None
+            or not isinstance(invocation_context.execution_grant, ExecutionGrant)
+        ):
+            raise ValueError("A claimed authenticated invocation context is required.")
+        grant = invocation_context.execution_grant
+        if (
+            grant.state != "CLAIMED"
+            or grant.tool_name != tool_name
+            or grant.principal_id != invocation_context.principal.principal_id
+            or grant.account_binding_id
+            != invocation_context.account_binding.account_binding_id
+            or grant.credential_fingerprint
+            != invocation_context.credential_binding.credential_fingerprint
+        ):
+            raise ValueError("The claimed execution grant does not match the invocation context.")
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        if (
+            isinstance(active_now, bool)
+            or not isinstance(active_now, int)
+            or active_now < 0
+        ):
+            raise ValueError("now_ms must be a non-negative Unix millisecond value.")
+        recovered = self.grant_consumer.recover(
+            grant_id=grant.grant_id,
+            principal_id=grant.principal_id,
+            account_binding_id=grant.account_binding_id,
+            tool_name=grant.tool_name,
+            now=active_now,
+        )
+        if (
+            not isinstance(recovered, GrantRecovery)
+            or recovered.grant_id != grant.grant_id
+            or recovered.recovered_at != active_now
+        ):
+            raise ValueError("Grant consumer returned an invalid recovery result.")
+        return recovered
+
+    def reconcile_mutation(
+        self,
+        *,
+        prepared_mutation: PreparedMutation | Mapping[str, Any],
+        invocation_context: AuthenticatedInvocationContext,
+        now_ms: int | None = None,
+    ) -> ReconciliationResult:
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        return reconcile_prepared_mutation(
+            prepared_mutation=prepared_mutation,
+            invocation_context=invocation_context,
+            now_ms=active_now,
+            account_adapter=self.account_adapter,
         )
 
     def _effective_tools(self) -> list[dict[str, Any]]:
@@ -138,11 +261,11 @@ class McpService:
         capabilities = [
             description
             for module, description in (
-                ("broker", "Broker OAuth"),
                 ("market", "public market data"),
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
-                ("trade", "stateless preview/confirm trading"),
+                ("broker", "Broker OAuth authorization and API key binding"),
+                ("trade", "grant-authorized direct trading"),
             )
             if module in modules
         ]
@@ -157,29 +280,53 @@ class McpService:
             summary = f"{', '.join(capabilities[:-1])}, and {capabilities[-1]}"
         return f"{prefix} for {summary}."
 
+    def _runtime_availability(self) -> dict[str, Any]:
+        tools = self._effective_tools()
+        modules = {
+            tool["_meta"]["com.weex/mcp"]["module"]
+            for tool in tools
+        }
+        trade_present = "trade" in modules
+        mutation_ready = (
+            trade_present
+            and not isinstance(self.trade_adapter, FailClosedTradeAdapter)
+            and not isinstance(self.grant_consumer, FailClosedGrantConsumer)
+        )
+        action_required = []
+        if trade_present and isinstance(self.trade_adapter, FailClosedTradeAdapter):
+            action_required.append("configure_trade_adapter")
+        if trade_present and isinstance(self.grant_consumer, FailClosedGrantConsumer):
+            action_required.append("configure_execution_grant_consumer")
+        return {
+            "effective_tools": [tool["name"] for tool in tools],
+            "private_read_ready": bool(modules & {"account", "partner"}),
+            "mutation_ready": mutation_ready,
+            "action_required": action_required,
+        }
+
     def handle_jsonrpc(
         self,
         request: Any,
         *,
-        context: TenantContext | None = None,
+        context: AuthenticatedInvocationContext | None = None,
         protocol_version: str | None = None,
     ) -> dict[str, Any] | None:
         envelope_error = validate_jsonrpc_envelope(request)
         if envelope_error is not None:
             return envelope_error
+
         request_id = request.get("id")
         is_notification = "id" not in request
-        method = request["method"]
-
+        method = str(request["method"])
         raw_params = request.get("params", {})
         params = {} if raw_params is None else raw_params
         if not isinstance(params, dict):
             return None if is_notification else jsonrpc_error(request_id, -32602, "JSON-RPC params must be an object.")
 
         active_protocol_version = protocol_version or self.settings.protocol_version
-        negotiated_legacy = legacy_initialize_version(request, modern_version=self.settings.protocol_version) if method == "initialize" else None
-        if negotiated_legacy is not None:
-            active_protocol_version = negotiated_legacy
+        requested_protocol_version = params.get("protocolVersion") if method == "initialize" else None
+        if isinstance(requested_protocol_version, str) and requested_protocol_version in LEGACY_PROTOCOL_VERSIONS:
+            active_protocol_version = requested_protocol_version
         is_legacy = active_protocol_version in LEGACY_PROTOCOL_VERSIONS
 
         # MCP notifications never receive a JSON-RPC response. In particular,
@@ -188,6 +335,11 @@ class McpService:
         if is_notification:
             return None
 
+        catalog_cache = (
+            {"cacheScope": "private", "ttlMs": 0}
+            if self.runtime_profile == "broker_server"
+            else {"cacheScope": "public", "ttlMs": 300_000}
+        )
         if method == "server/discover":
             return self._jsonrpc_result(
                 request_id,
@@ -195,8 +347,7 @@ class McpService:
                     "supportedVersions": [self.settings.protocol_version],
                     "capabilities": {"tools": {"listChanged": False}},
                     "instructions": self._instructions(),
-                    "cacheScope": "public",
-                    "ttlMs": 300_000,
+                    **catalog_cache,
                     "_meta": {
                         "io.modelcontextprotocol/serverInfo": {
                             "name": self.settings.server_name,
@@ -204,13 +355,15 @@ class McpService:
                         },
                         "com.weex/mcp": {
                             "compatibility": self.compatibility_manifest,
+                            "boundaryStaticManifest": self.boundary_static_manifest,
+                            "runtimeAvailability": self._runtime_availability(),
                         },
                     },
                 },
                 protocol_version=active_protocol_version,
             )
         if method == "initialize":
-            if negotiated_legacy is not None:
+            if is_legacy and requested_protocol_version == active_protocol_version:
                 return self._jsonrpc_result(
                     request_id,
                     {
@@ -235,7 +388,7 @@ class McpService:
             tools = self._effective_tools()
             result: dict[str, Any] = {"tools": tools}
             if not is_legacy:
-                result.update({"cacheScope": "public", "ttlMs": 300_000})
+                result.update(catalog_cache)
             return self._jsonrpc_result(
                 request_id,
                 result,
@@ -246,18 +399,36 @@ class McpService:
             name = params.get("name")
             if not isinstance(name, str) or not self.registry.has_tool(name):
                 return jsonrpc_error(request_id, -32602, "Unknown tool.")
-            active_context = context or TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request")
             tool = self.registry.get_tool(name)
-            payload = self._call_tool(params, context=active_context)
-            allow_sensitive_success = bool(
-                tool is not None and tool.allow_sensitive_success and payload.get("ok") is True
+            payload = self._call_tool(params, context=context)
+            transport_meta = (
+                build_transport_meta(
+                    request_id=context.correlation.request_id,
+                    payload=payload,
+                )
+                if tool is not None
+                and tool.module in {"account", "partner", "trade"}
+                and isinstance(context, AuthenticatedInvocationContext)
+                else None
             )
-            return self._jsonrpc_result(
+            broker_success = (
+                self.runtime_profile == "broker_server"
+                and name in {"broker_oauth_generate_authorization_url", "broker_oauth_exchange_code_for_api_key"}
+                and payload.get("ok") is True
+            )
+            response = self._jsonrpc_result(
                 request_id,
-                mcp_call_tool_result(payload, redact=not allow_sensitive_success),
+                mcp_call_tool_result(
+                    {"ok": True} if broker_success else payload,
+                    transport_meta=transport_meta,
+                ),
                 protocol_version=active_protocol_version,
-                redact=not allow_sensitive_success,
             )
+            if broker_success:
+                # The Broker receives the workflow's closed projection only in
+                # structuredContent. Keep it out of the duplicate text and data.
+                response["result"]["structuredContent"] = payload
+            return response
         return jsonrpc_error(request_id, -32601, f"Unsupported method: {method}")
 
     def _jsonrpc_result(
@@ -273,13 +444,18 @@ class McpService:
             response["result"].pop("resultType", None)
         return response
 
-    def _call_tool(self, params: dict[str, Any], *, context: TenantContext | None) -> dict[str, Any]:
+    def _call_tool(
+        self,
+        params: dict[str, Any],
+        *,
+        context: AuthenticatedInvocationContext | None,
+    ) -> dict[str, Any]:
         name = params.get("name")
         raw_arguments = params.get("arguments")
         if raw_arguments is None:
             arguments: dict[str, Any] = {}
         elif not isinstance(raw_arguments, dict):
-            return self._with_confirm_not_sent(
+            return self._with_direct_invocation_rejected(
                 name,
                 {},
                 error_response("invalid_arguments", "Tool arguments must be an object."),
@@ -292,12 +468,30 @@ class McpService:
         if tool is None:
             return error_response("unknown_tool", "Unknown tool.")
 
+        if tool.module in {"account", "partner", "trade"} and (
+            not isinstance(context, AuthenticatedInvocationContext)
+            or context.account_binding is None
+            or context.credential_binding is None
+        ):
+            return self._finish_tool(
+                tool,
+                arguments,
+                context if isinstance(context, AuthenticatedInvocationContext) else None,
+                self._with_direct_invocation_rejected(
+                    name,
+                    arguments,
+                    error_response(
+                        "unauthorized",
+                        "Complete authenticated invocation context is required for this tool.",
+                    ),
+                ),
+            )
         if tool.module == "trade" and not self.settings.trade_enabled:
             return self._finish_tool(
                 tool,
                 arguments,
                 context,
-                self._with_confirm_not_sent(
+                self._with_direct_invocation_rejected(
                     name,
                     arguments,
                     error_response(
@@ -307,26 +501,40 @@ class McpService:
                     ),
                 ),
             )
-        if tool.module in {"account", "partner", "trade"} and context is None:
-            return self._finish_tool(
-                tool,
-                arguments,
-                context,
-                self._with_confirm_not_sent(
-                    name,
+        if tool.module in {"account", "partner", "trade"}:
+            assert isinstance(context, AuthenticatedInvocationContext)
+            assert context.account_binding is not None
+            market = str(arguments.get("market") or "").strip().lower()
+            if market == "contract":
+                market = "futures"
+            if (
+                market in {"spot", "futures"}
+                and market not in context.account_binding.allowed_markets
+            ):
+                return self._finish_tool(
+                    tool,
                     arguments,
-                    error_response("unauthorized", "Tenant context is required for this tool."),
-                ),
-            )
+                    context,
+                    self._with_direct_invocation_rejected(
+                        name,
+                        arguments,
+                        error_response(
+                            "permission_denied",
+                            "Account binding does not allow the requested market.",
+                        ),
+                    ),
+                )
 
         try:
             validate_tool_arguments(arguments, tool.input_schema, defer_conditional=True)
         except SchemaValidationError as exc:
+            if tool.module == "broker":
+                return error_response("invalid_arguments", "The Broker OAuth request is invalid.")
             return self._finish_tool(
                 tool,
                 arguments,
                 context,
-                self._with_confirm_not_sent(
+                self._with_direct_invocation_rejected(
                     name,
                     arguments,
                     error_response("invalid_arguments", str(exc), details=exc.details),
@@ -337,30 +545,49 @@ class McpService:
         return self._finish_tool(tool, arguments, context, result)
 
     @staticmethod
-    def _with_confirm_not_sent(
+    def _with_direct_invocation_rejected(
         name: Any,
         arguments: dict[str, Any],
         result: dict[str, Any],
     ) -> dict[str, Any]:
-        outcome = (
-            not_sent_outcome_for_confirm(name, arguments, include_items=True)
-            if isinstance(name, str)
-            else None
+        del arguments
+        if not isinstance(name, str) or name not in _DIRECT_PREPARE_SPECS:
+            return result
+        original_error = result.get("error")
+        code = "invocation_rejected"
+        message = "The direct mutation invocation was rejected."
+        if isinstance(original_error, dict):
+            if isinstance(original_error.get("code"), str):
+                code = original_error["code"]
+            if isinstance(original_error.get("message"), str):
+                message = original_error["message"]
+        category = (
+            "authorization"
+            if code in {"unauthorized", "permission_denied"}
+            else "validation"
         )
-        if outcome is not None and "outcome" not in result:
-            result = dict(result)
-            result["outcome"] = outcome
-        return result
+        return {
+            "ok": False,
+            "action": _DIRECT_PREPARE_SPECS[name][0],
+            "outcome": {
+                "class": "invocation_rejected",
+                "write_attempted": False,
+                "grant_disposition": "unchanged",
+            },
+            "error": {
+                "code": code,
+                "message": message,
+                "category": category,
+                "retryable": False,
+            },
+        }
 
-    def _dispatch_tool(self, name: str, arguments: dict[str, Any], context: TenantContext | None) -> dict[str, Any]:
-        if name == "broker_oauth_generate_authorization_url":
-            if self.broker_oauth_adapter is None:
-                return error_response("adapter_not_configured", "Broker OAuth adapter is not configured.")
-            return generate_authorization_url(arguments, adapter=self.broker_oauth_adapter)
-        if name == "broker_oauth_exchange_code_for_api_key":
-            if self.broker_oauth_adapter is None:
-                return error_response("adapter_not_configured", "Broker OAuth adapter is not configured.")
-            return exchange_code_for_api_key(arguments, adapter=self.broker_oauth_adapter)
+    def _dispatch_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: AuthenticatedInvocationContext | None,
+    ) -> dict[str, Any]:
         if name == "market_get_symbol_price":
             return get_symbol_price(arguments, adapter=self.market_adapter)
         if name == "market_get_depth":
@@ -388,8 +615,17 @@ class McpService:
         if name == "market_get_catalog":
             return get_catalog(arguments, adapter=self.market_adapter)
 
+        if self._broker_workflow is not None:
+            if name == "broker_oauth_generate_authorization_url":
+                return self._broker_workflow.start(arguments)
+            if name == "broker_oauth_exchange_code_for_api_key":
+                return self._broker_workflow.exchange(arguments)
+
         if context is None:
-            return error_response("unauthorized", "Tenant context is required for this tool.")
+            return error_response(
+                "unauthorized",
+                "Authenticated invocation context is required for this tool.",
+            )
 
         if name == "account_get_balance":
             return get_balance(arguments, context, adapter=self.account_adapter)
@@ -430,59 +666,25 @@ class McpService:
                 return get_referral_assets(arguments, context, adapter=self.partner_adapter)
             if name == "partner_get_referral_deal_data":
                 return get_referral_deal_data(arguments, context, adapter=self.partner_adapter)
-        if name == "trade_preview_order":
-            return preview_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_preview_cancel_order":
-            return preview_cancel_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_preview_leverage":
-            return preview_leverage(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_preview_margin_mode":
-            return preview_margin_mode(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter)
-        if name == "trade_confirm_order":
-            return confirm_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        if name == "trade_confirm_cancel_order":
-            return confirm_cancel_order(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        if name == "trade_confirm_leverage":
-            return confirm_leverage(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        if name == "trade_confirm_margin_mode":
-            return confirm_margin_mode(arguments, context=context, trade_enabled=self.settings.trade_enabled, approval_codec=self.approval_codec, adapter=self.trade_adapter, execution_authorizer=self.execution_authorizer)
-        for phase in ("trade_preview_", "trade_confirm_"):
-            if not name.startswith(phase):
-                continue
-            action = name.removeprefix(phase)
-            if action in {
-                "batch_order",
-                "batch_cancel",
-                "cancel_scope",
-                "conditional_order",
-                "conditional_cancel",
-                "tp_sl",
-                "close_positions",
-                "position_margin",
-                "auto_append_margin",
-            }:
-                if phase == "trade_preview_":
-                    return preview_mutation(
-                        arguments,
-                        action=action,
-                        context=context,
-                        trade_enabled=self.settings.trade_enabled,
-                        approval_codec=self.approval_codec,
-                        adapter=self.trade_adapter,
-                    )
-                return confirm_mutation(
-                    arguments,
-                    action=action,
-                    context=context,
-                    trade_enabled=self.settings.trade_enabled,
-                    approval_codec=self.approval_codec,
-                    adapter=self.trade_adapter,
-                    execution_authorizer=self.execution_authorizer,
-                )
+        if name in _DIRECT_PREPARE_SPECS:
+            return _execute_direct_mutation(
+                tool_name=name,
+                arguments=arguments,
+                context=context,
+                adapter=self.trade_adapter,
+                grant_consumer=self.grant_consumer,
+                now=lambda: int(time.time() * 1000),
+            )
         return error_response("unknown_tool", "Unknown tool.")
 
-    def _finish_tool(self, tool: ToolDefinition, arguments: dict[str, Any], context: TenantContext | None, result: dict[str, Any]) -> dict[str, Any]:
-        if tool.module not in {"account", "broker", "partner", "trade"}:
+    def _finish_tool(
+        self,
+        tool: ToolDefinition,
+        arguments: dict[str, Any],
+        context: AuthenticatedInvocationContext | None,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        if tool.module not in {"account", "partner", "trade"}:
             return result
         event: dict[str, Any] = {
             "tool_name": tool.name,
@@ -490,26 +692,10 @@ class McpService:
             "permission": tool.permission,
             "success": bool(result.get("ok")),
         }
-        if tool.module == "trade" and confirm_action_for_tool(tool.name) is not None:
-            outcome = result.get("outcome")
-            event["success"] = False
-            if isinstance(outcome, dict):
-                outcome_class = outcome.get("class")
-                write_attempted = outcome.get("write_attempted")
-                if outcome_class in ("accepted", "definitive_rejection", "not_sent", "partial", "unknown") and isinstance(write_attempted, bool):
-                    event["outcome_class"] = outcome_class
-                    event["write_attempted"] = write_attempted
-                    event["success"] = bool(result.get("ok")) and outcome_class == "accepted"
         if context is not None:
             event.update(context.audit_dict())
         if not result.get("ok") and isinstance(result.get("error"), dict):
             event["error_code"] = result["error"].get("code")
-        try:
-            credential = CredentialContext.from_argument(arguments.get("credential"))
-        except CredentialError:
-            credential = None
-        if credential is not None:
-            event.update(credential.safe_audit_dict())
         try:
             self.audit_sink.record(event)
         except Exception as exc:  # Audit plumbing must not leak secrets or alter tool results.
@@ -522,15 +708,14 @@ def build_default_service(
     trade_enabled: bool | None = None,
     runtime_profile: str = "default",
     registry: ToolRegistry | None = None,
-    approval_binding: Mapping[str, Any] | None = None,
     market_adapter: MarketPriceAdapter | None = None,
-    broker_oauth_adapter: BrokerOAuthAdapter | None = None,
     account_adapter: AccountAdapter | None = None,
     partner_adapter: PartnerAdapter | None = None,
     secret_provider: SecretProvider | None = None,
     trade_adapter: TradeGuardAdapter | None = None,
-    execution_authorizer: ExecutionAuthorizer | None = None,
+    grant_consumer: GrantConsumer | None = None,
     audit_sink: AuditSink | None = None,
+    broker_workflow: BrokerOAuthWorkflow | None = None,
 ) -> McpService:
     if trade_enabled is not None and not isinstance(trade_enabled, bool):
         raise ValueError("trade_enabled must be a boolean.")
@@ -538,8 +723,20 @@ def build_default_service(
         settings = Settings(trade_enabled=bool(trade_enabled))
     elif trade_enabled is not None and trade_enabled != settings.trade_enabled:
         settings = replace(settings, trade_enabled=trade_enabled)
-    active_registry = registry or build_default_registry()
-    active_secret_provider = secret_provider or RequestSecretProvider()
+    if registry is not None:
+        active_registry = registry
+    else:
+        # Explicit adapter injection is a Python Host composition signal. A
+        # service built without injected private adapters remains public-only.
+        enabled_modules = {"market"}
+        if account_adapter is not None:
+            enabled_modules.add("account")
+        if partner_adapter is not None:
+            enabled_modules.add("partner")
+        if trade_adapter is not None:
+            enabled_modules.add("trade")
+        active_registry = build_default_registry(enabled_modules=enabled_modules)
+    active_secret_provider = secret_provider or UnconfiguredSecretProvider()
     active_market_adapter: MarketPriceAdapter
     if market_adapter is not None:
         active_market_adapter = market_adapter
@@ -568,38 +765,28 @@ def build_default_service(
     active_audit_sink = audit_sink
     if active_audit_sink is None:
         active_audit_sink = FileAuditSink(settings.audit_log_file) if settings.audit_log_file else LoggingAuditSink()
-    active_broker_oauth_adapter = broker_oauth_adapter
-    if active_broker_oauth_adapter is None and any(
-        active_registry.has_tool(name)
-        for name in (
-            "broker_oauth_generate_authorization_url",
-            "broker_oauth_exchange_code_for_api_key",
-        )
-    ):
-        active_broker_oauth_adapter = WeexBrokerOAuthAdapter(timeout_seconds=settings.account_timeout_seconds)
     active_partner_adapter = partner_adapter
     if active_partner_adapter is None and any(
         tool["_meta"]["com.weex/mcp"]["module"] == "partner"
         for tool in active_registry.list_tools()
     ):
-        active_partner_adapter = WeexPartnerRestAdapter(
-            secret_provider=active_secret_provider,
-            base_url=settings.spot_base_url,
-            timeout_seconds=settings.partner_timeout_seconds,
-            locale=settings.request_locale,
-        )
+        try:
+            active_partner_adapter = WeexPartnerRestAdapter(
+                secret_provider=active_secret_provider,
+                base_url=settings.spot_base_url,
+                timeout_seconds=settings.partner_timeout_seconds,
+                locale=settings.request_locale,
+            )
+        except PartnerAdapterError as exc:
+            # A valid Local User Spot route need not be a Partner origin.
+            if runtime_profile != "local_user" or exc.code != "partner_origin_invalid":
+                raise
 
     return McpService(
         settings=settings,
         runtime_profile=runtime_profile,
         registry=active_registry,
-        approval_codec=ApprovalTokenCodec(
-            secret=settings.approval_token_secret or secrets.token_urlsafe(48),
-            ttl_seconds=settings.approval_token_ttl_seconds,
-            binding=approval_binding,
-        ),
         market_adapter=active_market_adapter,
-        broker_oauth_adapter=active_broker_oauth_adapter,
         account_adapter=account_adapter
         or WeexAccountRestAdapter(
             secret_provider=active_secret_provider,
@@ -610,6 +797,7 @@ def build_default_service(
         ),
         partner_adapter=active_partner_adapter,
         trade_adapter=active_trade_adapter,
-        execution_authorizer=execution_authorizer or FailClosedExecutionAuthorizer(),
+        grant_consumer=grant_consumer or FailClosedGrantConsumer(),
         audit_sink=active_audit_sink,
+        broker_workflow=broker_workflow,
     )

@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class LocalRuntimeTests(unittest.TestCase):
@@ -24,28 +23,12 @@ class LocalRuntimeTests(unittest.TestCase):
         from weex_mcp.settings import Settings
 
         local = self._local_module()
-        with patch("weex_mcp.service.WeexBrokerOAuthAdapter") as broker_adapter:
-            service = local.build_local_user_service(
-                settings=Settings(trade_enabled=trade_enabled),
-                secret_provider=UnconfiguredSecretProvider(),
-                account_adapter=account_adapter,
-                partner_adapter=partner_adapter,
-            )
-        broker_adapter.assert_not_called()
-        return service
-
-    def test_local_service_starts_with_an_explicit_default_https_port(self):
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.settings import Settings
-
-        for host in ("api-spot.weex.com", "stg-openapi.weex.tech"):
-            with self.subTest(host=host):
-                local = self._local_module()
-                service = local.build_local_user_service(
-                    settings=Settings(spot_base_url=f"https://{host}:443"),
-                    secret_provider=UnconfiguredSecretProvider(),
-                )
-                self.assertEqual(service.partner_adapter.base_url, f"https://{host}")
+        return local.build_local_user_service(
+            settings=Settings(trade_enabled=trade_enabled),
+            secret_provider=UnconfiguredSecretProvider(),
+            account_adapter=account_adapter,
+            partner_adapter=partner_adapter,
+        )
 
     def test_local_service_projects_catalog_credentials_and_discovery(self):
         service = self._build_service(trade_enabled=False)
@@ -62,8 +45,10 @@ class LocalRuntimeTests(unittest.TestCase):
             7,
         )
 
-        credential = tools["account_get_balance"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual([variant["properties"]["type"]["const"] for variant in credential["oneOf"]], ["credential_ref"])
+        self.assertNotIn(
+            "credential",
+            tools["account_get_balance"]["inputSchema"]["properties"],
+        )
 
         discovered = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "local-discover", "method": "server/discover", "params": {}}
@@ -77,10 +62,13 @@ class LocalRuntimeTests(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": "local-disabled-trade",
                 "method": "tools/call",
-                "params": {"name": "trade_preview_order", "arguments": {}},
+                "params": {"name": "trade_place_order", "arguments": {}},
             }
         )
-        self.assertEqual(disabled_trade["result"]["structuredContent"]["error"]["code"], "module_disabled")
+        self.assertEqual(
+            disabled_trade["result"]["structuredContent"]["error"]["code"],
+            "unauthorized",
+        )
 
         for name in (
             "broker_oauth_generate_authorization_url",
@@ -99,6 +87,8 @@ class LocalRuntimeTests(unittest.TestCase):
                 self.assertEqual(called["error"]["code"], -32602)
 
     def test_local_plaintext_credential_is_rejected_before_account_adapter(self):
+        from tests.context_helpers import authenticated_context
+
         class AccountAdapter:
             calls = 0
 
@@ -126,7 +116,8 @@ class LocalRuntimeTests(unittest.TestCase):
                         },
                     },
                 },
-            }
+            },
+            context=authenticated_context(),
         )
 
         self.assertEqual(response["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
@@ -139,25 +130,102 @@ class LocalRuntimeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "local-trade-list", "method": "tools/list", "params": {}}
         )
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        self.assertEqual(len(names), 57)
-        self.assertEqual(sum(name.startswith("trade_") for name in names), 26)
+        self.assertEqual(len(names), 45)
+        self.assertEqual(sum(name.startswith("trade_") for name in names), 14)
         self.assertFalse(any(name.startswith("broker_oauth_") for name in names))
         self.assertEqual(sum(name.startswith("partner_") for name in names), 7)
 
         discovered = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "local-trade-discover", "method": "server/discover", "params": {}}
         )
-        self.assertIn("preview/confirm trading", discovered["result"]["instructions"])
+        self.assertIn("grant-authorized direct trading", discovered["result"]["instructions"])
         self.assertIn("read-only Partner queries", discovered["result"]["instructions"])
         self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
 
+    def test_spot_origins_without_partner_still_keep_local_user_operational(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.partner import PartnerAdapterError
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.settings import Settings
+
+        context = authenticated_context()
+
+        def call(service, name, arguments, *, invocation_context=None):
+            response = service.handle_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": name,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+                context=invocation_context,
+            )
+            return response["result"]["structuredContent"]
+
+        for spot_origin, trade_enabled, tool_count in (
+            ("https://api-spot.weex.com:443", False, 31),
+            ("https://custom-spot.weex.com", False, 31),
+            ("https://custom-spot.weex.com", True, 45),
+            ("https://api-spot.weex.com:444", False, 31),
+            ("https://example.weex.tech:443", False, 31),
+        ):
+            with self.subTest(spot_origin=spot_origin, trade_enabled=trade_enabled):
+                secret_provider = Mock()
+                secret_provider.resolve.return_value = ResolvedWeexCredential(
+                    key_id="test-id",
+                    api_key="test-key",
+                    api_secret="test-secret",
+                    api_passphrase="test-passphrase",
+                    permissions=frozenset({"accountDetails"}),
+                    fingerprint="fp_credential",
+                    valid_until=context.credential_binding.valid_until,
+                )
+                with (
+                    patch("weex_mcp.adapters.market._default_transport", return_value=b'{"serverTime":42}') as market,
+                    patch(
+                        "weex_mcp.adapters.account._default_transport", return_value=b'{"balances":[]}',
+                    ) as account,
+                    patch("weex_mcp.adapters.partner._default_transport") as partner,
+                ):
+                    try:
+                        service = self._local_module().build_local_user_service(
+                            settings=Settings(spot_base_url=spot_origin, trade_enabled=trade_enabled),
+                            secret_provider=secret_provider,
+                        )
+                    except PartnerAdapterError as exc:
+                        self.fail(f"Partner origin policy prevented Local User assembly: {exc.code}")
+
+                    listed = service.handle_jsonrpc(
+                        {"jsonrpc": "2.0", "id": "local-list", "method": "tools/list", "params": {}}
+                    )
+                    self.assertEqual(len(listed["result"]["tools"]), tool_count)
+                    self.assertTrue(call(service, "market_get_server_time", {"market": "spot"})["ok"])
+                    self.assertEqual(market.call_args.args[0], f"{spot_origin}/api/v3/time")
+
+                    unavailable = call(service, "partner_verify_referrals", {"user_ids": ["1"]}, invocation_context=context)
+                    self.assertEqual(unavailable["error"]["code"], "adapter_not_configured")
+                    secret_provider.resolve.assert_not_called()
+                    partner.assert_not_called()
+
+                    balance = call(
+                        service, "account_get_balance", {"market": "spot", "trading_mode": "live"},
+                        invocation_context=context,
+                    )
+                    self.assertTrue(balance["ok"], balance.get("error"))
+                    prepared_request = account.call_args.args[0]
+                    self.assertEqual(prepared_request["url"], f"{spot_origin}/api/v3/account")
+                    self.assertTrue(prepared_request["headers"]["ACCESS-SIGN"])
+
     def test_local_partner_schema_is_ref_only_and_dispatches_injected_adapter(self):
+        from tests.context_helpers import authenticated_context
+
         class PartnerAdapter:
             calls = 0
 
             def verify_referrals(self, **kwargs):
                 self.calls += 1
-                self.credential = kwargs["credential_argument"]
+                self.context = kwargs["context"]
                 return {
                     "endpoint": "partner.verify-referrals",
                     "method": "GET",
@@ -176,10 +244,9 @@ class LocalRuntimeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "partner-list", "method": "tools/list", "params": {}}
         )
         tools = {tool["name"]: tool for tool in listed["result"]["tools"]}
-        credential = tools["partner_verify_referrals"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual(
-            [variant["properties"]["type"]["const"] for variant in credential["oneOf"]],
-            ["credential_ref"],
+        self.assertNotIn(
+            "credential",
+            tools["partner_verify_referrals"]["inputSchema"]["properties"],
         )
         response = service.handle_jsonrpc(
             {
@@ -189,15 +256,15 @@ class LocalRuntimeTests(unittest.TestCase):
                 "params": {
                     "name": "partner_verify_referrals",
                     "arguments": {
-                        "credential": {"type": "credential_ref", "key_id": "key", "ref": "ref"},
                         "user_ids": ["1"],
                     },
                 },
-            }
+            },
+            context=authenticated_context(),
         )
         self.assertTrue(response["result"]["structuredContent"]["ok"])
         self.assertEqual(adapter.calls, 1)
-        self.assertEqual(adapter.credential["ref"], "ref")
+        self.assertEqual(adapter.context.credential_binding.binding_id, "credref_a")
 
         plaintext = service.handle_jsonrpc(
             {
@@ -216,95 +283,11 @@ class LocalRuntimeTests(unittest.TestCase):
                         "user_ids": ["1"],
                     },
                 },
-            }
+            },
+            context=authenticated_context(),
         )
         self.assertEqual(plaintext["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
         self.assertEqual(adapter.calls, 1)
-
-    def test_local_approval_binding_is_route_bound_and_cross_instance_stable(self):
-        from weex_mcp.approval_token import ApprovalTokenError
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.settings import Settings
-
-        local = self._local_module()
-        settings = Settings(
-            trade_enabled=True,
-            approval_token_secret="s" * 32,
-            spot_base_url="https://local-spot.weex.tech/",
-            futures_base_url="https://local-futures.weex.tech/",
-        )
-        first = local.build_local_user_service(
-            settings=settings,
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        second = local.build_local_user_service(
-            settings=settings,
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        token = first.approval_codec.issue(
-            action="order",
-            credential_fingerprint="fp_credential",
-            summary={"action": "order"},
-            risk={"status": "review_required"},
-            risk_signature="risk-1",
-        )
-
-        claims = second.approval_codec.verify(token)
-        self.assertEqual(claims["binding"].get("host_kind"), "local_user")
-        self.assertTrue(str(claims["binding"].get("route_fingerprint") or "").startswith("fp_"))
-        serialized_binding = json.dumps(claims["binding"], sort_keys=True)
-        self.assertNotIn(settings.spot_base_url, serialized_binding)
-        self.assertNotIn(settings.futures_base_url, serialized_binding)
-
-        changed_route = local.build_local_user_service(
-            settings=Settings(
-                trade_enabled=True,
-                approval_token_secret="s" * 32,
-                spot_base_url="https://other-spot.weex.tech",
-                futures_base_url=settings.futures_base_url,
-            ),
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        with self.assertRaises(ApprovalTokenError):
-            changed_route.approval_codec.verify(token)
-
-    def test_same_secret_local_token_is_rejected_by_broker_composition(self):
-        from weex_mcp.approval_token import ApprovalTokenError
-        from weex_mcp.cloud import build_cloud_app
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.settings import Settings
-
-        local = self._local_module()
-        origin_settings = Settings(
-            trade_enabled=True,
-            approval_token_secret="s" * 32,
-            spot_base_url="https://api-spot.weex.com",
-            futures_base_url="https://api-contract.weex.com",
-        )
-        local_service = local.build_local_user_service(
-            settings=origin_settings,
-            secret_provider=UnconfiguredSecretProvider(),
-        )
-        token = local_service.approval_codec.issue(
-            action="order",
-            credential_fingerprint="fp_credential",
-            summary={"action": "order"},
-            risk={"status": "review_required"},
-            risk_signature="risk-1",
-        )
-        environment = {
-            "WEEX_APPROVAL_TOKEN_SECRET": "s" * 32,
-            "WEEX_SERVICE_AUTH_TOKEN": "t" * 32,
-            "WEEX_TRADE_ENABLED": "true",
-            "WEEX_SPOT_BASE_URL": origin_settings.spot_base_url,
-            "WEEX_FUTURES_BASE_URL": origin_settings.futures_base_url,
-        }
-        with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
-            broker_service = build_cloud_app(environment)
-
-        with self.assertRaises(ApprovalTokenError):
-            broker_service.approval_codec.verify(token)
-
 
 if __name__ == "__main__":
     unittest.main()

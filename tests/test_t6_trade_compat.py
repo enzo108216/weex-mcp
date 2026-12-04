@@ -8,12 +8,12 @@ from urllib.error import HTTPError
 
 
 class T6TradeCompatibilityTests(unittest.TestCase):
-    def test_futures_batch_schema_accepts_attached_tp_sl_but_spot_rejects_it(self) -> None:
-        from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
+    def test_direct_batch_schema_accepts_futures_tp_sl_but_spot_rejects_it(self) -> None:
+        from jsonschema import Draft202012Validator, ValidationError
+
         from weex_mcp.tool_registry import build_default_registry
 
         tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
-        credential = {"type": "credential_ref", "key_id": "key", "ref": "ref"}
         item = {
             "symbol": "BTCUSDT",
             "side": "BUY",
@@ -28,42 +28,33 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             "tp_working_type": "MARK_PRICE",
             "sl_working_type": "CONTRACT_PRICE",
         }
-        preview = {
+        arguments = {
             "market": "futures",
             "trading_mode": "live",
             "orders": [item],
-            "credential": credential,
         }
-        validate_tool_arguments(
-            preview,
-            tools["trade_preview_batch_order"]["inputSchema"],
-        )
-        validate_tool_arguments(
-            preview
-            | {
-                "preview_id": "preview",
-                "confirmation": {"accepted": True},
-            },
-            tools["trade_confirm_batch_order"]["inputSchema"],
-        )
+        schema = tools["trade_place_batch_orders"]["inputSchema"]
+        Draft202012Validator(schema).validate(arguments)
 
         spot_item = dict(item)
         spot_item.pop("position_side")
-        with self.assertRaises(SchemaValidationError):
-            validate_tool_arguments(
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(schema).validate(
                 {
                     "market": "spot",
                     "trading_mode": "live",
                     "orders": [spot_item],
-                    "credential": credential,
                 },
-                tools["trade_preview_batch_order"]["inputSchema"],
             )
 
     def test_futures_batch_preview_and_confirm_preserve_attached_tp_sl_body(self) -> None:
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
-        from weex_mcp.tenant_context import TenantContext
+        from weex_mcp.secret_provider import (
+            ResolvedWeexCredential,
+            UnconfiguredSecretProvider,
+        )
         from weex_mcp.trade_execution import TradeExecution
 
         class RulesAdapter:
@@ -89,22 +80,20 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             calls.append(prepared)
             return b'[{"clientOrderId":"batch-1","orderId":"1","success":true}]'
 
-        provider = RequestSecretProvider()
-        credential_argument = {
-            "type": "plaintext",
-            "api_key": "AK_TEST",
-            "api_secret": "SK_TEST",
-            "api_passphrase": "PP_TEST",
-        }
-        context = TenantContext(
+        provider = UnconfiguredSecretProvider()
+        context = authenticated_context(
             tenant_id="tenant",
             user_id="user",
             session_id="session",
         )
-        resolved = provider.resolve(
-            credential_argument=credential_argument,
-            context=context,
-            required_permission="TRADE",
+        resolved = ResolvedWeexCredential(
+            key_id="key-test",
+            api_key="AK_TEST",
+            api_secret="SK_TEST",
+            api_passphrase="PP_TEST",
+            permissions=frozenset({"futuresTrading"}),
+            fingerprint=context.credential_binding.credential_fingerprint,
+            valid_until=context.credential_binding.valid_until,
         )
         adapter = WeexTradeRestAdapter(
             secret_provider=provider,
@@ -136,8 +125,7 @@ class T6TradeCompatibilityTests(unittest.TestCase):
             action="batch_order",
             arguments=arguments,
             credential=resolved,
-            credential_argument=credential_argument,
-            context=context,
+                        context=context,
         )
         execution = TradeExecution(
             action="batch_order",
@@ -151,8 +139,7 @@ class T6TradeCompatibilityTests(unittest.TestCase):
         result = adapter.confirm_mutation(
             execution=execution,
             credential=resolved,
-            credential_argument=credential_argument,
-            context=context,
+                        context=context,
         )
 
         body = calls[0]["body"]["batchOrders"][0]
@@ -169,7 +156,6 @@ class T6TradeCompatibilityTests(unittest.TestCase):
         service = build_default_service(
             settings=Settings(
                 trade_enabled=True,
-                approval_token_secret="a" * 32,
                 request_locale="zh-CN",
             )
         )
@@ -178,11 +164,11 @@ class T6TradeCompatibilityTests(unittest.TestCase):
 
     def test_trade_adapter_uses_effective_locale_for_signed_precheck(self) -> None:
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
 
         prepared_requests: list[dict[str, object]] = []
         adapter = WeexTradeRestAdapter(
-            secret_provider=RequestSecretProvider(),
+            secret_provider=UnconfiguredSecretProvider(),
             locale="zh-CN",
             transport=lambda prepared, _timeout: (
                 prepared_requests.append(prepared) or b'{"canTrade":true}'

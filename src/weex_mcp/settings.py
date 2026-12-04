@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from . import __version__
-from .adapters.market import FUTURES_BASE_URL, SPOT_BASE_URL
+from .adapters.market import FUTURES_BASE_URL, FUTURES_STANDARD_DEMO_ORIGINS, SPOT_BASE_URL
 
 
 class SettingsError(ValueError):
@@ -24,8 +24,6 @@ class Settings:
     """
 
     trade_enabled: bool = False
-    approval_token_secret: str = field(default="", repr=False)
-    approval_token_ttl_seconds: int = 300
     server_name: str = "weex-mcp"
     server_version: str = __version__
     protocol_version: str = "2026-07-28"
@@ -45,11 +43,6 @@ class Settings:
     def __post_init__(self) -> None:
         if not isinstance(self.trade_enabled, bool):
             raise SettingsError("trade_enabled must be a boolean.")
-        if not isinstance(self.approval_token_secret, str):
-            raise SettingsError("approval_token_secret must be a string.")
-        if self.approval_token_secret and len(self.approval_token_secret.encode("utf-8")) < 32:
-            raise SettingsError("approval_token_secret must be at least 32 bytes.")
-        _validate_positive_int(self.approval_token_ttl_seconds, "approval_token_ttl_seconds")
         object.__setattr__(self, "server_name", _normalize_non_empty_text(self.server_name, "server_name"))
         object.__setattr__(self, "server_version", _normalize_non_empty_text(self.server_version, "server_version"))
         object.__setattr__(
@@ -80,16 +73,14 @@ class Settings:
             "allowed_origins",
             _normalize_allowed_origins(self.allowed_origins, "allowed_origins"),
         )
-        object.__setattr__(
-            self,
-            "spot_base_url",
-            _normalize_https_origin(self.spot_base_url, "WEEX_SPOT_BASE_URL"),
-        )
-        object.__setattr__(
-            self,
-            "futures_base_url",
-            _normalize_https_origin(self.futures_base_url, "WEEX_FUTURES_BASE_URL"),
-        )
+        spot_origin = _normalize_https_origin(self.spot_base_url, "WEEX_SPOT_BASE_URL")
+        if _uses_futures_demo_host(spot_origin):
+            raise SettingsError("The futures simulation origin cannot be used as WEEX_SPOT_BASE_URL.")
+        object.__setattr__(self, "spot_base_url", spot_origin)
+        futures_origin = _normalize_https_origin(self.futures_base_url, "WEEX_FUTURES_BASE_URL")
+        if _uses_futures_demo_host(futures_origin) and futures_origin not in FUTURES_STANDARD_DEMO_ORIGINS:
+            raise SettingsError("Use a canonical futures simulation origin.")
+        object.__setattr__(self, "futures_base_url", futures_origin)
         if not isinstance(self.audit_log_file, str):
             raise SettingsError("audit_log_file must be a string.")
         object.__setattr__(self, "audit_log_file", self.audit_log_file.strip())
@@ -104,19 +95,14 @@ class Settings:
         """Build settings from ``WEEX_*`` environment variables.
 
         Embedded callers may keep the dataclass defaults. Cloud callers use
-        ``require_cloud=True`` so shared signing and service-auth secrets fail
-        closed before the server starts.
+        ``require_cloud=True`` so the service bearer secret fails closed before
+        the server starts.
         """
 
         source = os.environ if environ is None else environ
         defaults = cls()
-        approval_secret = source.get("WEEX_APPROVAL_TOKEN_SECRET", defaults.approval_token_secret)
         service_auth_token = source.get("WEEX_SERVICE_AUTH_TOKEN", defaults.service_auth_token)
 
-        if approval_secret and len(approval_secret.encode("utf-8")) < 32:
-            raise SettingsError("WEEX_APPROVAL_TOKEN_SECRET must be at least 32 bytes.")
-        if require_cloud and not approval_secret:
-            raise SettingsError("WEEX_APPROVAL_TOKEN_SECRET is required for cloud mode and must be at least 32 bytes.")
         if service_auth_token:
             _validate_service_auth_token(service_auth_token, "WEEX_SERVICE_AUTH_TOKEN")
         if require_cloud and not service_auth_token:
@@ -128,12 +114,6 @@ class Settings:
 
         return cls(
             trade_enabled=_parse_bool(source, "WEEX_TRADE_ENABLED", defaults.trade_enabled),
-            approval_token_secret=approval_secret,
-            approval_token_ttl_seconds=_parse_positive_int(
-                source,
-                "WEEX_APPROVAL_TOKEN_TTL_SECONDS",
-                defaults.approval_token_ttl_seconds,
-            ),
             server_name=server_name,
             server_version=defaults.server_version,
             protocol_version=defaults.protocol_version,
@@ -265,6 +245,17 @@ def _parse_non_negative_float(source: Mapping[str, str], name: str, default: flo
     if not math.isfinite(value) or value < 0:
         raise SettingsError(f"{name} must be a non-negative finite number.")
     return value
+
+
+def _uses_futures_demo_host(origin: str) -> bool:
+    hostname = urlsplit(origin).hostname
+    if hostname is None:
+        return False
+    try:
+        canonical = hostname.encode("idna").decode("ascii").rstrip(".")
+    except UnicodeError:
+        return False
+    return canonical in {urlsplit(value).hostname for value in FUTURES_STANDARD_DEMO_ORIGINS}
 
 
 def _normalize_https_origin(value: str, name: str) -> str:

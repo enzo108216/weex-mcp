@@ -6,19 +6,30 @@ import hmac
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..secret_provider import ResolvedWeexCredential, SecretProvider
-from ..tenant_context import TenantContext
-from ..trade_execution import TradeExecution, canonical_payload_hash
-from .market import MarketPriceAdapter, WeexMarketRestAdapter
+from ..invocation_context import AuthenticatedInvocationContext
+from ..secret_provider import (
+    ResolvedWeexCredential,
+    SecretProvider,
+    SecretProviderError,
+    resolve_bound_credential,
+    validate_resolved_credential,
+)
+from ..trade_execution import (
+    DIRECT_PRECONDITION_POLICIES,
+    TradeExecution,
+    canonical_object_digest,
+    canonical_payload_hash,
+)
+from .market import FUTURES_STANDARD_DEMO_ORIGINS, MarketPriceAdapter, WeexMarketRestAdapter
 from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
-from .trade_guard import TradeMutationError, _normalize_order_id, mutation_outcome
+from .trade_guard import TradeMutationError, _aggregate_item_class, _ProvenPrewriteRejection, mutation_outcome
 
 SPOT_BASE_URL = "https://api-spot.weex.com"
 FUTURES_BASE_URL = "https://api-contract.weex.com"
@@ -28,17 +39,35 @@ FUTURES_DEMO_ORDER_PATH = "/capi/v3/sim/order"
 FUTURES_LEVERAGE_PATH = "/capi/v3/account/leverage"
 FUTURES_MARGIN_MODE_PATH = "/capi/v3/account/marginType"
 FUTURES_SYMBOL_CONFIG_PATH = "/capi/v3/account/symbolConfig"
+SPOT_ACCOUNT_CONFIG_PATH = "/api/v3/account"
+FUTURES_ACCOUNT_CONFIG_PATH = "/capi/v3/account/accountConfig"
 SPOT_BATCH_ORDER_PATH = "/api/v3/order/batch"
 FUTURES_BATCH_ORDER_PATH = "/capi/v3/batchOrders"
 SPOT_CANCEL_SCOPE_PATH = "/api/v3/openOrders"
 FUTURES_CANCEL_SCOPE_PATH = "/capi/v3/allOpenOrders"
 FUTURES_ALGO_SCOPE_PATH = "/capi/v3/algoOpenOrders"
+FUTURES_OPEN_ORDERS_PATH = "/capi/v3/openOrders"
+FUTURES_OPEN_ALGO_ORDERS_PATH = "/capi/v3/openAlgoOrders"
 FUTURES_ALGO_ORDER_PATH = "/capi/v3/algoOrder"
 FUTURES_PLACE_TP_SL_PATH = "/capi/v3/placeTpSlOrder"
 FUTURES_MODIFY_TP_SL_PATH = "/capi/v3/modifyTpSlOrder"
 FUTURES_CLOSE_POSITIONS_PATH = "/capi/v3/closePositions"
 FUTURES_POSITION_MARGIN_PATH = "/capi/v3/account/positionMargin"
 FUTURES_AUTO_APPEND_MARGIN_PATH = "/capi/v3/account/modifyAutoAppendMargin"
+_PREWRITE_DENIAL_PLACEMENTS = frozenset({
+    ("spot", "order", SPOT_ORDER_PATH),
+    ("spot", "batch_order", SPOT_BATCH_ORDER_PATH),
+    ("futures", "order", FUTURES_ORDER_PATH),
+    ("futures", "batch_order", FUTURES_BATCH_ORDER_PATH),
+    ("futures", "conditional_order", FUTURES_ALGO_ORDER_PATH),
+    ("futures", "tp_sl", FUTURES_PLACE_TP_SL_PATH),
+})
+# OpenAPI V3 CommonErrorCode: these statuses originate in checks before the
+# placement endpoint runs. Auth errors also mapped from gRPC are excluded.
+_PREWRITE_DENIAL_HTTP_STATUS = {
+    -1044: 401, -1046: 401, -1049: 401,
+    -1052: 403, -1056: 403, -1060: 403,
+}
 
 _EXPLICIT_LEVERAGE_FIELD_MAP = (
     ("cross_leverage", "crossLeverage"),
@@ -46,16 +75,13 @@ _EXPLICIT_LEVERAGE_FIELD_MAP = (
     ("isolated_short_leverage", "isolatedShortLeverage"),
 )
 FUTURES_POSITIONS_PATH = "/capi/v3/account/position/allPosition"
+_FUTURES_OPEN_ORDER_PAGE_SIZE = 100
 SPOT_USDT_MIN_ORDER_VALUE = Decimal("5")
 FUTURES_HTTP_200_SUCCESS_PATHS = {
     FUTURES_MARGIN_MODE_PATH,
     FUTURES_POSITION_MARGIN_PATH,
     FUTURES_AUTO_APPEND_MARGIN_PATH,
 }
-_CANCEL_UNKNOWN_MARKERS = frozenset({
-    "UNKNOWN", "UNRECOGNIZED", "UNKNOWN_ORDER_CANCEL_RESULT", "FAILED_ORDER_UNKNOWN_STATUS",
-})
-_CANCEL_REJECTION_MARKERS = frozenset({"FAILED_ORDER_NOT_FOUND", "FAILED_ORDER_FILLED"})
 
 PreparedTransport = Callable[[dict[str, Any], float], bytes]
 
@@ -119,11 +145,12 @@ class WeexTradeRestAdapter:
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        self._credential_for_request(credential, credential_argument, context)
-        binding = build_trade_request_binding("order", arguments)
+        self._credential_for_request(credential, context)
+        binding = build_trade_request_binding(
+            "order", arguments, futures_base_url=self.futures_base_url,
+        )
         market = str(binding["market"])
         trading_mode = str(binding["trading_mode"])
         body = dict(binding["body"])
@@ -131,13 +158,16 @@ class WeexTradeRestAdapter:
             arguments.get("symbol"),
             market=market,
             trading_mode=trading_mode,
+            futures_base_url=self.futures_base_url,
         )
         symbol_rule = _find_symbol_rule(
             self.market_adapter.get_exchange_info(market=market, symbol=catalog_symbol),
             symbol=catalog_symbol,
             market=market,
         )
-        _validate_order_rules(body, symbol_rule, market=market)
+        _validate_order_rules(
+            body, symbol_rule, market=market, apply_market_open_limit=binding["path"] == FUTURES_ORDER_PATH,
+        )
         return _preview(
             action="order",
             market=market,
@@ -154,8 +184,7 @@ class WeexTradeRestAdapter:
         *,
         execution: TradeExecution,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         body = dict(execution.summary.get("request_body") or {})
         endpoint = str(execution.summary.get("endpoint") or "")
@@ -163,8 +192,11 @@ class WeexTradeRestAdapter:
         try:
             if execution.summary.get("action") not in (None, "order"):
                 raise ValueError("Execution action is not an order.")
-            _validate_execution_order(execution.market, execution.trading_mode, endpoint, body)
-            credential = self._credential_for_request(credential, credential_argument, context)
+            _validate_execution_order(
+                execution.market, execution.trading_mode, endpoint, body,
+                futures_base_url=self.futures_base_url,
+            )
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         payload = self._request(
@@ -176,7 +208,6 @@ class WeexTradeRestAdapter:
             credential=credential,
             mutation_action="order",
             mutation_details=mutation_details,
-            write_deadline_error=execution._write_deadline_error,
         )
         try:
             result = _normalize_order_confirm_result(
@@ -202,10 +233,9 @@ class WeexTradeRestAdapter:
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        self._credential_for_request(credential, credential_argument, context)
+        self._credential_for_request(credential, context)
         binding = build_trade_request_binding("cancel_order", arguments)
         return _preview(
             action="cancel_order",
@@ -221,8 +251,7 @@ class WeexTradeRestAdapter:
         *,
         execution: TradeExecution,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         path = str(execution.summary.get("endpoint") or "")
         query = {str(k): str(v) for k, v in dict(execution.summary.get("request_query") or {}).items()}
@@ -232,11 +261,7 @@ class WeexTradeRestAdapter:
                 raise ValueError("Execution action is not a cancel_order.")
             if path not in {SPOT_ORDER_PATH, FUTURES_ORDER_PATH} or execution.trading_mode != "live":
                 raise ValueError("Execution endpoint is not a supported live cancel endpoint.")
-            has_order_id = query.get("orderId") not in (None, "")
-            has_client_order_id = query.get("origClientOrderId") not in (None, "")
-            if has_order_id == has_client_order_id:
-                raise ValueError("Exactly one cancel-order identity is required.")
-            credential = self._credential_for_request(credential, credential_argument, context)
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         payload = self._request(
@@ -248,7 +273,6 @@ class WeexTradeRestAdapter:
             credential=credential,
             mutation_action="cancel_order",
             mutation_details=mutation_details,
-            write_deadline_error=execution._write_deadline_error,
         )
         try:
             result = _normalize_cancel_confirm_result(
@@ -274,35 +298,47 @@ class WeexTradeRestAdapter:
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        resolved_credential = self._credential_for_request(credential, credential_argument, context)
+        resolved_credential = self._credential_for_request(credential, context)
         market, trading_mode = _normalize_market_mode(arguments)
         if market != "futures" or trading_mode != "live":
             raise ValueError("Leverage endpoint only supports live futures.")
         symbol = _normalize_symbol(arguments.get("symbol"))
-        symbol_rule = _find_symbol_rule(
-            self.market_adapter.get_exchange_info(market="futures", symbol=symbol),
-            symbol=symbol,
-            market="futures",
-        )
         explicit_fields = [
             (source, target)
             for source, target in _EXPLICIT_LEVERAGE_FIELD_MAP
             if source in arguments
         ]
         if explicit_fields:
-            for source, _target in explicit_fields:
-                _validate_leverage_rule(
-                    _positive_decimal(arguments.get(source), source),
-                    symbol_rule,
-                )
-        else:
-            _validate_leverage_rule(
-                _positive_decimal(arguments.get("leverage"), "leverage"),
-                symbol_rule,
+            binding = build_trade_request_binding("update_leverage", arguments)
+            explicit_body = dict(binding["body"])
+            symbol_rule = _find_symbol_rule(
+                self.market_adapter.get_exchange_info(market="futures", symbol=symbol),
+                symbol=symbol,
+                market="futures",
             )
+            for _source, target in explicit_fields:
+                _validate_leverage_rule(str(explicit_body[target]), symbol_rule)
+            preview = _preview(
+                action="update_leverage",
+                market=market,
+                trading_mode=trading_mode,
+                endpoint=str(binding["path"]),
+                body=explicit_body,
+                risk_alerts=["leverage_change_requires_confirmation"],
+            )
+            preview["summary"]["leverage_mode"] = "explicit_atomic"
+            return preview
+
+        leverage = _positive_decimal(arguments.get("leverage"), "leverage")
+        symbol_rule = _find_symbol_rule(
+            self.market_adapter.get_exchange_info(market="futures", symbol=symbol),
+            symbol=symbol,
+            market="futures",
+        )
+        _validate_leverage_rule(leverage, symbol_rule)
+        _normalize_margin_mode(arguments.get("margin_mode"))
         current_leverages = _extract_symbol_leverages(
             self._request(
                 market="futures",
@@ -319,7 +355,7 @@ class WeexTradeRestAdapter:
             arguments,
             current_leverages=current_leverages,
         )
-        preview = _preview(
+        return _preview(
             action="update_leverage",
             market=market,
             trading_mode=trading_mode,
@@ -327,23 +363,18 @@ class WeexTradeRestAdapter:
             body=dict(binding["body"]),
             risk_alerts=["leverage_change_requires_confirmation"],
         )
-        preview["summary"]["leverage_mode"] = (
-            "explicit_current_mode" if explicit_fields else "simple_current_mode"
-        )
-        return preview
 
-    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
-        return self._confirm_mutation(execution=execution, expected_action="update_leverage", endpoint=FUTURES_LEVERAGE_PATH, credential=credential, credential_argument=credential_argument, context=context)
+    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
+        return self._confirm_mutation(execution=execution, expected_action="update_leverage", endpoint=FUTURES_LEVERAGE_PATH, credential=credential, context=context)
 
     def preview_margin_mode(
         self,
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        self._credential_for_request(credential, credential_argument, context)
+        self._credential_for_request(credential, context)
         market, trading_mode = _normalize_market_mode(arguments)
         if market != "futures" or trading_mode != "live":
             raise ValueError("Margin mode endpoint only supports live futures.")
@@ -364,8 +395,8 @@ class WeexTradeRestAdapter:
             risk_alerts=["margin_mode_change_requires_confirmation"],
         )
 
-    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
-        return self._confirm_mutation(execution=execution, expected_action="change_margin_mode", endpoint=FUTURES_MARGIN_MODE_PATH, credential=credential, credential_argument=credential_argument, context=context)
+    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
+        return self._confirm_mutation(execution=execution, expected_action="change_margin_mode", endpoint=FUTURES_MARGIN_MODE_PATH, credential=credential, context=context)
 
     def preview_mutation(
         self,
@@ -373,10 +404,9 @@ class WeexTradeRestAdapter:
         action: str,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
-        resolved = self._credential_for_request(credential, credential_argument, context)
+        resolved = self._credential_for_request(credential, context)
         market, trading_mode = _normalize_market_mode(arguments)
         if trading_mode != "live":
             raise ValueError("Extended trade mutations only support live trading_mode.")
@@ -416,13 +446,82 @@ class WeexTradeRestAdapter:
             )
         return builder(**builder_arguments)
 
+    def _preview_direct_close_positions(
+        self,
+        *,
+        arguments: dict[str, Any],
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+    ) -> dict[str, Any]:
+        resolved = self._credential_for_request(credential, context)
+        market, trading_mode = _normalize_market_mode(arguments)
+        if market != "futures" or trading_mode != "live":
+            raise ValueError("Position close only supports live futures.")
+        binding = build_trade_request_binding("close_positions", arguments)
+        return self._preview_close_positions(
+            arguments=arguments,
+            binding=binding,
+            credential=resolved,
+            allow_empty_dynamic_scope=True,
+        )
+
+    def prepare_direct_facts(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        legacy_arguments: dict[str, Any],
+        execution: TradeExecution,
+        credential: ResolvedWeexCredential,
+        context: AuthenticatedInvocationContext,
+        observed_at: int,
+    ) -> dict[str, Any]:
+        validate_resolved_credential(context, credential)
+        return _build_direct_prepare_facts(
+            adapter=self,
+            tool_name=tool_name,
+            arguments=arguments,
+            legacy_arguments=legacy_arguments,
+            execution=execution,
+            credential=credential,
+            observed_at=observed_at,
+        )
+
     def confirm_mutation(
         self,
         *,
         execution: TradeExecution,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
+    ) -> dict[str, Any]:
+        return self._confirm_extended_mutation(
+            execution=execution,
+            credential=credential,
+            context=context,
+            allow_empty_dynamic_scope=False,
+        )
+
+    def _confirm_direct_mutation(
+        self,
+        *,
+        execution: TradeExecution,
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+    ) -> dict[str, Any]:
+        return self._confirm_extended_mutation(
+            execution=execution,
+            credential=credential,
+            context=context,
+            allow_empty_dynamic_scope=True,
+        )
+
+    def _confirm_extended_mutation(
+        self,
+        *,
+        execution: TradeExecution,
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+        allow_empty_dynamic_scope: bool,
     ) -> dict[str, Any]:
         action = execution.action
         endpoint = str(execution.summary.get("endpoint") or "")
@@ -445,9 +544,17 @@ class WeexTradeRestAdapter:
             raw_binding = execution.summary.get(binding_field)
             if not isinstance(raw_binding, dict):
                 raise ValueError("Execution request binding is invalid.")
-            binding = raw_binding
+            binding = (
+                _normalize_json_long_binding(
+                    action=action,
+                    market=execution.market,
+                    binding=raw_binding,
+                )
+                if binding_field == "request_body"
+                else raw_binding
+            )
             mutation_details = _mutation_identity_details(action=action, request_binding=binding)
-            credential = self._credential_for_request(credential, credential_argument, context)
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         position_before: dict[str, Any] | None = None
@@ -474,7 +581,6 @@ class WeexTradeRestAdapter:
             credential=credential,
             mutation_action=action,
             mutation_details=mutation_details,
-            write_deadline_error=execution._write_deadline_error,
         )
         try:
             result = _normalize_mutation_result(
@@ -483,6 +589,16 @@ class WeexTradeRestAdapter:
                 endpoint=endpoint,
                 request_binding=binding,
                 payload=payload,
+                allow_empty_dynamic_scope=(
+                    allow_empty_dynamic_scope
+                    and (
+                        action == "cancel_scope"
+                        or (
+                            action == "close_positions"
+                            and "positionId" not in binding
+                        )
+                    )
+                ),
             )
             if action == "position_margin":
                 assert margin_before is not None
@@ -524,20 +640,22 @@ class WeexTradeRestAdapter:
                 message="WEEX mutation result is unknown after submission.",
                 details=_merge_safe_details(mutation_details, **safe_details),
             ) from exc
-        outcome = _accepted_mutation_outcome(
-            action=action,
-            result=result,
-            request_binding=binding,
-        )
-        if action in {"batch_cancel", "cancel_scope"} and outcome["class"] == "definitive_rejection":
-            raise TradeMutationError(
-                code="upstream_error",
-                message="WEEX rejected every cancellation in the request.",
-                outcome_class="definitive_rejection",
+        if (
+            allow_empty_dynamic_scope
+            and action in {"cancel_scope", "close_positions"}
+            and result.get("items") == []
+        ):
+            result["_outcome"] = mutation_outcome(
+                outcome_class="accepted",
                 write_attempted=True,
-                details=_merge_safe_details(mutation_details, items=outcome.get("items")),
+                action=action,
             )
-        result["_outcome"] = outcome
+        else:
+            result["_outcome"] = _accepted_mutation_outcome(
+                action=action,
+                result=result,
+                request_binding=binding,
+            )
         return result
 
     def _preview_batch_order(
@@ -589,7 +707,7 @@ class WeexTradeRestAdapter:
                 symbol=symbol,
                 market=market,
             )
-            _validate_order_rules(body, rule, market=market)
+            _validate_order_rules(body, rule, market=market, apply_market_open_limit=market == "futures")
             bodies.append(body)
         if market == "spot":
             assert spot_symbol is not None
@@ -695,7 +813,7 @@ class WeexTradeRestAdapter:
             )
             _validate_trigger_price(body["triggerPrice"], "triggerPrice", rule)
             quantity = body.get("quantity")
-            if quantity is None or _is_decimal_zero(quantity):
+            if quantity in (None, "0"):
                 if arguments.get("acknowledge_full_position") is not True:
                     raise ValueError("Full-position TP/SL requires explicit acknowledgement.")
             else:
@@ -715,11 +833,23 @@ class WeexTradeRestAdapter:
             risk_alerts=["tp_sl_mutation_requires_confirmation", f"operation:{operation}"],
         )
 
-    def _preview_close_positions(self, *, arguments: dict[str, Any], binding: dict[str, Any], credential: Any) -> dict[str, Any]:
+    def _preview_close_positions(
+        self,
+        *,
+        arguments: dict[str, Any],
+        binding: dict[str, Any],
+        credential: Any,
+        allow_empty_dynamic_scope: bool = False,
+    ) -> dict[str, Any]:
         scope = str(arguments.get("scope") or "").strip().lower()
         body = dict(binding["body"])
         positions = self._load_positions(credential)
-        _validate_position_scope(positions, scope=scope, body=body)
+        _validate_position_scope(
+            positions,
+            scope=scope,
+            body=body,
+            allow_empty_dynamic_scope=allow_empty_dynamic_scope,
+        )
         return _preview(
             action="close_positions",
             market=str(binding["market"]),
@@ -747,7 +877,7 @@ class WeexTradeRestAdapter:
         if adjustment not in {"increase", "decrease"}:
             raise ValueError("adjustment must be increase or decrease.")
         body = {
-            "isolatedPositionId": position_id,
+            "isolatedPositionId": _normalize_json_long(position_id),
             "amount": _positive_decimal(arguments.get("amount"), "amount"),
             "type": 1 if adjustment == "increase" else 2,
         }
@@ -786,7 +916,7 @@ class WeexTradeRestAdapter:
             market=market,
             trading_mode=trading_mode,
             endpoint=FUTURES_AUTO_APPEND_MARGIN_PATH,
-            body={"positionId": position_id, "autoAppendMargin": enabled},
+            body={"positionId": _normalize_json_long(position_id), "autoAppendMargin": enabled},
             risk_alerts=["auto_append_margin_requires_confirmation", f"enabled:{str(enabled).lower()}"],
         )
 
@@ -804,24 +934,13 @@ class WeexTradeRestAdapter:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX positions response was invalid.", payload=payload)
         return data
 
-    def _confirm_mutation(self, *, execution: TradeExecution, expected_action: str, endpoint: str, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def _confirm_mutation(self, *, execution: TradeExecution, expected_action: str, endpoint: str, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         request_body = dict(execution.summary.get("request_body") or {})
         mutation_details = _mutation_identity_details(action=expected_action, request_binding=request_body)
-        changes_separation = endpoint == FUTURES_MARGIN_MODE_PATH and "separatedType" in request_body
         try:
             if execution.summary.get("action") != expected_action or execution.summary.get("endpoint") != endpoint or execution.market != "futures" or execution.trading_mode != "live":
                 raise ValueError("Execution does not match the requested trade mutation.")
-            credential = self._credential_for_request(credential, credential_argument, context)
-            if changes_separation:
-                if credential_argument.get("type") != "plaintext" and "USER_DATA" not in credential.permissions:
-                    raise TradeMutationError(
-                        code="permission_denied",
-                        message="Resolved credential does not allow USER_DATA.",
-                        outcome_class="not_sent",
-                        write_attempted=False,
-                        details=mutation_details,
-                    )
-                self._load_margin_mode(credential, symbol=str(request_body["symbol"]))
+            credential = self._credential_for_request(credential, context)
         except Exception as exc:
             raise _pre_mutation_error(exc, details=mutation_details) from exc
         payload = self._request(
@@ -833,7 +952,6 @@ class WeexTradeRestAdapter:
             credential=credential,
             mutation_action=expected_action,
             mutation_details=mutation_details,
-            write_deadline_error=execution._write_deadline_error,
         )
         try:
             result_payload = _extract_mapping_payload(payload)
@@ -842,33 +960,33 @@ class WeexTradeRestAdapter:
                 evidence = _leverage_response_matches_request(
                     request_body=request_body,
                     response_payload=result_payload,
+                    explicit_atomic=execution.summary.get("leverage_mode") == "explicit_atomic",
                 )
             else:
                 evidence = _has_success_code(payload, endpoint=endpoint) or result_payload.get("success") is True
             if not evidence:
                 raise WeexRestBusinessError(code="invalid_response", message="WEEX trade mutation response was malformed.", payload=payload)
-            if changes_separation:
-                try:
-                    margin_type, separated_type = self._load_margin_mode(
-                        credential, symbol=str(request_body["symbol"]),
-                    )
-                except Exception as exc:
-                    raise _mutation_unknown_error(
-                        message="WEEX margin mode could not be read back after submission.",
-                        details=_merge_safe_details(mutation_details, reason=type(exc).__name__),
-                    ) from exc
-                if (margin_type, separated_type) != (request_body["marginType"], request_body["separatedType"]):
-                    raise _mutation_unknown_error(
-                        message="WEEX margin mode read-back did not match the requested setting.",
-                        details=mutation_details,
-                    )
         except WeexRestBusinessError as exc:
             raise _post_mutation_error(
                 exc,
                 unknown_message="WEEX account mutation result is unknown.",
                 details=mutation_details,
             ) from exc
-        result = {"status": "accepted", "success": True, "raw": payload}
+        if endpoint == FUTURES_MARGIN_MODE_PATH and "separatedType" in request_body:
+            try:
+                config = _read_symbol_config(self, credential=credential, symbol=request_body["symbol"])
+                margin_type = _normalize_margin_mode(_normalized_margin_mode_from_config(config))
+            except Exception as exc:
+                raise _mutation_unknown_error(
+                    message="WEEX margin mode could not be read back after submission.",
+                    details=_merge_safe_details(mutation_details, reason=exc.__class__.__name__),
+                ) from exc
+            if (margin_type, config.get("separatedType")) != (request_body["marginType"], request_body["separatedType"]):
+                raise _mutation_unknown_error(
+                    message="WEEX margin mode read-back did not match the requested setting.",
+                    details=mutation_details,
+                )
+        result = {"status": "accepted", "success": True}
         result["_outcome"] = _accepted_mutation_outcome(
             action=expected_action,
             result=result,
@@ -876,34 +994,68 @@ class WeexTradeRestAdapter:
         )
         return result
 
-    def _load_margin_mode(self, credential: Any, *, symbol: str) -> tuple[str, str]:
-        payload = self._request(
-            market="futures", method="GET", path=FUTURES_SYMBOL_CONFIG_PATH,
-            query={"symbol": symbol}, body={}, credential=credential,
+    def resolve_credential(
+        self,
+        *,
+        context: AuthenticatedInvocationContext,
+        required_capabilities: frozenset[str],
+    ) -> ResolvedWeexCredential:
+        return resolve_bound_credential(
+            self.secret_provider,
+            invocation_context=context,
+            required_capabilities=required_capabilities,
         )
-        config = _extract_symbol_config(payload, symbol=symbol)
-        try:
-            margin_type = _normalize_margin_mode(config.get("marginType"))
-            separated_type = config.get("separatedType")
-            if separated_type not in ("COMBINED", "SEPARATED"):
-                raise ValueError("Invalid separation mode.")
-        except ValueError:
-            raise WeexRestBusinessError(
-                code="invalid_response", message="WEEX symbol configuration contained an invalid margin or separation mode.",
-                payload=payload,
-            ) from None
-        return margin_type, str(separated_type)
 
-    def _resolve_trade_credential(self, credential_argument: dict[str, Any], context: TenantContext) -> Any:
-        return self.secret_provider.resolve(credential_argument=credential_argument, context=context, required_permission="TRADE")
+    def validate_trade_access(
+        self,
+        *,
+        arguments: dict[str, Any],
+        action: str,
+        credential: ResolvedWeexCredential,
+        context: AuthenticatedInvocationContext,
+    ) -> ResolvedWeexCredential:
+        """Authenticate the request key through a read-only endpoint before preview."""
 
-    def resolve_credential(self, *, credential_argument: dict[str, Any], context: TenantContext) -> ResolvedWeexCredential:
-        return self._resolve_trade_credential(credential_argument, context)
-
-    def _credential_for_request(self, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> Any:
-        if isinstance(credential, ResolvedWeexCredential):
+        market, trading_mode = _normalize_market_mode(arguments)
+        if market == "futures" and self.futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS and (
+            trading_mode != "demo" or action != "order"
+        ):
+            raise ValueError("The official Futures simulation origin only supports demo single-order placement here.")
+        if action in {"order", "batch_order", "conditional_order"}:
             return credential
-        return self._resolve_trade_credential(credential_argument, context)
+        path = SPOT_ACCOUNT_CONFIG_PATH if market == "spot" else FUTURES_ACCOUNT_CONFIG_PATH
+        payload = self._request(
+            market=market,
+            method="GET",
+            path=path,
+            query={},
+            body={},
+            credential=credential,
+        )
+        account_config = _extract_mapping_payload(payload)
+        can_trade = account_config.get("canTrade")
+        if can_trade is False:
+            raise SecretProviderError("permission_denied", "WEEX API key does not allow trading.")
+        if can_trade is not True:
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX account configuration did not contain a boolean canTrade value.",
+                payload=payload,
+            )
+        return credential
+
+    def _credential_for_request(
+        self,
+        credential: Any,
+        context: AuthenticatedInvocationContext,
+    ) -> ResolvedWeexCredential:
+        if isinstance(credential, ResolvedWeexCredential):
+            validate_resolved_credential(context, credential)
+            return credential
+        raise SecretProviderError(
+            "credential_invalid",
+            "Trade request is missing a resolved credential.",
+        )
 
     def _request(
         self,
@@ -916,10 +1068,10 @@ class WeexTradeRestAdapter:
         credential: Any,
         mutation_action: str | None = None,
         mutation_details: dict[str, Any] | None = None,
-        write_deadline_error: Callable[[], tuple[str, str] | None] | None = None,
     ) -> Any:
+        base_url = self.spot_base_url if market == "spot" else self.futures_base_url
         prepared = _prepare_signed_request(
-            base_url=self.spot_base_url if market == "spot" else self.futures_base_url,
+            base_url=base_url,
             method=method,
             path=path,
             query=query,
@@ -932,20 +1084,33 @@ class WeexTradeRestAdapter:
         )
         if mutation_action is not None:
             prepared["_mutation_action"] = mutation_action
-            if write_deadline_error is not None and (deadline_error := write_deadline_error()) is not None:
+            if credential.valid_until is not None and credential.valid_until <= int(self.time_func() * 1000):
                 raise TradeMutationError(
-                    code=deadline_error[0],
-                    message=deadline_error[1],
+                    code="credential_invalid",
+                    message="Credential binding expired before the WEEX mutation was sent.",
                     outcome_class="not_sent",
                     write_attempted=False,
                     details=mutation_details,
                 )
+        transport = self.transport
         try:
-            raw_bytes = self.transport(prepared, self.timeout_seconds)
+            raw_bytes = transport(prepared, self.timeout_seconds)
         except HTTPError as exc:
             if mutation_action is None:
                 raise
-            raise _mutation_http_error(exc, details=mutation_details) from exc
+            official_origin = SPOT_BASE_URL if market == "spot" else FUTURES_BASE_URL
+            raise _mutation_http_error(
+                exc,
+                action=mutation_action,
+                details=mutation_details,
+                verify_prewrite_denial=(
+                    transport is _default_transport
+                    and method == "POST"
+                    and (market, mutation_action, path) in _PREWRITE_DENIAL_PLACEMENTS
+                    and base_url in (official_origin, f"{official_origin}:443")
+                    and exc.geturl() == prepared["url"]
+                ),
+            ) from exc
         except TradeMutationError:
             raise
         except Exception as exc:
@@ -965,31 +1130,6 @@ class WeexTradeRestAdapter:
                 ) from exc
             raise WeexRestBusinessError(code="invalid_response", message="WEEX returned malformed JSON.") from exc
         validation_payload = payload
-        cancel_rejection = None
-        if market == "futures" and mutation_action in {"cancel_order", "conditional_cancel"}:
-            cancel_result = _payload_data(payload)
-            if isinstance(cancel_result, dict) and cancel_result.get("success") is False:
-                status = _cancel_status(cancel_result, market=market)
-                if status == "unknown" and cancel_result.keys() & {"errorCode", "orderId", "origClientOrderId"}:
-                    raise _mutation_unknown_error(
-                        message="WEEX cancellation result is unknown.",
-                        details=_merge_safe_details(mutation_details, upstream_code=cancel_result.get("errorCode") or "UNKNOWN"),
-                    )
-                if status in {"canceled", "cancel_pending"}:
-                    # Futures encodes these acknowledged states with success=false.
-                    # Leave the outer business status intact and keep the original receipt.
-                    leaf = {**cancel_result, "success": True}
-                    validation_payload = leaf if cancel_result is payload else {**payload, "data": leaf}
-                elif status == "rejected":
-                    if not any(
-                        query.get(field) and _optional_str(cancel_result.get(field)) == query[field]
-                        for field in ("orderId", "origClientOrderId")
-                    ):
-                        raise _mutation_unknown_error(
-                            message="WEEX cancellation rejection did not identify the requested order.",
-                            details=mutation_details,
-                        )
-                    cancel_rejection = cancel_result["errorCode"]
         if (
             path in FUTURES_HTTP_200_SUCCESS_PATHS
             and isinstance(payload, dict)
@@ -1005,54 +1145,1039 @@ class WeexTradeRestAdapter:
         except WeexRestBusinessError as exc:
             if mutation_action is None:
                 raise
-            details = exc.safe_details()
-            if cancel_rejection is not None and exc.code == "upstream_rejected":
-                details["upstream_code"] = cancel_rejection
+            details = _merge_safe_details(mutation_details, **exc.safe_details())
+            if mutation_action == "batch_order" and not _is_confirmed_batch_order_rejection(payload):
+                raise _mutation_unknown_error(
+                    message="WEEX batch order response did not confirm a rejection.", details=details,
+                ) from exc
             raise TradeMutationError(
                 code="upstream_error",
                 message="WEEX explicitly rejected the mutation.",
                 outcome_class="definitive_rejection",
                 write_attempted=True,
-                details=_merge_safe_details(mutation_details, **details),
+                details=details,
             ) from exc
         return payload
+
+
+def _build_direct_prepare_facts(
+    *,
+    adapter: WeexTradeRestAdapter,
+    tool_name: str,
+    arguments: dict[str, Any],
+    legacy_arguments: dict[str, Any],
+    execution: TradeExecution,
+    credential: ResolvedWeexCredential,
+    observed_at: int,
+) -> dict[str, Any]:
+    policies = DIRECT_PRECONDITION_POLICIES.get(tool_name)
+    if policies is None:
+        raise ValueError("Unknown Direct mutation tool.")
+    market, trading_mode = _normalize_market_mode(legacy_arguments)
+    policy = next(iter(policies))
+    if tool_name == "trade_close_positions":
+        policy = (
+            "POSITION_SNAPSHOT"
+            if str(arguments.get("scope") or "").lower() == "position"
+            else "DYNAMIC_EXECUTION_SET"
+        )
+
+    facts: dict[str, Any]
+    risk: dict[str, Any]
+    reconciliation: dict[str, Any]
+    digest_input: dict[str, Any]
+
+    if tool_name == "trade_place_order":
+        symbol = _normalize_symbol(arguments.get("symbol"))
+        facts = {
+            "symbol": symbol,
+            "trading_mode": trading_mode,
+            "rules_version": _rule_version(
+                adapter,
+                market=market,
+                trading_mode=trading_mode,
+                symbol=symbol,
+            ),
+        }
+        risk = _select_fields(
+            arguments,
+            (
+                "market",
+                "trading_mode",
+                "symbol",
+                "side",
+                "position_side",
+                "order_type",
+                "quantity",
+                "price",
+            ),
+        )
+        identity = {"client_order_id": str(arguments["client_order_id"])}
+        reconciliation = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_orders",
+            arguments={
+                "market": market,
+                "trading_mode": trading_mode,
+                "symbol": symbol,
+                **identity,
+            },
+            expected={"symbol": symbol, **identity},
+            identity=identity,
+            completeness="deterministic",
+        )
+        digest_input = facts
+    elif tool_name == "trade_cancel_order":
+        identity = _order_identity(arguments)
+        status = _read_order_status(
+            adapter,
+            credential=credential,
+            market=market,
+            conditional=False,
+            identity=identity,
+        )
+        facts = {
+            "request_identity": identity,
+            "current_status": status,
+            "observed_at": observed_at,
+        }
+        risk = {"request_identity": identity}
+        reconciliation = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_orders",
+            arguments={"market": market, "trading_mode": trading_mode, **identity},
+            expected={**identity, "status": "CANCELED"},
+            identity=identity,
+            completeness="state_based",
+        )
+        digest_input = facts
+    elif tool_name in {"trade_update_leverage", "trade_set_margin_mode"}:
+        symbol = _normalize_symbol(arguments.get("symbol"))
+        config = _read_symbol_config(adapter, credential=credential, symbol=symbol)
+        current_margin_mode = _normalized_margin_mode_from_config(config)
+        if tool_name == "trade_update_leverage":
+            current_leverage: dict[str, str] = {}
+            for source, target_field in (
+                ("crossLeverage", "cross_leverage"),
+                ("isolatedLongLeverage", "isolated_long_leverage"),
+                ("isolatedShortLeverage", "isolated_short_leverage"),
+            ):
+                raw_value = config.get(source)
+                if raw_value in (None, ""):
+                    continue
+                try:
+                    value = Decimal(str(raw_value))
+                except (InvalidOperation, ValueError):
+                    value = Decimal("NaN")
+                if not value.is_finite() or value <= 0:
+                    raise WeexRestBusinessError(
+                        code="invalid_response",
+                        message="WEEX symbol configuration contained invalid leverage state.",
+                        payload=config,
+                    )
+                current_leverage[target_field] = _canonical_decimal_text(value)
+            if not current_leverage:
+                raise WeexRestBusinessError(
+                    code="invalid_response",
+                    message="WEEX symbol configuration lacked leverage state.",
+                    payload=config,
+                )
+            target = _select_fields(
+                arguments,
+                (
+                    "margin_mode",
+                    "position_side",
+                    "leverage",
+                    "cross_leverage",
+                    "isolated_long_leverage",
+                    "isolated_short_leverage",
+                ),
+            )
+            facts = {
+                "symbol": symbol,
+                "current_margin_mode": current_margin_mode,
+                "current_leverage": current_leverage,
+                "observed_at": observed_at,
+            }
+        else:
+            target = _select_fields(arguments, ("margin_mode", "separated_type"))
+            facts = {
+                "symbol": symbol,
+                "current_margin_mode": current_margin_mode,
+                "observed_at": observed_at,
+            }
+        risk = {"symbol": symbol, "target": target}
+        reconciliation = _query_reconciliation(
+            strategy="query_state",
+            read_tool="account_get_symbol_config",
+            arguments={"market": market, "trading_mode": trading_mode, "symbol": symbol},
+            expected={"target": target},
+            identity={"symbol": symbol},
+            completeness="partial",
+        )
+        digest_input = facts
+    elif tool_name == "trade_place_batch_orders":
+        items = []
+        rule_versions = []
+        reconciliation_items = []
+        for index, order in enumerate(arguments["orders"]):
+            symbol = _normalize_symbol(order.get("symbol"))
+            identity = {"client_order_id": str(order["client_order_id"])}
+            rule_versions.append(
+                _rule_version(
+                    adapter,
+                    market=market,
+                    trading_mode=trading_mode,
+                    symbol=symbol,
+                )
+            )
+            items.append(
+                {
+                    "request_identity": identity,
+                    **_select_fields(
+                        order,
+                        (
+                            "symbol",
+                            "side",
+                            "position_side",
+                            "order_type",
+                            "quantity",
+                            "price",
+                        ),
+                    ),
+                }
+            )
+            reconciliation_items.append(
+                {
+                    "index": index,
+                    "identity": identity,
+                    "reconciliation": _query_reconciliation(
+                        strategy="query_exact_identity",
+                        read_tool="account_get_orders",
+                        arguments={
+                            "market": market,
+                            "trading_mode": trading_mode,
+                            "symbol": symbol,
+                            **identity,
+                        },
+                        expected={"symbol": symbol, **identity},
+                        identity=identity,
+                        completeness="deterministic",
+                    ),
+                }
+            )
+        facts = {
+            "trading_mode": trading_mode,
+            "rules_version": canonical_object_digest({"rules": rule_versions}),
+        }
+        risk = {"market": market, "trading_mode": trading_mode, "items": items}
+        reconciliation = {
+            "strategy": "per_item",
+            "completeness": "partial",
+            "items": reconciliation_items,
+        }
+        digest_input = facts
+    elif tool_name == "trade_cancel_batch_orders":
+        identities = _batch_identities(arguments)
+        state_items = []
+        risk_items = []
+        reconciliation_items = []
+        for index, identity in enumerate(identities):
+            status = _read_order_status(
+                adapter,
+                credential=credential,
+                market=market,
+                conditional=False,
+                identity=identity,
+            )
+            state_items.append({"request_identity": identity, "status": status})
+            risk_items.append({"request_identity": identity, "status": status})
+            reconciliation_items.append(
+                {
+                    "index": index,
+                    "identity": identity,
+                    "reconciliation": _query_reconciliation(
+                        strategy="query_exact_identity",
+                        read_tool="account_get_orders",
+                        arguments={"market": market, "trading_mode": trading_mode, **identity},
+                        expected={**identity, "status": "CANCELED"},
+                        identity=identity,
+                        completeness="state_based",
+                    ),
+                }
+            )
+        facts = {"items": state_items, "observed_at": observed_at}
+        risk = {"market": market, "items": risk_items}
+        reconciliation = {
+            "strategy": "per_item",
+            "completeness": "partial",
+            "items": reconciliation_items,
+        }
+        digest_input = facts
+    elif tool_name == "trade_cancel_open_orders":
+        order_kind = str(arguments["order_kind"]).lower()
+        scope = str(arguments["scope"]).lower()
+        scope_symbol = arguments.get("symbol")
+        path = (
+            SPOT_CANCEL_SCOPE_PATH
+            if market == "spot"
+            else FUTURES_OPEN_ORDERS_PATH
+            if order_kind == "normal"
+            else FUTURES_OPEN_ALGO_ORDERS_PATH
+        )
+        query = {"symbol": _normalize_symbol(scope_symbol)} if scope_symbol else {}
+        if market == "spot":
+            payload = adapter._request(
+                market=market,
+                method="GET",
+                path=path,
+                query=query,
+                body={},
+                credential=credential,
+            )
+            observed_count = len(
+                _extract_list_payload(payload, keys=("orders", "data"))
+            )
+        else:
+            page_start = 0 if order_kind == "normal" else 1
+            observed_count = sum(
+                len(items)
+                for _payload, items in _iter_futures_open_order_pages(
+                    adapter,
+                    credential=credential,
+                    path=path,
+                    query=query,
+                    page_start=page_start,
+                )
+            )
+        selector = {
+            "market": market,
+            "scope": scope,
+            "order_kind": order_kind,
+            **({"symbol": _normalize_symbol(scope_symbol)} if scope_symbol else {}),
+        }
+        facts = {
+            "observed_count": observed_count,
+            "observed_at": observed_at,
+            "selector_digest": canonical_object_digest(selector),
+        }
+        risk = {
+            "scope": scope,
+            "order_kind": order_kind,
+            "observed_count": observed_count,
+            "observed_at": observed_at,
+            "dynamic_scope": True,
+            **({"symbol": _normalize_symbol(scope_symbol)} if scope_symbol else {}),
+        }
+        reconciliation = {
+            "strategy": "manual_review",
+            "reason": "dynamic_execution_set",
+            "selector": selector,
+            "identity": {
+                "scope": scope,
+                "order_kind": order_kind,
+            },
+            "completeness": "unprovable",
+        }
+        digest_input = selector
+    elif tool_name == "trade_place_conditional_order":
+        symbol = _normalize_symbol(arguments.get("symbol"))
+        facts = {
+            "symbol": symbol,
+            "rules_version": _rule_version(
+                adapter,
+                market="futures",
+                trading_mode=trading_mode,
+                symbol=symbol,
+            ),
+        }
+        risk = _select_fields(
+            arguments,
+            ("symbol", "side", "position_side", "quantity", "trigger_price", "price"),
+        )
+        identity = {"client_algo_id": str(arguments["client_algo_id"])}
+        reconciliation = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_conditional_orders",
+            arguments={
+                "market": market,
+                "trading_mode": trading_mode,
+                "symbol": symbol,
+                **identity,
+            },
+            expected={"symbol": symbol, **identity},
+            identity=identity,
+            completeness="deterministic",
+        )
+        digest_input = facts
+    elif tool_name in {"trade_cancel_conditional_order", "trade_modify_tp_sl"}:
+        identity = {"order_id": str(arguments["order_id"])}
+        status = _read_order_status(
+            adapter,
+            credential=credential,
+            market="futures",
+            conditional=True,
+            identity=identity,
+        )
+        facts = {
+            "request_identity": identity,
+            "current_status": status,
+            "observed_at": observed_at,
+        }
+        risk = {"request_identity": identity}
+        if tool_name == "trade_modify_tp_sl":
+            risk["trigger_price"] = str(arguments["trigger_price"])
+        reconciliation = _query_reconciliation(
+            strategy="query_state"
+            if tool_name == "trade_modify_tp_sl"
+            else "query_exact_identity",
+            read_tool="account_get_conditional_orders",
+            arguments={"market": "futures", "trading_mode": trading_mode, **identity},
+            expected={
+                **identity,
+                **(
+                    {"trigger_price": str(arguments["trigger_price"])}
+                    if tool_name == "trade_modify_tp_sl"
+                    else {"status": "CANCELED"}
+                ),
+            },
+            identity=identity,
+            completeness="state_based",
+        )
+        digest_input = facts
+        if tool_name == "trade_modify_tp_sl":
+            body = execution.summary["request_body"]
+            digest_input = {
+                **facts,
+                "execute_price": body["executePrice"],
+                "trigger_price_type": body["triggerPriceType"],
+            }
+    elif tool_name == "trade_place_tp_sl":
+        positions = adapter._load_positions(credential)
+        snapshot = _matching_position_snapshot(
+            positions,
+            symbol=_normalize_symbol(arguments.get("symbol")),
+            position_side=str(arguments.get("position_side") or "").upper(),
+            observed_at=observed_at,
+        )
+        facts = {
+            "position_snapshot": snapshot,
+            "rules_version": _rule_version(
+                adapter,
+                market="futures",
+                trading_mode=trading_mode,
+                symbol=snapshot["symbol"],
+            ),
+        }
+        risk = _select_fields(
+            arguments,
+            (
+                "symbol",
+                "position_side",
+                "trigger_price",
+                "plan_type",
+                "quantity_mode",
+                "quantity",
+            ),
+        )
+        identity = {"client_algo_id": str(arguments["client_algo_id"])}
+        query = _query_reconciliation(
+            strategy="query_exact_identity",
+            read_tool="account_get_conditional_orders",
+            arguments={
+                "market": "futures",
+                "trading_mode": trading_mode,
+                "symbol": snapshot["symbol"],
+                **identity,
+            },
+            expected={"symbol": snapshot["symbol"], **identity},
+            identity=identity,
+            completeness="deterministic",
+        )
+        reconciliation = {
+            "strategy": "per_item",
+            "completeness": "partial",
+            "items": [{"index": 0, "identity": identity, "reconciliation": query}],
+        }
+        digest_input = facts
+    elif tool_name == "trade_close_positions":
+        positions = adapter._load_positions(credential)
+        scope = str(arguments["scope"]).lower()
+        selector = {
+            "market": "futures",
+            "scope": scope,
+            **({"symbol": _normalize_symbol(arguments["symbol"])} if arguments.get("symbol") else {}),
+        }
+        if scope == "position":
+            position = _require_position(positions, str(arguments["position_id"]))
+            snapshot = _position_snapshot(position, observed_at=observed_at)
+            facts = {
+                "observed_at": observed_at,
+                "selector_digest": canonical_object_digest(selector),
+                "position_snapshot": snapshot,
+            }
+            risk = {
+                "scope": scope,
+                "observed_at": observed_at,
+                "request_identity": {"position_id": snapshot["position_id"]},
+            }
+            reconciliation = _query_reconciliation(
+                strategy="query_state",
+                read_tool="account_get_positions",
+                arguments={
+                    "market": "futures",
+                    "trading_mode": trading_mode,
+                    "scope": scope,
+                    "position_id": snapshot["position_id"],
+                    **({"symbol": snapshot["symbol"]} if arguments.get("symbol") else {}),
+                },
+                expected={"position_id": snapshot["position_id"], "status": "closed"},
+                identity={"position_id": snapshot["position_id"]},
+                completeness="partial",
+            )
+            digest_input = facts
+        else:
+            open_positions = [position for position in positions if _position_is_open(position)]
+            if scope == "symbol":
+                open_positions = [
+                    position
+                    for position in open_positions
+                    if _position_symbol(position) == selector["symbol"]
+                ]
+            facts = {
+                "observed_at": observed_at,
+                "observed_count": len(open_positions),
+                "selector_digest": canonical_object_digest(selector),
+            }
+            risk = {
+                "scope": scope,
+                "observed_at": observed_at,
+                "observed_count": len(open_positions),
+                "dynamic_scope": True,
+                **({"symbol": selector["symbol"]} if scope == "symbol" else {}),
+            }
+            reconciliation = {
+                "strategy": "manual_review",
+                "reason": "dynamic_execution_set",
+                "selector": selector,
+                "identity": {
+                    "scope": scope,
+                    **({"symbol": selector["symbol"]} if scope == "symbol" else {}),
+                },
+                "completeness": "unprovable",
+            }
+            digest_input = selector
+    elif tool_name in {"trade_adjust_position_margin", "trade_set_auto_append_margin"}:
+        position_id = str(
+            arguments.get("isolated_position_id")
+            or arguments.get("position_id")
+            or ""
+        )
+        position = _require_position(adapter._load_positions(credential), position_id)
+        snapshot = _position_snapshot(position, observed_at=observed_at)
+        if tool_name == "trade_adjust_position_margin":
+            current_margin = _canonical_decimal_text(
+                _required_position_decimal(position, "isolatedMargin")
+            )
+            facts = {
+                "position_snapshot": snapshot,
+                "current_margin": current_margin,
+                "observed_at": observed_at,
+            }
+            risk = {
+                "request_identity": {"position_id": position_id},
+                "adjustment": str(arguments["adjustment"]).lower(),
+                "amount": str(arguments["amount"]),
+            }
+            reconciliation = {
+                "strategy": "manual_review",
+                "reason": "concurrent_delta_causality",
+                "selector": {
+                    "market": "futures",
+                    "position_id": position_id,
+                    "adjustment": str(arguments["adjustment"]).lower(),
+                    "amount": str(arguments["amount"]),
+                },
+                "identity": {"position_id": position_id},
+                "completeness": "unprovable",
+            }
+        else:
+            current_enabled = position.get("isAutoAppendIsolatedMargin")
+            if not isinstance(current_enabled, bool):
+                raise WeexRestBusinessError(
+                    code="invalid_response",
+                    message="WEEX position lacked auto-append state.",
+                    payload=position,
+                )
+            facts = {
+                "position_snapshot": snapshot,
+                "current_enabled": current_enabled,
+                "observed_at": observed_at,
+            }
+            risk = {
+                "request_identity": {"position_id": position_id},
+                "target": {"enabled": bool(arguments["enabled"])},
+            }
+            reconciliation = _query_reconciliation(
+                strategy="query_state",
+                read_tool="account_get_position",
+                arguments={
+                    "market": "futures",
+                    "trading_mode": trading_mode,
+                    "position_id": position_id,
+                },
+                expected={"position_id": position_id, "enabled": bool(arguments["enabled"])},
+                identity={"position_id": position_id},
+                completeness="partial",
+            )
+        digest_input = facts
+    else:
+        raise ValueError("Direct mutation prepare facts are not implemented.")
+
+    return {
+        "policy": policy,
+        "precondition_facts": facts,
+        "risk_facts": risk,
+        "reconciliation_template": reconciliation,
+        "precondition_digest_input": _without_observed_at(digest_input),
+    }
+
+
+def _select_fields(arguments: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    return {
+        field: arguments[field]
+        for field in fields
+        if field in arguments and arguments[field] is not None
+    }
+
+
+def _without_observed_at(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_observed_at(item)
+            for key, item in value.items()
+            if key != "observed_at"
+        }
+    if isinstance(value, list):
+        return [_without_observed_at(item) for item in value]
+    return value
+
+
+def _query_reconciliation(
+    *,
+    strategy: str,
+    read_tool: str,
+    arguments: dict[str, Any],
+    expected: dict[str, Any],
+    identity: dict[str, Any],
+    completeness: str,
+) -> dict[str, Any]:
+    return {
+        "strategy": strategy,
+        "read_tool": read_tool,
+        "arguments": arguments,
+        "expected": expected,
+        "identity": identity,
+        "completeness": completeness,
+    }
+
+
+def _rule_version(
+    adapter: WeexTradeRestAdapter,
+    *,
+    market: str,
+    trading_mode: str,
+    symbol: str,
+) -> str:
+    catalog_symbol = _normalize_catalog_symbol(
+        symbol,
+        market=market,
+        trading_mode=trading_mode,
+        futures_base_url=adapter.futures_base_url,
+    )
+    rule = _find_symbol_rule(
+        adapter.market_adapter.get_exchange_info(
+            market=market,
+            symbol=catalog_symbol,
+        ),
+        symbol=catalog_symbol,
+        market=market,
+    )
+    return f"sha256:{canonical_payload_hash(rule)}"
+
+
+def _order_identity(arguments: dict[str, Any]) -> dict[str, str]:
+    if arguments.get("order_id") not in (None, ""):
+        return {"order_id": str(arguments["order_id"])}
+    if arguments.get("client_order_id") not in (None, ""):
+        return {"client_order_id": str(arguments["client_order_id"])}
+    raise ValueError("order_id or client_order_id is required.")
+
+
+def _batch_identities(arguments: dict[str, Any]) -> list[dict[str, str]]:
+    if arguments.get("order_ids"):
+        return [{"order_id": str(value)} for value in arguments["order_ids"]]
+    if arguments.get("client_order_ids"):
+        return [
+            {"client_order_id": str(value)}
+            for value in arguments["client_order_ids"]
+        ]
+    raise ValueError("order_ids or client_order_ids is required.")
+
+
+def _read_order_status(
+    adapter: WeexTradeRestAdapter,
+    *,
+    credential: ResolvedWeexCredential,
+    market: str,
+    conditional: bool,
+    identity: dict[str, str],
+) -> str:
+    paginated_list = conditional or (
+        market == "futures" and "client_order_id" in identity
+    )
+    if paginated_list:
+        path = (
+            FUTURES_OPEN_ALGO_ORDERS_PATH
+            if conditional
+            else FUTURES_OPEN_ORDERS_PATH
+        )
+        page_start = 1 if conditional else 0
+        matches: list[dict[str, Any]] = []
+        last_payload: Any = None
+        for page_payload, items in _iter_futures_open_order_pages(
+            adapter,
+            credential=credential,
+            path=path,
+            query={},
+            page_start=page_start,
+        ):
+            last_payload = page_payload
+            if conditional:
+                page_matches = [
+                    item
+                    for item in items
+                    if str(item.get("algoId") or item.get("orderId") or "")
+                    == identity["order_id"]
+                ]
+            else:
+                page_matches = [
+                    item
+                    for item in items
+                    if str(
+                        item.get("clientOrderId")
+                        or item.get("origClientOrderId")
+                        or ""
+                    )
+                    == identity["client_order_id"]
+                ]
+            matches.extend(page_matches)
+            if matches:
+                break
+        if len(matches) != 1:
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX open order state identity was invalid.",
+                payload=last_payload,
+            )
+        data = matches[0]
+        payload = last_payload
+    else:
+        path = SPOT_ORDER_PATH if market == "spot" else FUTURES_ORDER_PATH
+        query = {
+            "orderId" if "order_id" in identity else "origClientOrderId": next(
+                iter(identity.values())
+            )
+        }
+        payload = adapter._request(
+            market=market,
+            method="GET",
+            path=path,
+            query=query,
+            body={},
+            credential=credential,
+        )
+        data = _extract_mapping_payload(payload)
+        if "order_id" in identity:
+            observed_identity = data.get("orderId")
+            expected_identity = identity["order_id"]
+        else:
+            observed_identity = data.get("clientOrderId") or data.get(
+                "origClientOrderId"
+            )
+            expected_identity = identity["client_order_id"]
+        if (
+            observed_identity in (None, "")
+            or str(observed_identity) != expected_identity
+        ):
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX order state identity did not match the request.",
+                payload=payload,
+            )
+    status = str(
+        data.get("status")
+        or data.get("orderStatus")
+        or data.get("algoStatus")
+        or ""
+    ).strip().upper()
+    mutable_statuses = (
+        {"NEW", "PENDING", "UNTRIGGERED"}
+        if conditional
+        else {"NEW", "OPEN", "PENDING", "PARTIALLY_FILLED"}
+    )
+    if status not in mutable_statuses:
+        raise WeexRestBusinessError(
+            code="stale_precondition",
+            message="WEEX order is not in a mutable open state.",
+            payload=payload,
+        )
+    return status
+
+
+def _iter_futures_open_order_pages(
+    adapter: WeexTradeRestAdapter,
+    *,
+    credential: ResolvedWeexCredential,
+    path: str,
+    query: dict[str, Any],
+    page_start: int,
+) -> Iterator[tuple[Any, list[dict[str, Any]]]]:
+    page = page_start
+    while True:
+        page_query: dict[str, Any] = dict(query)
+        page_query.update(
+            {
+                "page": page,
+                "limit": _FUTURES_OPEN_ORDER_PAGE_SIZE,
+            }
+        )
+        payload = adapter._request(
+            market="futures",
+            method="GET",
+            path=path,
+            query=page_query,
+            body={},
+            credential=credential,
+        )
+        items = _extract_list_payload(payload, keys=("orders", "data"))
+        if len(items) > _FUTURES_OPEN_ORDER_PAGE_SIZE:
+            raise WeexRestBusinessError(
+                code="invalid_response",
+                message="WEEX open-order page exceeded the requested limit.",
+                payload=payload,
+            )
+        yield payload, items
+        if len(items) < _FUTURES_OPEN_ORDER_PAGE_SIZE:
+            return
+        page += 1
+
+
+def _read_symbol_config(
+    adapter: WeexTradeRestAdapter,
+    *,
+    credential: ResolvedWeexCredential,
+    symbol: str,
+) -> dict[str, Any]:
+    payload = adapter._request(
+        market="futures",
+        method="GET",
+        path=FUTURES_SYMBOL_CONFIG_PATH,
+        query={"symbol": symbol},
+        body={},
+        credential=credential,
+    )
+    data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+    items = data if isinstance(data, list) else [data]
+    config = next(
+        (
+            item
+            for item in items
+            if isinstance(item, dict)
+            and str(item.get("symbol") or "").upper() == symbol.upper()
+        ),
+        None,
+    )
+    if config is None:
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX symbol configuration did not contain the requested symbol.",
+            payload=payload,
+        )
+    return dict(config)
+
+
+def _normalized_margin_mode_from_config(config: dict[str, Any]) -> str:
+    value = str(config.get("marginType") or config.get("marginMode") or "").upper()
+    if value in {"CROSS", "CROSSED"}:
+        return "CROSS"
+    if value == "ISOLATED":
+        return "ISOLATED"
+    raise WeexRestBusinessError(
+        code="invalid_response",
+        message="WEEX symbol configuration lacked margin mode.",
+        payload=config,
+    )
+
+
+def _extract_list_payload(payload: Any, *, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
+    if isinstance(data, dict):
+        for key in keys:
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX list response was invalid.",
+            payload=payload,
+        )
+    return [dict(item) for item in data]
+
+
+def _require_position(
+    positions: list[dict[str, Any]],
+    position_id: str,
+) -> dict[str, Any]:
+    for position in positions:
+        if _position_id(position) == position_id and _position_is_open(position):
+            return position
+    raise ValueError("position_id does not identify an open position.")
+
+
+def _matching_position_snapshot(
+    positions: list[dict[str, Any]],
+    *,
+    symbol: str,
+    position_side: str,
+    observed_at: int,
+) -> dict[str, Any]:
+    matches = [
+        position
+        for position in positions
+        if _position_is_open(position)
+        and _position_symbol(position) == symbol
+        and _position_side(position) == position_side
+    ]
+    if len(matches) != 1:
+        raise ValueError("Position snapshot is ambiguous or missing.")
+    return _position_snapshot(matches[0], observed_at=observed_at)
+
+
+def _position_snapshot(
+    position: dict[str, Any],
+    *,
+    observed_at: int,
+) -> dict[str, Any]:
+    position_id = _position_id(position)
+    symbol = _position_symbol(position)
+    position_side = _position_side(position)
+    size = _position_size(position)
+    if not position_id or not symbol or not position_side or size is None:
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX position snapshot was incomplete.",
+            payload=position,
+        )
+    snapshot: dict[str, Any] = {
+        "position_id": position_id,
+        "symbol": symbol,
+        "position_side": position_side,
+        "size": size,
+        "observed_at": observed_at,
+    }
+    if position.get("isolatedMargin") not in (None, ""):
+        snapshot["margin"] = _canonical_decimal_text(
+            _required_position_decimal(position, "isolatedMargin")
+        )
+    margin_mode = str(
+        position.get("marginType") or position.get("marginMode") or ""
+    ).upper()
+    if margin_mode in {"CROSS", "CROSSED"}:
+        snapshot["margin_mode"] = "CROSS"
+    elif margin_mode == "ISOLATED":
+        snapshot["margin_mode"] = "ISOLATED"
+    if isinstance(position.get("isAutoAppendIsolatedMargin"), bool):
+        snapshot["enabled"] = position["isAutoAppendIsolatedMargin"]
+    return snapshot
+
+
+def _position_side(position: dict[str, Any]) -> str | None:
+    value = str(
+        position.get("positionSide")
+        or position.get("holdSide")
+        or position.get("side")
+        or ""
+    ).upper()
+    if value in {"LONG", "BUY"}:
+        return "LONG"
+    if value in {"SHORT", "SELL"}:
+        return "SHORT"
+    return None
+
+
+def _position_size(position: dict[str, Any]) -> str | None:
+    for field in ("positionAmt", "quantity", "size", "availableQty", "holdVol"):
+        if position.get(field) in (None, ""):
+            continue
+        try:
+            value = Decimal(str(position[field]))
+        except (InvalidOperation, ValueError):
+            return None
+        if value.is_finite() and value != 0:
+            return _canonical_decimal_text(value.copy_abs())
+    return None
+
+
+def _canonical_decimal_text(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in {"", "-0"} else text
 
 
 class WeexFuturesTradeRestAdapter(WeexTradeRestAdapter):
     """Compatibility adapter limited to futures demo trading."""
 
-    def preview_order(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_order(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         if str(arguments.get("market") or "").lower() != "futures" or str(arguments.get("trading_mode") or "").lower() != "demo":
             raise ValueError("WeexFuturesTradeRestAdapter only supports demo futures orders.")
-        return super().preview_order(arguments=arguments, credential=credential, credential_argument=credential_argument, context=context)
+        return super().preview_order(arguments=arguments, credential=credential, context=context)
 
-    def confirm_order(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_order(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         if execution.market != "futures" or execution.trading_mode != "demo":
             raise ValueError("WeexFuturesTradeRestAdapter only supports demo futures orders.")
-        return super().confirm_order(execution=execution, credential=credential, credential_argument=credential_argument, context=context)
+        return super().confirm_order(execution=execution, credential=credential, context=context)
 
-    def preview_cancel_order(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_cancel_order(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support cancel mutations.")
 
-    def confirm_cancel_order(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_cancel_order(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support cancel mutations.")
 
-    def preview_leverage(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_leverage(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support leverage mutations.")
 
-    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_leverage(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support leverage mutations.")
 
-    def preview_margin_mode(self, *, arguments: dict[str, Any], credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def preview_margin_mode(self, *, arguments: dict[str, Any], credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support margin-mode mutations.")
 
-    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def confirm_margin_mode(self, *, execution: TradeExecution, credential: Any, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support margin-mode mutations.")
 
     def preview_mutation(self, **_: Any) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
 
+    def _preview_direct_close_positions(self, **_: Any) -> dict[str, Any]:
+        raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
+
     def confirm_mutation(self, **_: Any) -> dict[str, Any]:
+        raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
+
+    def _confirm_direct_mutation(self, **_: Any) -> dict[str, Any]:
         raise ValueError("WeexFuturesTradeRestAdapter does not support extended mutations.")
 
 
@@ -1104,7 +2229,13 @@ def _find_symbol_rule(exchange_info: dict[str, Any], *, symbol: str, market: str
     raise ValueError("Symbol is not listed in WEEX exchange information.")
 
 
-def _validate_order_rules(body: dict[str, Any], rule: dict[str, Any], *, market: str) -> None:
+def _validate_order_rules(
+    body: dict[str, Any],
+    rule: dict[str, Any],
+    *,
+    market: str,
+    apply_market_open_limit: bool = False,
+) -> None:
     _validate_symbol_rule_shape(rule, market=market, order_type=str(body.get("type") or "").upper())
     try:
         quantity = Decimal(str(body["quantity"]))
@@ -1124,16 +2255,24 @@ def _validate_order_rules(body: dict[str, Any], rule: dict[str, Any], *, market:
     if minimum_quantity is not None and quantity < minimum_quantity:
         raise ValueError("quantity is below the WEEX minimum order size for this symbol.")
 
-    maximum = rule.get("maxTradeAmount" if market == "spot" else "maxOrderSize")
-    if maximum not in (None, ""):
+    limits = [("maxTradeAmount" if market == "spot" else "maxOrderSize", "order")]
+    if (
+        market == "futures" and apply_market_open_limit and body.get("type") == "MARKET"
+        and (body.get("side"), body.get("positionSide")) in {("BUY", "LONG"), ("SELL", "SHORT")}
+    ):
+        limits.append(("marketOpenLimitSize", "market opening"))
+    for field, size in limits:
+        maximum = rule.get(field)
+        if maximum in (None, ""):
+            continue
         try:
             maximum_quantity = Decimal(str(maximum))
         except (InvalidOperation, ValueError):
-            raise ValueError("Exchange information contained an invalid maximum order quantity.") from None
+            raise ValueError(f"Exchange information contained an invalid maximum {size} quantity.") from None
         if not maximum_quantity.is_finite() or maximum_quantity <= 0:
-            raise ValueError("Exchange information contained an invalid maximum order quantity.")
+            raise ValueError(f"Exchange information contained an invalid maximum {size} quantity.")
         if quantity > maximum_quantity:
-            raise ValueError("quantity exceeds the WEEX maximum order size for this symbol.")
+            raise ValueError(f"quantity exceeds the WEEX maximum {size} size for this symbol.")
 
     step_size = rule.get("stepSize")
     if step_size not in (None, ""):
@@ -1254,8 +2393,19 @@ def _validate_leverage_rule(leverage_value: str, rule: dict[str, Any]) -> None:
         raise ValueError(f"leverage must be between {minimum_raw} and {maximum_raw} for this symbol.")
 
 
-def _build_order_body(arguments: dict[str, Any], *, market: str, trading_mode: str) -> dict[str, Any]:
-    symbol = _normalize_demo_symbol(str(arguments.get("symbol") or "")) if market == "futures" and trading_mode == "demo" else _normalize_symbol(arguments.get("symbol"))
+def _build_order_body(
+    arguments: dict[str, Any],
+    *,
+    market: str,
+    trading_mode: str,
+    futures_base_url: str = FUTURES_BASE_URL,
+) -> dict[str, Any]:
+    path = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
+    symbol = (
+        _normalize_demo_symbol(str(arguments.get("symbol") or ""))
+        if path == FUTURES_DEMO_ORDER_PATH
+        else _normalize_symbol(arguments.get("symbol"))
+    )
     side = _normalize_enum(arguments.get("side"), {"BUY", "SELL"}, "side")
     order_type = _normalize_enum(arguments.get("order_type"), {"MARKET", "LIMIT"}, "order_type")
     body: dict[str, Any] = {"symbol": symbol, "side": side, "type": order_type, "quantity": _positive_decimal(arguments.get("quantity"), "quantity"), "newClientOrderId": _normalize_client_order_id(arguments.get("client_order_id"))}
@@ -1265,7 +2415,7 @@ def _build_order_body(arguments: dict[str, Any], *, market: str, trading_mode: s
         raise ValueError("position_side is only supported for futures orders.")
     if order_type == "LIMIT":
         body["price"] = _positive_decimal(arguments.get("price"), "price")
-        body["timeInForce"] = _normalize_enum(arguments.get("time_in_force"), {"GTC", "IOC", "FOK", "POST_ONLY"} if market == "futures" else {"GTC", "IOC", "FOK"}, "time_in_force")
+        body["timeInForce"] = _normalize_enum(arguments.get("time_in_force"), {"GTC", "IOC", "FOK", "POST_ONLY"}, "time_in_force")
     elif arguments.get("price") or arguments.get("time_in_force"):
         raise ValueError("price and time_in_force must be omitted when order_type=MARKET.")
     trigger_pairs = (
@@ -1292,60 +2442,41 @@ def build_trade_request_binding(
     arguments: dict[str, Any],
     *,
     current_leverages: dict[str, str] | None = None,
+    futures_base_url: str = FUTURES_BASE_URL,
 ) -> dict[str, Any]:
     """Build one credential-free Trade wire binding without live facts or I/O."""
 
     market, trading_mode = _normalize_market_mode(arguments)
+    if market == "futures" and futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS and action != "order":
+        raise ValueError("The official Futures simulation origin only supports demo single-order placement here.")
     query: dict[str, Any] = {}
     body: dict[str, Any] = {}
 
     if action == "order":
         if market == "spot" and trading_mode == "demo":
             raise ValueError("Spot demo orders are not supported by the WEEX API catalog.")
-        body = _build_order_body(arguments, market=market, trading_mode=trading_mode)
+        body = _build_order_body(
+            arguments, market=market, trading_mode=trading_mode, futures_base_url=futures_base_url,
+        )
         method = "POST"
-        path = _order_path(market=market, trading_mode=trading_mode)
+        path = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
     elif action == "cancel_order":
         if trading_mode != "live":
             raise ValueError("WEEX cancel endpoints only support live trading_mode.")
-        has_order_id = arguments.get("order_id") not in (None, "")
-        has_client_order_id = arguments.get("client_order_id") not in (None, "")
-        if has_order_id == has_client_order_id:
-            raise ValueError("Exactly one of order_id or client_order_id is required.")
-        if has_order_id:
+        if arguments.get("order_id") not in (None, ""):
             query["orderId"] = _normalize_order_id(arguments["order_id"])
-        if has_client_order_id:
+        if arguments.get("client_order_id") not in (None, ""):
             query["origClientOrderId"] = _normalize_client_order_id(
                 arguments["client_order_id"]
             )
+        if not query:
+            raise ValueError("order_id or client_order_id is required.")
         method = "DELETE"
         path = _order_path(market=market, trading_mode=trading_mode)
     elif action == "update_leverage":
         if market != "futures" or trading_mode != "live":
             raise ValueError("Leverage endpoint only supports live futures.")
         symbol = _normalize_symbol(arguments.get("symbol"))
-        if current_leverages is None:
-            raise TradeRequestBindingRequiresLiveState(
-                "Leverage request description requires current symbol leverage state."
-            )
-        current_margin_mode = _normalize_margin_mode(current_leverages.get("marginType"))
-        expected_margin_mode = (
-            _normalize_margin_mode(arguments.get("margin_mode"))
-            if arguments.get("margin_mode") not in (None, "")
-            else current_margin_mode
-        )
-        if expected_margin_mode != current_margin_mode:
-            raise ValueError(
-                "margin_mode does not match the current symbol mode; change margin mode and preview again."
-            )
-        body = {
-            "symbol": symbol,
-            "marginType": current_margin_mode,
-            **{
-                field: current_leverages[field]
-                for field in ("crossLeverage", "isolatedLongLeverage", "isolatedShortLeverage")
-            },
-        }
         explicit_fields = [
             (source, target)
             for source, target in _EXPLICIT_LEVERAGE_FIELD_MAP
@@ -1356,26 +2487,33 @@ def build_trade_request_binding(
                 raise ValueError(
                     "Explicit leverage fields cannot be combined with leverage or position_side."
                 )
-            for source, target in explicit_fields:
-                requested = _positive_decimal(arguments.get(source), source)
-                is_active = (
-                    current_margin_mode == "CROSSED" and target == "crossLeverage"
-                ) or (
-                    current_margin_mode == "ISOLATED"
-                    and target in {"isolatedLongLeverage", "isolatedShortLeverage"}
+            body = {"symbol": symbol}
+            if "margin_mode" in arguments:
+                body["marginType"] = _normalize_margin_mode(
+                    arguments.get("margin_mode")
                 )
-                if not is_active:
-                    if Decimal(requested) != Decimal(current_leverages[target]):
-                        raise ValueError(
-                            f"{source} is inactive for the current margin mode and must match current state."
-                        )
-                    continue
-                body[target] = requested
+            for source, target in explicit_fields:
+                body[target] = _positive_decimal(arguments.get(source), source)
         else:
+            if current_leverages is None:
+                raise TradeRequestBindingRequiresLiveState(
+                    "Simple leverage description requires current symbol leverage state."
+                )
             leverage = _positive_decimal(arguments.get("leverage"), "leverage")
+            margin_mode = _normalize_margin_mode(arguments.get("margin_mode"))
+            body = {
+                "symbol": symbol,
+                "marginType": margin_mode,
+                **current_leverages,
+            }
             position_side = str(arguments.get("position_side") or "").strip().upper()
-            if current_margin_mode == "CROSSED":
-                body["crossLeverage"] = leverage
+            if margin_mode == "CROSSED":
+                for field in (
+                    "crossLeverage",
+                    "isolatedLongLeverage",
+                    "isolatedShortLeverage",
+                ):
+                    body[field] = leverage
             elif position_side == "LONG":
                 body["isolatedLongLeverage"] = leverage
             elif position_side == "SHORT":
@@ -1459,8 +2597,9 @@ def build_trade_request_binding(
                 raise ValueError(
                     "Batch cancellation accepts between 1 and 10 identifiers."
                 )
+            normalized: list[int] | list[str]
             if order_ids is not None:
-                normalized = [_normalize_order_id(value) for value in order_ids]
+                normalized = [_normalize_json_long(value) for value in order_ids]
                 field = "orderIds" if market == "spot" else "orderIdList"
             else:
                 assert isinstance(client_ids, list)
@@ -1531,7 +2670,7 @@ def build_trade_request_binding(
             operation = str(arguments.get("operation") or "").strip().lower()
             if operation == "place":
                 body = _build_tp_sl_place_body(arguments)
-                if (body.get("quantity") is None or _is_decimal_zero(body["quantity"])) and arguments.get(
+                if body.get("quantity") in (None, "0") and arguments.get(
                     "acknowledge_full_position"
                 ) is not True:
                     raise ValueError(
@@ -1548,7 +2687,7 @@ def build_trade_request_binding(
                 raise ValueError("Position close only supports futures.")
             scope = str(arguments.get("scope") or "").strip().lower()
             if scope == "position":
-                body["positionId"] = _normalize_order_id(
+                body["positionId"] = _normalize_json_long(
                     arguments.get("position_id")
                 )
                 if arguments.get("symbol") not in (None, ""):
@@ -1577,7 +2716,7 @@ def build_trade_request_binding(
             if adjustment not in {"increase", "decrease"}:
                 raise ValueError("adjustment must be increase or decrease.")
             body = {
-                "isolatedPositionId": _normalize_order_id(
+                "isolatedPositionId": _normalize_json_long(
                     arguments.get("isolated_position_id")
                 ),
                 "amount": _positive_decimal(arguments.get("amount"), "amount"),
@@ -1591,7 +2730,7 @@ def build_trade_request_binding(
             if not isinstance(enabled, bool):
                 raise ValueError("enabled must be a boolean.")
             body = {
-                "positionId": _normalize_order_id(arguments.get("position_id")),
+                "positionId": _normalize_json_long(arguments.get("position_id")),
                 "autoAppendMargin": enabled,
             }
             path = FUTURES_AUTO_APPEND_MARGIN_PATH
@@ -1618,8 +2757,15 @@ def build_trade_request_binding(
     }
 
 
-def _validate_execution_order(market: str, trading_mode: str, endpoint: str, body: dict[str, Any]) -> None:
-    expected = _order_path(market=market, trading_mode=trading_mode)
+def _validate_execution_order(
+    market: str,
+    trading_mode: str,
+    endpoint: str,
+    body: dict[str, Any],
+    *,
+    futures_base_url: str = FUTURES_BASE_URL,
+) -> None:
+    expected = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
     if endpoint != expected:
         raise ValueError("Preview endpoint is not a supported order endpoint.")
     _build_order_body(
@@ -1641,6 +2787,7 @@ def _validate_execution_order(market: str, trading_mode: str, endpoint: str, bod
         },
         market=market,
         trading_mode=trading_mode,
+        futures_base_url=futures_base_url,
     )
 
 
@@ -1656,9 +2803,15 @@ def _normalize_market_mode(arguments: dict[str, Any]) -> tuple[str, str]:
     return market, mode
 
 
-def _order_path(*, market: str, trading_mode: str) -> str:
+def _order_path(
+    *, market: str, trading_mode: str, futures_base_url: str = FUTURES_BASE_URL,
+) -> str:
     if market == "spot":
         return SPOT_ORDER_PATH
+    if futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS:
+        if trading_mode != "demo":
+            raise ValueError("The official Futures simulation origin requires demo trading_mode.")
+        return FUTURES_ORDER_PATH
     return FUTURES_DEMO_ORDER_PATH if trading_mode == "demo" else FUTURES_ORDER_PATH
 
 
@@ -1669,9 +2822,16 @@ def _normalize_symbol(value: Any) -> str:
     return normalized
 
 
-def _normalize_catalog_symbol(value: Any, *, market: str, trading_mode: str) -> str:
+def _normalize_catalog_symbol(
+    value: Any,
+    *,
+    market: str,
+    trading_mode: str,
+    futures_base_url: str = FUTURES_BASE_URL,
+) -> str:
     normalized = _normalize_symbol(value)
-    if market == "futures" and trading_mode == "demo" and normalized.endswith("SUSDT") and len(normalized) > 5:
+    path = _order_path(market=market, trading_mode=trading_mode, futures_base_url=futures_base_url)
+    if path == FUTURES_DEMO_ORDER_PATH and normalized.endswith("SUSDT") and len(normalized) > 5:
         return f"{normalized[:-5]}USDT"
     return normalized
 
@@ -1704,6 +2864,67 @@ def _normalize_margin_mode(value: Any) -> str:
 
 
 _CLIENT_ORDER_ID_RE = re.compile(r"^[.A-Za-z0-9_:/-]{1,36}$")
+_ORDER_ID_RE = re.compile(r"^[0-9]+$")
+
+
+def _normalize_order_id(value: Any) -> str:
+    if isinstance(value, bool):
+        raise ValueError("order_id must be a numeric WEEX order ID.")
+    if isinstance(value, int):
+        normalized = str(value)
+    elif isinstance(value, str):
+        normalized = value
+    else:
+        raise ValueError("order_id must be a numeric WEEX order ID.")
+    if (
+        not normalized
+        or normalized != normalized.strip()
+        or not _ORDER_ID_RE.fullmatch(normalized)
+        or normalized.startswith("0")
+    ):
+        raise ValueError("order_id must be a canonical positive WEEX order ID.")
+    if int(normalized) > 9223372036854775807:
+        raise ValueError("order_id is outside the WEEX Long range.")
+    return normalized
+
+
+def _normalize_json_long(value: Any) -> int:
+    return int(_normalize_order_id(value))
+
+
+def _normalize_json_long_binding(
+    *,
+    action: str,
+    market: str,
+    binding: dict[str, Any],
+) -> dict[str, Any]:
+    normalized = dict(binding)
+    if action == "batch_cancel":
+        field = "orderIds" if market == "spot" else "orderIdList"
+        values = normalized.get(field)
+        client_field = (
+            "origClientOrderIds"
+            if market == "spot"
+            else "origClientOrderIdList"
+        )
+        if values is None and isinstance(normalized.get(client_field), list):
+            return normalized
+        if not isinstance(values, list):
+            raise ValueError("Batch cancellation order IDs must be an array.")
+        normalized[field] = [_normalize_json_long(value) for value in values]
+    elif action == "tp_sl" and "orderId" in normalized:
+        normalized["orderId"] = _normalize_json_long(normalized["orderId"])
+    elif action == "close_positions" and "positionId" in normalized:
+        normalized["positionId"] = _normalize_json_long(normalized["positionId"])
+    elif action == "position_margin":
+        normalized["isolatedPositionId"] = _normalize_json_long(
+            normalized.get("isolatedPositionId")
+        )
+    elif action == "auto_append_margin":
+        normalized["positionId"] = _normalize_json_long(
+            normalized.get("positionId")
+        )
+    return normalized
 
 
 def _normalize_client_order_id(value: Any) -> str:
@@ -1735,14 +2956,6 @@ def _nonnegative_decimal(value: Any, field: str) -> str:
     return normalized
 
 
-def _is_decimal_zero(value: Any) -> bool:
-    try:
-        number = Decimal(str(value).strip())
-    except (InvalidOperation, ValueError):
-        return False
-    return number.is_finite() and number == 0
-
-
 def _require_opening_attached_tp_sl(body: dict[str, Any]) -> None:
     if (body["side"], body["positionSide"]) not in {("BUY", "LONG"), ("SELL", "SHORT")}:
         raise ValueError("Attached TP/SL requires a Futures opening order.")
@@ -1767,19 +2980,17 @@ def _build_conditional_order_body(arguments: dict[str, Any]) -> dict[str, Any]:
         body["price"] = _positive_decimal(arguments.get("price"), "price")
     elif arguments.get("price") not in (None, ""):
         raise ValueError("price must be omitted for market conditional orders.")
-    for trigger_source, working_source, trigger_target, working_target in (
-        ("preset_take_profit_price", "tp_working_type", "presetTakeProfitPrice", "TpWorkingType"),
-        ("preset_stop_loss_price", "sl_working_type", "presetStopLossPrice", "SlWorkingType"),
+    for source, target in (
+        ("preset_take_profit_price", "presetTakeProfitPrice"),
+        ("preset_stop_loss_price", "presetStopLossPrice"),
     ):
-        trigger = arguments.get(trigger_source)
-        working_type = arguments.get(working_source)
-        if trigger not in (None, "") or working_type not in (None, ""):
-            _require_opening_attached_tp_sl(body)
-            if trigger in (None, ""):
-                raise ValueError(f"{working_source} requires {trigger_source}.")
-            body[trigger_target] = _positive_decimal(trigger, trigger_source)
-            if working_type not in (None, ""):
-                body[working_target] = _normalize_enum(working_type, {"MARK_PRICE", "CONTRACT_PRICE"}, working_source)
+        if arguments.get(source) not in (None, ""):
+            body[target] = _positive_decimal(arguments[source], source)
+    for source, target in (("tp_working_type", "TpWorkingType"), ("sl_working_type", "SlWorkingType")):
+        if arguments.get(source) not in (None, ""):
+            body[target] = _normalize_enum(arguments[source], {"CONTRACT_PRICE", "MARK_PRICE"}, source)
+    if any(field in body for field in ("presetTakeProfitPrice", "presetStopLossPrice", "TpWorkingType", "SlWorkingType")):
+        _require_opening_attached_tp_sl(body)
     return body
 
 
@@ -1795,10 +3006,6 @@ def _build_tp_sl_place_body(arguments: dict[str, Any]) -> dict[str, Any]:
         body["executePrice"] = _nonnegative_decimal(arguments["execute_price"], "execute_price")
     if arguments.get("quantity") not in (None, ""):
         body["quantity"] = _nonnegative_decimal(arguments["quantity"], "quantity")
-    if (
-        body.get("quantity") is None or _is_decimal_zero(body["quantity"])
-    ) and body.get("executePrice") is not None and not _is_decimal_zero(body["executePrice"]):
-        raise ValueError("Full-position TP/SL requires execute_price to be omitted or zero.")
     if arguments.get("trigger_price_type") not in (None, ""):
         body["triggerPriceType"] = _normalize_enum(
             arguments["trigger_price_type"], {"CONTRACT_PRICE", "MARK_PRICE"}, "trigger_price_type"
@@ -1811,7 +3018,7 @@ def _build_tp_sl_modify_body(arguments: dict[str, Any]) -> dict[str, Any]:
     execute_price = arguments.get("execute_price")
     trigger_price_type = arguments.get("trigger_price_type")
     body: dict[str, Any] = {
-        "orderId": _normalize_order_id(arguments.get("order_id")),
+        "orderId": _normalize_json_long(arguments.get("order_id")),
         "triggerPrice": _positive_decimal(arguments.get("trigger_price"), "trigger_price"),
         "executePrice": _nonnegative_decimal(execute_price, "execute_price") if execute_price not in (None, "") else "0",
         "triggerPriceType": _normalize_enum(
@@ -1852,7 +3059,13 @@ def _position_is_open(item: dict[str, Any]) -> bool:
     return False
 
 
-def _validate_position_scope(positions: list[dict[str, Any]], *, scope: str, body: dict[str, Any]) -> None:
+def _validate_position_scope(
+    positions: list[dict[str, Any]],
+    *,
+    scope: str,
+    body: dict[str, Any],
+    allow_empty_dynamic_scope: bool = False,
+) -> None:
     open_positions = [item for item in positions if _position_is_open(item)]
     if scope == "position":
         target_id = str(body["positionId"])
@@ -1862,9 +3075,11 @@ def _validate_position_scope(positions: list[dict[str, Any]], *, scope: str, bod
         if "symbol" in body and any(_position_symbol(item) != body["symbol"] for item in matches):
             raise ValueError("position_id does not belong to the supplied symbol.")
     elif scope == "symbol":
-        if not any(_position_symbol(item) == body["symbol"] for item in open_positions):
+        if not allow_empty_dynamic_scope and not any(
+            _position_symbol(item) == body["symbol"] for item in open_positions
+        ):
             raise ValueError("No open position matches the supplied symbol.")
-    elif not open_positions:
+    elif not allow_empty_dynamic_scope and not open_positions:
         raise ValueError("The account has no open positions to close.")
 
 
@@ -1991,13 +3206,19 @@ def _normalize_order_confirm_result(
             message="WEEX order response did not match the requested client order ID.",
             payload=payload,
         )
+    transact_time = _spot_transact_time(result_payload) if market == "spot" else None
     return {
         "exchange_order_id": order_id,
         "client_order_id": returned_client_order_id or requested_client_order_id,
         "status": "accepted",
         "success": True,
-        "raw": payload,
+        **({"transact_time": transact_time} if transact_time is not None else {}),
     }
+
+
+def _spot_transact_time(item: dict[str, Any]) -> int | None:
+    value = item.get("transactTime")
+    return value if type(value) is int and 0 <= value <= 9_223_372_036_854_775_807 else None
 
 
 def _normalize_cancel_confirm_result(
@@ -2007,13 +3228,19 @@ def _normalize_cancel_confirm_result(
     payload: Any,
 ) -> dict[str, Any]:
     result_payload = _extract_mapping_payload(payload)
-    status = _cancel_status(result_payload, market=market)
+    _raise_if_trade_rejected(payload, result_payload)
+    status = str(result_payload.get("status") or "").upper()
     returned_order_id = _optional_str(result_payload.get("orderId"))
     returned_client_order_id = _optional_str(
         result_payload.get("origClientOrderId") or result_payload.get("clientOrderId")
     )
-    if status not in {"canceled", "cancel_submitted", "cancel_pending"}:
-        _raise_if_trade_rejected(payload, result_payload)
+    if market == "futures":
+        success = result_payload.get("success") is True
+    else:
+        success = status in {"CANCELED", "CANCELLED"} and bool(
+            returned_order_id or returned_client_order_id
+        )
+    if not success:
         raise WeexRestBusinessError(
             code="invalid_response",
             message="WEEX cancel response did not confirm cancellation.",
@@ -2048,9 +3275,13 @@ def _normalize_cancel_confirm_result(
     return {
         "exchange_order_id": returned_order_id,
         "client_order_id": returned_client_order_id or requested_client_order_id,
-        "status": status,
+        "status": "canceled",
         "success": True,
-        "raw": payload,
+        **(
+            {"final_order_status": status}
+            if market == "spot" and (requested_order_id or returned_client_order_id)
+            else {}
+        ),
     }
 
 
@@ -2081,21 +3312,11 @@ def _accepted_mutation_outcome(
     request_binding: dict[str, Any],
 ) -> dict[str, Any]:
     items = result.get("items")
-    if action == "cancel_scope" and result.get("status") == "accepted_noop" and items == []:
-        return mutation_outcome(outcome_class="accepted", write_attempted=True, action=action)
     if isinstance(items, list):
         item_outcomes = _mutation_item_outcomes(action=action, items=items)
         if item_outcomes is None:
             return mutation_outcome(outcome_class="unknown", write_attempted=True, action=action)
-        classes = {item["class"] for item in item_outcomes}
-        if classes == {"accepted"}:
-            outcome_class = "accepted"
-        elif classes == {"definitive_rejection"}:
-            outcome_class = "definitive_rejection"
-        elif classes <= {"accepted", "definitive_rejection"}:
-            outcome_class = "partial"
-        else:
-            outcome_class = "unknown"
+        outcome_class = _aggregate_item_class(item_outcomes, action=action) or "unknown"
         return mutation_outcome(
             outcome_class=outcome_class,
             write_attempted=True,
@@ -2135,7 +3356,11 @@ def _mutation_item_outcomes(*, action: str, items: list[Any]) -> list[dict[str, 
         )
         if not client_order_id and not operation_reference:
             return None
-        if item.get("ok") is True:
+        if action == "batch_order" and item.get("status") == "unknown" and "ok" not in item:
+            item_outcome = mutation_outcome(
+                outcome_class="unknown", write_attempted=True, action=action, client_order_id=client_order_id,
+            )
+        elif item.get("ok") is True:
             item_outcome = mutation_outcome(
                 outcome_class="accepted",
                 write_attempted=True,
@@ -2155,15 +3380,6 @@ def _mutation_item_outcomes(*, action: str, items: list[Any]) -> list[dict[str, 
                 operation_reference=operation_reference,
             )
             item_outcome["error_code"] = error_code
-        elif item.get("ok") is None and _optional_str(item.get("raw_status")):
-            item_outcome = mutation_outcome(
-                outcome_class="unknown",
-                write_attempted=True,
-                action=action,
-                client_order_id=client_order_id,
-                operation_reference=operation_reference,
-            )
-            item_outcome["error_code"] = str(item["raw_status"])
         else:
             return None
         outcomes.append(item_outcome)
@@ -2218,58 +3434,6 @@ def _extract_result_items(payload: Any, *, container: str | None = None) -> list
     return data
 
 
-def _cancel_status(item: dict[str, Any], *, market: str) -> str:
-    status = str(item.get("status") or "").upper()
-    if market == "futures":
-        if item.get("success") is True:
-            return "cancel_submitted"
-        if item.get("success") is not False:
-            return "unknown"
-        marker = str(item.get("errorCode") or "").upper()
-    else:
-        marker = str(item.get("errorCode") or item.get("errorMsg") or "").upper() if status in {"FAILED", "REJECTED"} else status
-    if marker in {"CANCELED", "CANCELLED", "SUCCESS_ORDER_CANCELED"}:
-        return "canceled"
-    if marker in {"CANCELING", "PENDING_CANCEL", "SUCCESS_ORDER_CANCELING"}:
-        return "cancel_pending"
-    if not marker or marker in _CANCEL_UNKNOWN_MARKERS or marker.startswith("SUCCESS_"):
-        return "unknown"
-    if marker in _CANCEL_REJECTION_MARKERS or (market == "spot" and status == "REJECTED"):
-        return "rejected"
-    return "unknown"
-
-
-def _normalized_cancel_item(
-    item: dict[str, Any], *, market: str, allow_client_id_only: bool = False,
-) -> dict[str, Any]:
-    if market == "futures" and type(item.get("success")) is not bool:
-        raise WeexRestBusinessError(code="invalid_response", message="WEEX cancel item lacked a success boolean.", payload=item)
-    status = _cancel_status(item, market=market)
-    if status == "unknown":
-        if market == "spot" and str(item.get("status") or "").upper() not in _CANCEL_UNKNOWN_MARKERS | {"FAILED", "REJECTED"}:
-            raise WeexRestBusinessError(code="invalid_response", message="WEEX cancel item had an invalid status.", payload=item)
-        result: dict[str, Any] = {"ok": None, "raw_status": "UNKNOWN"}
-        if order_id := _optional_str(item.get("orderId")):
-            result["order_id"] = order_id
-        if client_id := _optional_str(item.get("origClientOrderId") or item.get("clientOrderId")):
-            result["client_order_id"] = client_id
-        if not result.keys() & {"order_id", "client_order_id"}:
-            raise WeexRestBusinessError(code="invalid_response", message="WEEX cancel item lacked an order identity.", payload=item)
-        return result
-    success = status != "rejected"
-    failed_status = str(item.get("status") or "")
-    error_message = item.get("errorMsg")
-    if isinstance(error_message, str) and error_message.startswith("FAILED_"):
-        failed_status = error_message
-    normalized = _normalized_item_result(
-        item, success=success, allow_client_id_only_success=allow_client_id_only,
-        fallback_error_code=failed_status if not success else None,
-    )
-    if success:
-        normalized["status"] = status
-    return normalized
-
-
 def _normalized_item_result(
     item: dict[str, Any],
     *,
@@ -2277,7 +3441,6 @@ def _normalized_item_result(
     order_id_field: str = "orderId",
     client_id_field: str = "clientOrderId",
     allow_client_id_only_success: bool = False,
-    fallback_error_code: str | None = None,
 ) -> dict[str, Any]:
     if success:
         order_id = _optional_str(item.get(order_id_field))
@@ -2293,7 +3456,7 @@ def _normalized_item_result(
         if position_id:
             result["position_id"] = position_id
         return result
-    error_code = _optional_str(item.get("errorCode") or item.get("code") or fallback_error_code)
+    error_code = _optional_str(item.get("errorCode") or item.get("code"))
     error_message = _optional_str(item.get("errorMessage") or item.get("errorMsg") or item.get("msg"))
     if not error_code and not error_message:
         raise WeexRestBusinessError(code="invalid_response", message="WEEX mutation failure item lacked error evidence.", payload=item)
@@ -2316,27 +3479,61 @@ def _normalized_item_result(
     return result
 
 
-def _aggregate_items(*, action: str, endpoint: str, items: list[dict[str, Any]], raw: Any) -> dict[str, Any]:
+def _normalized_batch_order_item(item: dict[str, Any], *, market: str) -> dict[str, Any] | None:
+    raw_id = item.get("orderId")
+    if raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))):
+        return None
+    order_id = _optional_str(raw_id)
+    if order_id is not None and re.fullmatch(r"0|[1-9][0-9]*", order_id) is None:
+        return None
+    codes = set()
+    for field in ("errorCode", "code"):
+        value = item.get(field)
+        if value in (None, ""):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        if (code := str(value).strip()):
+            codes.add(code)
+    if len(codes) > 1:
+        return None
+    for field in ("errorMessage", "errorMsg", "msg"):
+        value = item.get(field)
+        if value is not None and not isinstance(value, str):
+            return None
+    explicit_error = bool(codes - SUCCESS_CODES) or any(
+        isinstance(value := item.get(field), str) and bool(value.strip())
+        for field in ("errorMessage", "errorMsg")
+    )
+    reported_success = item.get("success")
+    if "success" in item and type(reported_success) is not bool:
+        return None
+    if order_id and not explicit_error and (reported_success is True or market == "spot" and "success" not in item):
+        return _normalized_item_result(item, success=True)
+    if not order_id and not codes & SUCCESS_CODES and reported_success is not True:
+        if market == "futures" and reported_success is not False:
+            return None
+        message = item.get("msg")
+        if explicit_error or (reported_success is False and isinstance(message, str) and message.strip()):
+            return _normalized_item_result(item, success=False)
+    return None
+
+
+def _aggregate_items(*, action: str, endpoint: str, items: list[dict[str, Any]]) -> dict[str, Any]:
     succeeded = sum(item.get("ok") is True for item in items)
     failed = sum(item.get("ok") is False for item in items)
-    unknown = sum(item.get("ok") is None for item in items)
-    status = "unknown" if unknown else "accepted" if failed == 0 else "partially_accepted" if succeeded else "rejected"
-    if action == "cancel_scope" and not items:
-        status = "accepted_noop"
-    result = {
+    unknown = len(items) - succeeded - failed
+    return {
         "action": action,
         "endpoint": endpoint,
-        "all_succeeded": failed == 0 and unknown == 0,
+        "all_succeeded": succeeded == len(items),
         "succeeded_count": succeeded,
         "failed_count": failed,
+        **({"unknown_count": unknown} if unknown else {}),
         "items": items,
-        "status": status,
+        "status": "accepted" if succeeded == len(items) else "partially_accepted",
         "success": True,
-        "raw": raw,
     }
-    if unknown:
-        result["unknown_count"] = unknown
-    return result
 
 
 def _normalize_mutation_result(
@@ -2346,6 +3543,7 @@ def _normalize_mutation_result(
     endpoint: str,
     request_binding: dict[str, Any],
     payload: Any,
+    allow_empty_dynamic_scope: bool = False,
 ) -> dict[str, Any]:
     if action in {"batch_order", "batch_cancel"}:
         container = "orderList" if market == "spot" else None
@@ -2356,7 +3554,7 @@ def _normalize_mutation_result(
             request_binding=request_binding,
         )
         if (
-            len(raw_items) != len(requested_identifiers)
+            (action != "batch_order" and len(raw_items) != len(requested_identifiers))
             or not raw_items
             or len(set(requested_identifiers)) != len(requested_identifiers)
         ):
@@ -2365,6 +3563,19 @@ def _normalize_mutation_result(
         response_by_identifier: dict[str, dict[str, Any]] = {}
         for item in raw_items:
             returned_identifier = _batch_response_identifier(item, identity_kind=identity_kind)
+            if action == "batch_order":
+                identity_values = [item.get(field) for field in ("clientOrderId", "origClientOrderId")]
+                if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in identity_values):
+                    raise WeexRestBusinessError(
+                        code="invalid_response", message="WEEX batch order response contained an invalid identity.",
+                        payload=payload,
+                    )
+                original_id = _optional_str(item.get("origClientOrderId"))
+                if original_id is not None and original_id != returned_identifier:
+                    raise WeexRestBusinessError(
+                        code="invalid_response", message="WEEX batch order response contained conflicting identities.",
+                        payload=payload,
+                    )
             if (
                 returned_identifier is None
                 or returned_identifier not in requested_set
@@ -2376,7 +3587,7 @@ def _normalize_mutation_result(
                     payload=payload,
                 )
             response_by_identifier[returned_identifier] = item
-        if set(response_by_identifier) != requested_set:
+        if action != "batch_order" and set(response_by_identifier) != requested_set:
             raise WeexRestBusinessError(
                 code="invalid_response",
                 message="WEEX batch response identities did not cover the request.",
@@ -2384,49 +3595,83 @@ def _normalize_mutation_result(
             )
         normalized: list[dict[str, Any]] = []
         for requested_identifier in requested_identifiers:
-            item = response_by_identifier[requested_identifier]
-            if action == "batch_cancel":
-                item_result = _normalized_cancel_item(
-                    item, market=market, allow_client_id_only=identity_kind != "order_id",
-                )
+            item = response_by_identifier.get(requested_identifier, {})
+            if action == "batch_order":
+                if market == "spot" and item.get("symbol") not in (None, "", request_binding.get("symbol")):
+                    projected = None
+                else:
+                    projected = _normalized_batch_order_item(item, market=market)
+                if projected is None:
+                    normalized.append({"client_order_id": requested_identifier, "status": "unknown"})
+                    continue
+                item_result = projected
             else:
                 success = item.get("success") is True if market == "futures" else (
-                    item.get("orderId") not in (None, "") and not item.get("errorCode") and not item.get("errorMsg")
+                    str(item.get("status") or "").upper() in {"CANCELED", "CANCELLED"}
+                    and any(
+                        item.get(field) not in (None, "")
+                        for field in ("orderId", "origClientOrderId", "clientOrderId")
+                    )
                 )
                 if market == "futures" and item.get("success") not in {True, False}:
                     raise WeexRestBusinessError(code="invalid_response", message="WEEX batch item lacked a success boolean.", payload=payload)
-                item_result = _normalized_item_result(item, success=success)
+                item_result = _normalized_item_result(
+                    item, success=success, allow_client_id_only_success=market == "spot",
+                )
             item_result[
                 "requested_order_id" if identity_kind == "order_id" else "client_order_id"
             ] = requested_identifier
+            if market == "spot":
+                if action == "batch_order":
+                    symbol = item.get("symbol")
+                    if isinstance(symbol, str) and symbol and symbol == request_binding.get("symbol"):
+                        item_result["symbol"] = symbol
+                    transact_time = _spot_transact_time(item)
+                    if transact_time is not None:
+                        item_result["transact_time"] = transact_time
+                elif success:
+                    item_result["final_order_status"] = str(item["status"]).upper()
             normalized.append(item_result)
-        return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+        if not any("ok" in item for item in normalized):
+            raise WeexRestBusinessError(
+                code="invalid_response", message="WEEX batch order results could not be verified.", payload=payload,
+            )
+        return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action == "cancel_scope":
         raw_items = _extract_result_items(payload)
-        normalized = [_normalized_cancel_item(item, market=market) for item in raw_items]
-        return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+        if not raw_items and allow_empty_dynamic_scope:
+            return _aggregate_items(
+                action=action,
+                endpoint=endpoint,
+                items=[],
+            )
+        normalized = []
+        for item in raw_items:
+            success = item.get("success") is True if market == "futures" else (
+                str(item.get("status") or "").upper() in {"CANCELED", "CANCELLED"} and item.get("orderId") not in (None, "")
+            )
+            if market == "futures" and item.get("success") not in {True, False}:
+                raise WeexRestBusinessError(code="invalid_response", message="WEEX scope-cancel item lacked a success boolean.", payload=payload)
+            item_result = _normalized_item_result(item, success=success)
+            if market == "spot" and success:
+                item_result["final_order_status"] = str(item["status"]).upper()
+            normalized.append(item_result)
+        return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
-    if action == "conditional_cancel":
+    if action in {"conditional_order", "conditional_cancel"}:
         item = _extract_mapping_payload(payload)
-        if str(item.get("orderId") or "") != str(request_binding.get("orderId") or ""):
+        _raise_if_trade_rejected(payload, item)
+        if item.get("success") is not True:
+            raise WeexRestBusinessError(code="invalid_response", message="WEEX conditional mutation lacked success evidence.", payload=payload)
+        if action == "conditional_cancel" and str(item.get("orderId") or "") != str(request_binding.get("orderId") or ""):
             raise WeexRestBusinessError(
                 code="invalid_response",
                 message="WEEX conditional cancellation response did not match the requested order.",
                 payload=payload,
             )
-        item_result = _normalized_cancel_item(item, market=market)
-        if item_result.get("ok") is not True:
-            raise WeexRestBusinessError(code="invalid_response", message="WEEX conditional cancellation lacked success evidence.", payload=payload)
-        return {"action": action, "endpoint": endpoint, **item_result, "success": True, "raw": payload}
-
-    if action == "conditional_order":
-        item = _extract_mapping_payload(payload)
-        _raise_if_trade_rejected(payload, item)
-        if item.get("success") is not True:
-            raise WeexRestBusinessError(code="invalid_response", message="WEEX conditional mutation lacked success evidence.", payload=payload)
         item_result = _normalized_item_result(item, success=True)
-        return {"action": action, "endpoint": endpoint, **item_result, "status": "accepted", "success": True, "raw": payload}
+        return {"action": action, "endpoint": endpoint, **item_result, "status": "accepted", "success": True}
 
     if action == "tp_sl":
         if endpoint == FUTURES_PLACE_TP_SL_PATH:
@@ -2437,36 +3682,25 @@ def _normalize_mutation_result(
                     message="WEEX TP/SL placement must return exactly one result.",
                     payload=payload,
                 )
-            item = raw_items[0]
-            if item.get("success") is False:
-                raise TradeMutationError(
-                    code="upstream_error",
-                    message="WEEX rejected the TP/SL placement.",
-                    outcome_class="definitive_rejection",
-                    write_attempted=True,
-                    details=_merge_safe_details(
-                        _mutation_identity_details(action=action, request_binding=request_binding),
-                        upstream_code=item.get("errorCode"),
-                    ),
-                )
-            if item.get("success") is not True:
-                raise WeexRestBusinessError(code="invalid_response", message="WEEX TP/SL item lacked a success boolean.", payload=payload)
-            try:
-                _normalize_order_id(item.get("orderId"))
-            except ValueError as exc:
-                raise WeexRestBusinessError(
-                    code="invalid_response", message="WEEX TP/SL success lacked a valid order ID.", payload=payload,
-                ) from exc
-            return _aggregate_items(
-                action=action, endpoint=endpoint, items=[_normalized_item_result(item, success=True)], raw=payload,
-            )
+            normalized = []
+            for item in raw_items:
+                if item.get("success") not in {True, False}:
+                    raise WeexRestBusinessError(code="invalid_response", message="WEEX TP/SL item lacked a success boolean.", payload=payload)
+                normalized.append(_normalized_item_result(item, success=item["success"] is True))
+            return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
         item = _extract_mapping_payload(payload)
         if item.get("success") is not True:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX TP/SL modification lacked success evidence.", payload=payload)
-        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True, "raw": payload}
+        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True}
 
     if action == "close_positions":
         raw_items = _extract_result_items(payload)
+        if not raw_items and allow_empty_dynamic_scope:
+            return _aggregate_items(
+                action=action,
+                endpoint=endpoint,
+                items=[],
+            )
         if not raw_items:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX closePositions returned no result.", payload=payload)
         requested_position_id = _optional_str(request_binding.get("positionId"))
@@ -2484,13 +3718,13 @@ def _normalize_mutation_result(
             if item.get("success") not in {True, False}:
                 raise WeexRestBusinessError(code="invalid_response", message="WEEX closePositions item lacked success evidence.", payload=payload)
             normalized.append(_normalized_item_result(item, success=success, order_id_field="successOrderId"))
-        return _aggregate_items(action=action, endpoint=endpoint, items=normalized, raw=payload)
+        return _aggregate_items(action=action, endpoint=endpoint, items=normalized)
 
     if action in {"position_margin", "auto_append_margin"}:
         item = _extract_mapping_payload(payload)
         if not _has_success_code(payload, endpoint=endpoint) and item.get("success") is not True:
             raise WeexRestBusinessError(code="invalid_response", message="WEEX account mutation lacked a known success code.", payload=payload)
-        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True, "raw": payload}
+        return {"action": action, "endpoint": endpoint, "status": "accepted", "success": True}
 
     raise ValueError("Unsupported mutation response action.")
 
@@ -2524,7 +3758,7 @@ def _batch_request_identifiers(
     if isinstance(request_binding.get(order_field), list):
         return "order_id", [str(value) for value in request_binding[order_field]]
     if isinstance(request_binding.get(client_field), list):
-        identity_kind = "spot_client_order_id" if market == "spot" else "futures_cancel_client_order_id"
+        identity_kind = "spot_client_order_id" if market == "spot" else "client_order_id"
         return identity_kind, [str(value) for value in request_binding[client_field]]
     raise WeexRestBusinessError(
         code="invalid_response",
@@ -2538,13 +3772,6 @@ def _batch_response_identifier(item: dict[str, Any], *, identity_kind: str) -> s
         return _optional_str(item.get("orderId"))
     if identity_kind == "spot_client_order_id":
         return _optional_str(item.get("origClientOrderId") or item.get("clientOrderId"))
-    if identity_kind == "futures_cancel_client_order_id":
-        original = item.get("origClientOrderId")
-        alternate = item.get("clientOrderId")
-        if original not in (None, "") and alternate not in (None, "") and original != alternate:
-            return None
-        identity = original if original not in (None, "") else alternate
-        return identity if isinstance(identity, str) else None
     return _optional_str(item.get("clientOrderId") or item.get("origClientOrderId"))
 
 
@@ -2605,13 +3832,44 @@ def _default_transport(prepared: dict[str, Any], timeout_seconds: float) -> byte
         ) from exc
 
 
-def _mutation_http_error(exc: HTTPError, *, details: dict[str, Any] | None) -> TradeMutationError:
+def _is_confirmed_batch_order_rejection(payload: Any) -> bool:
+    if not isinstance(payload, dict) or payload.get("success", False) is not False:
+        return False
+    code = payload.get("code")
+    if type(code) not in (int, str):
+        return False
+    code = str(code).strip()
+    # The V3 error envelope uses negative business codes. Unknown and system
+    # errors do not establish that the write was rejected.
+    if re.fullmatch(r"-[1-9][0-9]{3,9}", code) is None or code in {"-1000", "-1054"}:
+        return False
+    if any(payload.get(key) is not None and not isinstance(payload[key], str) for key in ("msg", "message")):
+        return False
+    # A body carrying order evidence cannot be used as a whole-request denial.
+    return all(payload.get(key) is None for key in (
+        "orderList", "orderId", "clientOrderId", "origClientOrderId",
+        "data", "result", "response", "payload", "body",
+    ))
+
+
+def _mutation_http_error(
+    exc: HTTPError, *, action: str, details: dict[str, Any] | None, verify_prewrite_denial: bool = False,
+) -> TradeMutationError:
     error_body = exc.read()
     upstream_code = f"http_{exc.code}"
     explicit_rejection = False
+    duplicate_field = False
+    payload: Any = None
+
+    def decode_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate_field
+        result = dict(pairs)
+        duplicate_field |= len(result) != len(pairs)
+        return result
+
     if error_body:
         try:
-            payload = json.loads(error_body.decode("utf-8"))
+            payload = json.loads(error_body.decode("utf-8"), object_pairs_hook=decode_object)
         except (UnicodeDecodeError, json.JSONDecodeError):
             payload = None
         if payload is not None:
@@ -2619,13 +3877,27 @@ def _mutation_http_error(exc: HTTPError, *, details: dict[str, Any] | None) -> T
                 raise_for_weex_business_error(payload)
             except WeexRestBusinessError as business_error:
                 upstream_code = business_error.safe_details()["upstream_code"]
-                explicit_rejection = True
+                explicit_rejection = action != "batch_order" or _is_confirmed_batch_order_rejection(payload)
     conservative_unknown_statuses = {408, 409, 425, 429}
     outcome_class = (
         "definitive_rejection"
         if explicit_rejection and 400 <= exc.code < 500 and exc.code not in conservative_unknown_statuses
         else "unknown"
     )
+    safe_details = _merge_safe_details(details, upstream_code=upstream_code, http_status=exc.code)
+    if (
+        outcome_class == "definitive_rejection"
+        and verify_prewrite_denial
+        and not duplicate_field
+        and isinstance(payload, dict)
+        and (payload.keys() == {"code", "msg"} or payload.keys() == {"code", "msg", "data"})
+        and payload.get("data") is None
+        and type(denial_code := payload["code"]) is int
+        and _PREWRITE_DENIAL_HTTP_STATUS.get(denial_code) == exc.code
+        and isinstance(payload["msg"], str)
+        and payload["msg"].strip()
+    ):
+        return _ProvenPrewriteRejection(upstream_code=str(denial_code), details=safe_details)
     message = (
         "WEEX explicitly rejected the mutation."
         if outcome_class == "definitive_rejection"
@@ -2636,7 +3908,7 @@ def _mutation_http_error(exc: HTTPError, *, details: dict[str, Any] | None) -> T
         message=message,
         outcome_class=outcome_class,
         write_attempted=True,
-        details=_merge_safe_details(details, upstream_code=upstream_code, http_status=exc.code),
+        details=safe_details,
     )
 
 
@@ -2675,7 +3947,7 @@ def _extract_mapping_payload(payload: Any) -> dict[str, Any]:
     raise WeexRestBusinessError(code="invalid_response", message="WEEX response must be an object.", payload=payload)
 
 
-def _extract_symbol_config(payload: Any, *, symbol: str) -> dict[str, Any]:
+def _extract_symbol_leverages(payload: Any, *, symbol: str) -> dict[str, str]:
     data = payload.get("data") if isinstance(payload, dict) and "data" in payload else payload
     items = data if isinstance(data, list) else [data]
     config = next(
@@ -2693,20 +3965,7 @@ def _extract_symbol_config(payload: Any, *, symbol: str) -> dict[str, Any]:
             message="WEEX symbol configuration did not contain the requested symbol.",
             payload=payload,
         )
-    return config
-
-
-def _extract_symbol_leverages(payload: Any, *, symbol: str) -> dict[str, str]:
-    config = _extract_symbol_config(payload, symbol=symbol)
-    try:
-        margin_type = _normalize_margin_mode(config.get("marginType"))
-    except ValueError:
-        raise WeexRestBusinessError(
-            code="invalid_response",
-            message="WEEX symbol configuration contained an invalid margin type.",
-            payload=payload,
-        ) from None
-    result: dict[str, str] = {"marginType": margin_type}
+    result: dict[str, str] = {}
     for field in ("crossLeverage", "isolatedLongLeverage", "isolatedShortLeverage"):
         raw_value = config.get(field)
         normalized = str(raw_value or "").strip()
@@ -2735,8 +3994,7 @@ def _raise_if_trade_rejected(outer: Any, inner: dict[str, Any]) -> None:
 def _has_success_code(payload: Any, *, endpoint: str | None = None) -> bool:
     if not isinstance(payload, dict):
         return False
-    raw_code = payload.get("code")
-    code = str(raw_code) if raw_code is not None else ""
+    code = str(payload.get("code") or "")
     return code in SUCCESS_CODES or (endpoint in FUTURES_HTTP_200_SUCCESS_PATHS and code == "200")
 
 
@@ -2744,6 +4002,7 @@ def _leverage_response_matches_request(
     *,
     request_body: dict[str, Any],
     response_payload: dict[str, Any],
+    explicit_atomic: bool,
 ) -> bool:
     symbol = request_body.get("symbol")
     margin_type = request_body.get("marginType")
@@ -2754,11 +4013,14 @@ def _leverage_response_matches_request(
     if margin_type not in (None, "") and str(response_payload.get("marginType") or "").upper() != str(margin_type).upper():
         return False
     leverage_fields = ("crossLeverage", "isolatedLongLeverage", "isolatedShortLeverage")
-    return all(
-        request_body.get(field) not in (None, "")
-        and str(response_payload.get(field)) == str(request_body[field])
-        for field in leverage_fields
-    )
+    expected = [(field, request_body.get(field)) for field in leverage_fields if request_body.get(field) not in (None, "")]
+    if explicit_atomic:
+        return bool(expected) and all(str(response_payload.get(field)) == str(value) for field, value in expected)
+    if margin_type in (None, ""):
+        return False
+    if str(margin_type).upper() == "CROSSED":
+        return str(response_payload.get("crossLeverage")) == str(request_body.get("crossLeverage"))
+    return bool(expected) and all(str(response_payload.get(field)) == str(value) for field, value in expected)
 
 
 def _optional_str(value: Any) -> str | None:

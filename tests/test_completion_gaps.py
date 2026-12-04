@@ -3,16 +3,17 @@ import unittest
 
 
 class FakeSecretProvider:
-    def resolve(self, *, credential_argument, context, required_permission):
+    def resolve(self, *, invocation_context, required_capabilities):
         from weex_mcp.secret_provider import ResolvedWeexCredential
 
         return ResolvedWeexCredential(
-            key_id=str(credential_argument["key_id"]),
+            key_id=invocation_context.credential_binding.binding_id,
             api_key="AK_TEST",
             api_secret="SK_TEST",
             api_passphrase="PP_TEST",
-            permissions=frozenset([required_permission]),
-            fingerprint="fp_test",
+            permissions=required_capabilities,
+            fingerprint=invocation_context.credential_binding.credential_fingerprint,
+            valid_until=invocation_context.credential_binding.valid_until,
         )
 
 
@@ -35,147 +36,11 @@ class FakeMarketRulesAdapter:
 
 class CompletionGapTests(unittest.TestCase):
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a", request_id="request_a")
-
-    def _trade_credential(self):
-        return {
-            "type": "credential_ref",
-            "ref": "credref_trade",
-            "key_id": "key_trade",
-            "permissions": ["TRADE"],
-        }
-
-    def test_default_trade_preview_with_credential_ref_requires_provider_and_creates_no_preview(self):
-        from weex_mcp.service import build_default_service
-
-        response = build_default_service(trade_enabled=True).handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "default_preview",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_preview_order",
-                    "arguments": {
-                        "market": "futures",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "position_side": "LONG",
-                        "order_type": "MARKET",
-                        "quantity": "0.001",
-                        "client_order_id": "default-preview-1",
-                        "credential": self._trade_credential(),
-                    },
-                },
-            },
-            context=self._context(),
+        return authenticated_context(
+            tenant_id="tenant_a", user_id="user_a", session_id="session_a", request_id="request_a"
         )
-
-        self.assertFalse(response["result"]["ok"])
-        self.assertEqual(response["result"]["error"]["code"], "secret_provider_unconfigured")
-        self.assertNotIn("preview_id", response["result"])
-
-    def test_trade_preview_resolves_provider_without_unrelated_access_probe(self):
-        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.service import build_default_service
-
-        network_calls = []
-        adapter = WeexTradeRestAdapter(
-            secret_provider=FakeSecretProvider(),
-            market_adapter=FakeMarketRulesAdapter(),
-            transport=lambda prepared, timeout: (
-                network_calls.append(prepared)
-                or json.dumps({"canTrade": True, "balances": []}).encode()
-            ),
-        )
-        response = build_default_service(trade_enabled=True, trade_adapter=adapter).handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "provider_preview",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_preview_order",
-                    "arguments": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "order_type": "MARKET",
-                        "quantity": "1",
-                        "client_order_id": "provider-preview-1",
-                        "credential": self._trade_credential(),
-                    },
-                },
-            },
-            context=self._context(),
-        )
-
-        self.assertTrue(response["result"]["ok"])
-        self.assertEqual(network_calls, [])
-
-    def test_trade_preview_fails_when_provider_is_unconfigured(self):
-        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import UnconfiguredSecretProvider
-        from weex_mcp.service import build_default_service
-
-        adapter = WeexTradeRestAdapter(secret_provider=UnconfiguredSecretProvider())
-        response = build_default_service(trade_enabled=True, trade_adapter=adapter).handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "provider_missing",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_preview_order",
-                    "arguments": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "order_type": "MARKET",
-                        "quantity": "1",
-                        "client_order_id": "provider-missing-1",
-                        "credential": self._trade_credential(),
-                    },
-                },
-            },
-            context=self._context(),
-        )
-
-        self.assertFalse(response["result"]["ok"])
-        self.assertEqual(response["result"]["error"]["code"], "secret_provider_unconfigured")
-        self.assertNotIn("preview_id", response["result"])
-
-    def test_trade_preview_rejects_non_positive_quantity(self):
-        from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.service import build_default_service
-
-        adapter = WeexTradeRestAdapter(secret_provider=FakeSecretProvider())
-        response = build_default_service(trade_enabled=True, trade_adapter=adapter).handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "quantity_invalid",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_preview_order",
-                    "arguments": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "order_type": "MARKET",
-                        "quantity": "0",
-                        "client_order_id": "invalid-quantity-1",
-                        "credential": self._trade_credential(),
-                    },
-                },
-            },
-            context=self._context(),
-        )
-
-        self.assertFalse(response["result"]["ok"])
-        self.assertEqual(response["result"]["error"]["code"], "invalid_arguments")
 
     def test_market_adapters_reject_malformed_success_payloads(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
@@ -197,102 +62,13 @@ class CompletionGapTests(unittest.TestCase):
             secret_provider=FakeSecretProvider(),
             transport=lambda prepared, timeout: b'{"code":"0","data":{}}',
         )
-        credential = {"type": "credential_ref", "ref": "ref", "key_id": "key"}
         with self.assertRaises(WeexRestBusinessError):
-            adapter.get_balance(market="spot", trading_mode="live", credential_argument=credential, context=self._context())
+            adapter.get_balance(market="spot", trading_mode="live", context=self._context())
         with self.assertRaises(WeexRestBusinessError):
-            adapter.get_positions(
-                market="futures", trading_mode="live", credential_argument=credential, context=self._context()
-            )
-
-    def test_trade_rejection_is_an_outer_error_and_is_not_cached(self):
-        from weex_mcp.service import build_default_service
-
-        class RejectingAdapter:
-            def resolve_credential(self, *, credential_argument, context):
-                from weex_mcp.secret_provider import ResolvedWeexCredential
-
-                return ResolvedWeexCredential(
-                    key_id="rejecting-key",
-                    api_key="AK_FAKE",
-                    api_secret="SK_FAKE",
-                    api_passphrase="PP_FAKE",
-                    permissions=frozenset(["TRADE"]),
-                    fingerprint="rejecting-fp",
-                )
-
-            def preview_order(self, *, arguments, credential, credential_argument, context):
-                return {
-                    "risk_signature": "rejecting",
-                    "summary": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "action": "order",
-                        "endpoint": "/api/v3/order",
-                        "request_body": {
-                            "symbol": "BTCUSDT",
-                            "side": "BUY",
-                            "type": "MARKET",
-                            "quantity": "1",
-                            "newClientOrderId": arguments["client_order_id"],
-                        },
-                    },
-                    "risk": {"status": "review_required", "alerts": []},
-                }
-
-            def confirm_order(self, **kwargs):
-                return {"success": False, "status": "rejected_by_exchange"}
-
-        service = build_default_service(trade_enabled=True, trade_adapter=RejectingAdapter())
-        preview = service.handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "reject_preview",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_preview_order",
-                    "arguments": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "order_type": "MARKET",
-                        "quantity": "1",
-                        "client_order_id": "reject-order-1",
-                        "credential": self._trade_credential(),
-                    },
-                },
-            },
-            context=self._context(),
-        )
-        result = service.handle_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": "reject_confirm",
-                "method": "tools/call",
-                "params": {
-                    "name": "trade_confirm_order",
-                    "arguments": {
-                        "market": "spot",
-                        "trading_mode": "live",
-                        "symbol": "BTCUSDT",
-                        "side": "BUY",
-                        "order_type": "MARKET",
-                        "quantity": "1",
-                        "client_order_id": "reject-order-1",
-                        "preview_id": preview["result"]["preview_id"],
-                        "confirmation": {"accepted": True},
-                        "credential": self._trade_credential(),
-                    },
-                },
-            },
-            context=self._context(),
-        )
-
-        self.assertFalse(result["result"]["ok"])
-        self.assertEqual(result["result"]["error"]["code"], "upstream_error")
+            adapter.get_positions(market="futures", trading_mode="live", context=self._context())
 
     def test_audit_sink_records_safe_account_and_trade_events(self):
+        from weex_mcp.adapters.trade_guard import FailClosedTradeAdapter
         from weex_mcp.audit import MemoryAuditSink
         from weex_mcp.service import build_default_service
 
@@ -301,7 +77,12 @@ class CompletionGapTests(unittest.TestCase):
                 return {"balances": []}
 
         sink = MemoryAuditSink()
-        service = build_default_service(account_adapter=AccountAdapter(), audit_sink=sink)
+        service = build_default_service(
+            trade_enabled=True,
+            account_adapter=AccountAdapter(),
+            trade_adapter=FailClosedTradeAdapter(),
+            audit_sink=sink,
+        )
         service.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
@@ -312,12 +93,6 @@ class CompletionGapTests(unittest.TestCase):
                     "arguments": {
                         "market": "spot",
                         "trading_mode": "live",
-                        "credential": {
-                            "type": "credential_ref",
-                            "ref": "TOP_SECRET_REF",
-                            "key_id": "key_account",
-                            "permissions": ["USER_DATA"],
-                        },
                     },
                 },
             },
@@ -335,23 +110,23 @@ class CompletionGapTests(unittest.TestCase):
                 "id": "audit_trade",
                 "method": "tools/call",
                 "params": {
-                    "name": "trade_preview_order",
+                    "name": "trade_place_order",
                     "arguments": {
                         "market": "futures",
                         "trading_mode": "live",
                         "symbol": "BTCUSDT",
                         "side": "BUY",
+                        "position_side": "LONG",
                         "order_type": "MARKET",
                         "quantity": "1",
                         "client_order_id": "audit-preview-1",
-                        "credential": self._trade_credential(),
                     },
                 },
             },
             context=self._context(),
         )
         self.assertEqual(len(sink.events), 2)
-        self.assertEqual(sink.events[1]["tool_name"], "trade_preview_order")
+        self.assertEqual(sink.events[1]["tool_name"], "trade_place_order")
         self.assertFalse(sink.events[1]["success"])
 
     def test_default_service_uses_configured_file_audit_sink(self):
@@ -359,9 +134,10 @@ class CompletionGapTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
+        from tests.context_helpers import authenticated_context
+
         from weex_mcp.service import build_default_service
         from weex_mcp.settings import Settings
-        from weex_mcp.tenant_context import TenantContext
 
         class AccountAdapter:
             def get_balance(self, **kwargs):
@@ -383,16 +159,10 @@ class CompletionGapTests(unittest.TestCase):
                         "arguments": {
                             "market": "spot",
                             "trading_mode": "live",
-                            "credential": {
-                                "type": "plaintext",
-                                "api_key": "AK_FILE_SERVICE",
-                                "api_secret": "SK_FILE_SERVICE",
-                                "api_passphrase": "PP_FILE_SERVICE",
-                            },
                         },
                     },
                 },
-                context=TenantContext(tenant_id="tenant", user_id="user", session_id="session"),
+                context=authenticated_context(tenant_id="tenant", user_id="user", session_id="session"),
             )
             lines = audit_path.read_text(encoding="utf-8").splitlines()
 
@@ -419,31 +189,10 @@ class CompletionGapTests(unittest.TestCase):
         from weex_mcp.service import build_default_service
 
         service = build_default_service()
-        self.assertIsNone(service.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}))
+        self.assertIsNone(
+            service.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        )
         self.assertIsNone(service.handle_jsonrpc({"jsonrpc": "2.0", "method": "unknown/notification", "params": {}}))
-
-    def test_legacy_invalid_envelopes_without_id_are_not_notifications(self):
-        from weex_mcp.service import build_default_service
-
-        service = build_default_service()
-        for request in (
-            {"method": "tools/list"},
-            {"jsonrpc": "1.0", "method": "tools/list"},
-            {"jsonrpc": "2.0"},
-            {"jsonrpc": "2.0", "method": 1},
-            {"jsonrpc": "2.0", "method": ""},
-        ):
-            with self.subTest(request=request):
-                response = service.handle_jsonrpc(request, protocol_version="2025-03-26")
-                self.assertIsNotNone(response)
-                self.assertEqual(response["error"]["code"], -32600)
-                self.assertIsNone(response["id"])
-
-        for method in ("notifications/initialized", "unknown/notification", "tools/call"):
-            with self.subTest(method=method):
-                self.assertIsNone(service.handle_jsonrpc(
-                    {"jsonrpc": "2.0", "method": method}, protocol_version="2025-03-26",
-                ))
 
     def test_http_notification_returns_empty_202(self):
         from weex_mcp.http_app import handle_mcp_post
@@ -454,7 +203,3 @@ class CompletionGapTests(unittest.TestCase):
         )
         self.assertEqual(response.status, 202)
         self.assertEqual(response.body, "")
-
-
-if __name__ == "__main__":
-    unittest.main()

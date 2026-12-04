@@ -12,8 +12,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..secret_provider import SecretProvider
-from ..tenant_context import TenantContext
+from ..invocation_context import AuthenticatedInvocationContext
+from ..secret_provider import SecretProvider, resolve_bound_credential
+from .market import FUTURES_STANDARD_DEMO_ORIGINS
 from .rest_errors import (
     WeexHttpResponse,
     WeexRestBusinessError,
@@ -52,26 +53,57 @@ FUTURES_ALL_ALGO_ORDERS_PATH = "/capi/v3/allAlgoOrders"
 
 _DAY_MS = 24 * 60 * 60 * 1000
 _FUTURES_ORDER_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
+_SPOT_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
 _FUTURES_INCOME_MAX_RANGE_MS = 100 * _DAY_MS
 _FUTURES_TRADE_MAX_RANGE_MS = 7 * _DAY_MS
 _FUTURES_TRADE_MAX_AGE_MS = 365 * _DAY_MS
-_SPOT_HISTORY_MAX_RANGE_MS = 90 * _DAY_MS
-_SPOT_HISTORY_MAX_AGE_MS = 365 * _DAY_MS
 _MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
-_TRANSFER_DEFAULT_RANGE_MS = 7 * _DAY_MS
-_TRANSFER_MAX_RANGE_MS = 3 * 2_626_560_000
-_TRANSFER_ACCOUNT_TYPES = frozenset({"EXCHANGE", "OTC_SGD", "USD_MIX", "USDT_MIX", "CONTRACT"})
 _SPOT_TAX_MONTH_PATTERN = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
-_SPOT_READ_ID_FIELDS = {
-    "orders": ("orderId",),
-    "trades": ("id", "orderId"),
-}
-_FUTURES_READ_ID_FIELDS = {
-    "positions": ("id", "separatedOpenOrderId"),
-    "orders": ("orderId",),
-    "trades": ("id", "orderId"),
-    "bills": ("billId",),
-}
+_SPOT_TAX_MIN_MONTH = "2021-01"
+_FUTURES_INCOME_TYPES = frozenset(
+    {
+        "unknown_collateral_transaction_type",
+        "deposit",
+        "withdraw",
+        "transfer_in",
+        "transfer_out",
+        "margin_move_in",
+        "margin_move_out",
+        "position_open_long",
+        "position_open_short",
+        "position_close_long",
+        "position_close_short",
+        "position_funding",
+        "order_fill_fee_income",
+        "order_liquidate_fee_income",
+        "start_liquidate",
+        "finish_liquidate",
+        "order_fix_margin_amount",
+        "trace_trading_profit_pay",
+        "trace_trading_profit_receive",
+        "tracking_follow_pay",
+        "tracking_system_pre_receive",
+        "tracking_follow_back",
+        "tracking_trader_income",
+        "tracking_system_back",
+        "tracking_system_give",
+        "tracking_trader_share",
+        "tracking_third_party_share",
+    }
+)
+_BILL_INTEGER_FIELDS = frozenset(
+    {
+        "coin_id",
+        "after",
+        "before",
+        "start_time",
+        "end_time",
+        "limit",
+        "page",
+        "next_key_id",
+        "next_key_time",
+    }
+)
 
 PreparedTransport = Callable[[dict[str, Any], float], bytes | WeexHttpResponse]
 
@@ -98,8 +130,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -108,8 +139,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         ...
@@ -120,8 +150,7 @@ class AccountAdapter(Protocol):
         market: str,
         trading_mode: str,
         symbol: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -130,8 +159,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         status: str,
         **filters: Any,
     ) -> dict[str, Any]:
@@ -142,8 +170,7 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         ...
@@ -153,25 +180,24 @@ class AccountAdapter(Protocol):
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         ...
 
-    def get_config(self, *, market: str, trading_mode: str, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def get_config(self, *, market: str, trading_mode: str, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         ...
 
-    def get_commission_rate(self, *, market: str, trading_mode: str, symbol: str, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def get_commission_rate(self, *, market: str, trading_mode: str, symbol: str, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         ...
 
-    def get_symbol_config(self, *, market: str, trading_mode: str, symbol: str | None, credential_argument: dict[str, Any], context: TenantContext) -> dict[str, Any]:
+    def get_symbol_config(self, *, market: str, trading_mode: str, symbol: str | None, context: AuthenticatedInvocationContext) -> dict[str, Any]:
         ...
 
-    def get_conditional_orders(self, *, market: str, trading_mode: str, status: str, credential_argument: dict[str, Any], context: TenantContext, **filters: Any) -> dict[str, Any]:
+    def get_conditional_orders(self, *, market: str, trading_mode: str, status: str, context: AuthenticatedInvocationContext, **filters: Any) -> dict[str, Any]:
         ...
 
-    def get_transfer_records(self, *, market: str, trading_mode: str, credential_argument: dict[str, Any], context: TenantContext, **filters: Any) -> dict[str, Any]:
+    def get_transfer_records(self, *, market: str, trading_mode: str, context: AuthenticatedInvocationContext, **filters: Any) -> dict[str, Any]:
         ...
 
 
@@ -201,25 +227,33 @@ class WeexAccountRestAdapter:
         self.transport = transport or _default_transport
         self.time_func = time_func or time.time
 
+    @property
+    def _uses_official_demo_origin(self) -> bool:
+        return self.futures_base_url in FUTURES_STANDARD_DEMO_ORIGINS
+
     def get_balance(
         self,
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
         normalized_mode = _normalize_trading_mode(trading_mode)
         if normalized_market == "spot" and normalized_mode != "live":
             raise ValueError("Spot account balance only supports live trading_mode.")
 
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_balance",
         )
-        path = _balance_path(market=normalized_market, trading_mode=normalized_mode)
+        path = _balance_path(
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            official_demo_origin=self._uses_official_demo_origin,
+        )
         payload = self._signed_request(
             market=normalized_market,
             method="GET",
@@ -235,27 +269,32 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
         normalized_mode = _normalize_trading_mode(trading_mode)
         if normalized_market == "spot":
             raise ValueError("Spot account does not expose positions.")
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_positions",
         )
-        path = FUTURES_SIM_POSITIONS_PATH if normalized_mode == "demo" else FUTURES_POSITIONS_PATH
-        normalized_symbol = _normalize_account_symbol(symbol, trading_mode=normalized_mode) if symbol else None
+        official_demo_origin = self._uses_official_demo_origin
+        path = FUTURES_SIM_POSITIONS_PATH if normalized_mode == "demo" and not official_demo_origin else FUTURES_POSITIONS_PATH
+        normalized_symbol = (
+            _normalize_account_symbol(symbol, trading_mode=normalized_mode, official_demo_origin=official_demo_origin)
+            if symbol else None
+        )
         payload = self._signed_request(market=normalized_market, method="GET", path=path, query={}, body={}, credential=credential)
         result = _normalize_private_resource(
             market=normalized_market,
             trading_mode=normalized_mode,
             resource="positions",
             payload=payload,
+            official_demo_origin=official_demo_origin,
         )
         if normalized_symbol and isinstance(result["positions"], list):
             result["positions"] = [
@@ -271,16 +310,16 @@ class WeexAccountRestAdapter:
         market: str,
         trading_mode: str,
         symbol: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
         normalized_symbol = _normalize_symbol(symbol)
         assert normalized_symbol is not None
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_position",
         )
         payload = self._signed_request(
             market=normalized_market,
@@ -304,10 +343,9 @@ class WeexAccountRestAdapter:
             "market": normalized_market,
             "trading_mode": normalized_mode,
             "symbol": normalized_symbol,
-            "positions": [_stringify_id_fields(item, _FUTURES_READ_ID_FIELDS["positions"]) for item in positions],
+            "positions": positions,
             "source": "weex_private_rest",
             "endpoint": "account.get_single_position",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_orders(
@@ -315,8 +353,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         status: str,
         **filters: Any,
     ) -> dict[str, Any]:
@@ -326,25 +363,36 @@ class WeexAccountRestAdapter:
         normalized_status = str(status).strip().lower()
         if normalized_status not in {"open", "history", "single"}:
             raise ValueError("status must be one of open, history, single.")
+        official_demo_origin = self._uses_official_demo_origin
+        official_demo_history = (
+            official_demo_origin and normalized_market == "futures"
+            and normalized_mode == "demo" and normalized_status == "history"
+        )
         _validate_order_filters(market=normalized_market, status=normalized_status, filters=filters)
         _validate_order_numeric_filters(
             market=normalized_market,
-            trading_mode=normalized_mode,
             status=normalized_status,
             filters=filters,
-            now_ms=int(self.time_func() * 1000),
+            legacy_demo_history=normalized_mode == "demo" and not official_demo_origin,
         )
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_orders",
         )
-        path = _orders_path(market=normalized_market, trading_mode=normalized_mode, status=normalized_status)
+        path = _orders_path(
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            status=normalized_status,
+            official_demo_origin=official_demo_origin,
+        )
         query = _build_orders_query(
             market=normalized_market,
             trading_mode=normalized_mode,
             status=normalized_status,
             filters=dict(filters),
+            official_demo_origin=official_demo_origin,
         )
         payload = self._signed_request(market=normalized_market, method="GET", path=path, query=query, body={}, credential=credential)
         result = _normalize_private_resource(
@@ -353,10 +401,14 @@ class WeexAccountRestAdapter:
             resource="orders",
             payload=payload,
             extra={"status": normalized_status},
+            official_demo_origin=official_demo_origin,
         )
-        if normalized_market == "futures" and normalized_status == "history":
-            # The ordinary-account upstream drops page; the response does not identify the account branch.
-            result["pagination"] = {"status": "unverified"}
+        if normalized_status == "single":
+            _require_single_order_identity(
+                result["orders"],
+                filters=filters,
+                payload=payload,
+            )
         if (
             normalized_market == "futures"
             and normalized_mode == "demo"
@@ -364,12 +416,28 @@ class WeexAccountRestAdapter:
             and filters.get("symbol")
             and isinstance(result["orders"], list)
         ):
-            requested_symbol = _normalize_demo_symbol_for_display(str(filters["symbol"]))
-            result["orders"] = [
-                item
-                for item in result["orders"]
-                if isinstance(item, dict) and str(item.get("symbol") or "").upper() == requested_symbol
-            ]
+            requested_symbol = _normalize_account_symbol(
+                str(filters["symbol"]),
+                trading_mode=normalized_mode,
+                official_demo_origin=official_demo_origin,
+            )
+            if official_demo_history:
+                # Filtering out rows would turn a full page into a false end of history.
+                if any(
+                    _normalize_upstream_symbol(item.get("symbol"), payload=payload) != requested_symbol
+                    for item in result["orders"]
+                ):
+                    raise WeexRestBusinessError(
+                        code="invalid_response",
+                        message="WEEX futures demo order history did not match the requested symbol.",
+                        payload=payload,
+                    )
+            else:
+                result["orders"] = [
+                    item
+                    for item in result["orders"]
+                    if isinstance(item, dict) and str(item.get("symbol") or "").upper() == requested_symbol
+                ]
         return result
 
     def get_trades(
@@ -377,8 +445,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
@@ -386,18 +453,17 @@ class WeexAccountRestAdapter:
         _reject_spot_demo(normalized_market, normalized_mode)
         if normalized_market == "futures" and normalized_mode == "demo":
             raise ValueError("Demo futures does not expose a dedicated trade details endpoint in the local catalog.")
-        if normalized_market == "spot" and not filters.get("symbol"):
-            raise ValueError("symbol is required for spot trade history.")
         _validate_trade_filters(market=normalized_market, filters=filters)
         _validate_trade_numeric_filters(
             market=normalized_market,
             filters=filters,
             now_ms=int(self.time_func() * 1000),
         )
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_trades",
         )
         path = SPOT_MY_TRADES_PATH if normalized_market == "spot" else FUTURES_USER_TRADES_PATH
         query = _filter_query(filters)
@@ -409,8 +475,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market = _normalize_market(market)
@@ -418,12 +483,15 @@ class WeexAccountRestAdapter:
         _reject_spot_demo(normalized_market, normalized_mode)
         if normalized_market == "futures" and normalized_mode == "demo":
             raise ValueError("Demo futures does not expose account bills in the local catalog.")
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_bills",
         )
         bill_type = str(filters.pop("bill_type", "") or ("account" if normalized_market == "spot" else "income")).strip().lower()
+        if filters.get("income_type") not in (None, ""):
+            filters["income_type"] = str(filters["income_type"]).strip().lower()
         _validate_bill_filters(market=normalized_market, bill_type=bill_type, filters=filters)
         _validate_bill_numeric_filters(market=normalized_market, bill_type=bill_type, filters=filters)
         path = _bills_path(market=normalized_market, bill_type=bill_type)
@@ -442,14 +510,14 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_account_mode(market, trading_mode)
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument,
+        credential = self._resolve_credential(
             context=context,
-            required_permission="USER_DATA",
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_config",
         )
         path = SPOT_BALANCE_PATH if normalized_market == "spot" else FUTURES_ACCOUNT_CONFIG_PATH
         payload = self._signed_request(
@@ -469,7 +537,6 @@ class WeexAccountRestAdapter:
             "trading_mode": normalized_mode,
             "config": config,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_commission_rate(
@@ -478,14 +545,16 @@ class WeexAccountRestAdapter:
         market: str,
         trading_mode: str,
         symbol: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
         normalized_symbol = _normalize_symbol(symbol)
         assert normalized_symbol is not None
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_commission_rate",
         )
         payload = self._signed_request(
             market=normalized_market,
@@ -496,7 +565,10 @@ class WeexAccountRestAdapter:
             credential=credential,
         )
         rate = _extract_object_payload(payload, resource="commission rate")
-        if _normalize_upstream_symbol(rate.get("symbol"), payload=payload) != normalized_symbol:
+        if _normalize_upstream_symbol(rate.get("symbol"), payload=payload) != normalized_symbol or any(
+            field in rate and rate[field] in (None, "")
+            for field in ("makerCommissionRate", "takerCommissionRate")
+        ):
             raise WeexRestBusinessError(code="invalid_response", message="WEEX commission-rate response was invalid.", payload=payload)
         return add_http_status({
             "market": normalized_market,
@@ -504,7 +576,6 @@ class WeexAccountRestAdapter:
             "symbol": normalized_symbol,
             "commission_rate": rate,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_symbol_config(
@@ -512,14 +583,16 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         symbol: str | None = None,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
         normalized_symbol = _normalize_symbol(symbol) if symbol else None
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_symbol_config",
         )
         query: dict[str, Any] = {}
         _put_if_present(query, "symbol", normalized_symbol)
@@ -544,7 +617,6 @@ class WeexAccountRestAdapter:
             "symbol": normalized_symbol,
             "symbol_configs": configs,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
 
     def get_conditional_orders(
@@ -553,8 +625,7 @@ class WeexAccountRestAdapter:
         market: str,
         trading_mode: str,
         status: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_futures_mode(market, trading_mode)
@@ -567,16 +638,7 @@ class WeexAccountRestAdapter:
             resource="conditional order",
         )
         maximum_span = _FUTURES_ORDER_HISTORY_MAX_RANGE_MS if normalized_status == "history" else None
-        _validate_time_range(
-            filters,
-            maximum_span_ms=maximum_span,
-            require_pair=False,
-        )
-        _validate_openapi_history_time_range(
-            filters,
-            now_ms=int(self.time_func() * 1000),
-            resource="Conditional order history",
-        )
+        _validate_time_range(filters, maximum_span_ms=maximum_span, require_pair=True)
         if filters.get("page") not in (None, ""):
             _validate_catalog_integer(filters["page"], field="page", minimum=1, maximum=2_147_483_647)
         if filters.get("limit") not in (None, ""):
@@ -594,8 +656,11 @@ class WeexAccountRestAdapter:
             if source == "symbol" and value not in (None, ""):
                 value = _normalize_symbol(str(value))
             _put_if_present(query, target, value)
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_conditional_orders",
         )
         path = FUTURES_OPEN_ALGO_ORDERS_PATH if normalized_status == "open" else FUTURES_ALL_ALGO_ORDERS_PATH
         payload = self._signed_request(
@@ -611,16 +676,15 @@ class WeexAccountRestAdapter:
             has_more = data["hasMore"]
         else:
             orders = data
-        orders = _require_object_items(orders, resource="conditional orders", payload=payload)
+        _require_object_items(orders, resource="conditional orders", payload=payload)
         if not all(item.get("algoId") not in (None, "") for item in orders):
             raise WeexRestBusinessError(code="invalid_response", message="WEEX conditional-order item lacked algoId.", payload=payload)
         result = {
             "market": normalized_market,
             "trading_mode": normalized_mode,
             "status": normalized_status,
-            "conditional_orders": [_stringify_id_fields(item, ("algoId", "actualOrderId")) for item in orders],
+            "conditional_orders": orders,
             "source": "weex_private_rest",
-            "raw": raw_payload,
         }
         if has_more is not None:
             result["has_more"] = has_more
@@ -631,8 +695,7 @@ class WeexAccountRestAdapter:
         *,
         market: str,
         trading_mode: str,
-        credential_argument: dict[str, Any],
-        context: TenantContext,
+        context: AuthenticatedInvocationContext,
         **filters: Any,
     ) -> dict[str, Any]:
         normalized_market, normalized_mode = _require_live_account_mode(market, trading_mode)
@@ -646,34 +709,22 @@ class WeexAccountRestAdapter:
         _validate_catalog_integer(filters.get("coin_id"), field="coin_id", minimum=0, maximum=2_147_483_647)
         after = _validate_catalog_integer(filters.get("after"), field="after", minimum=0, maximum=9_223_372_036_854_775_807)
         before = _validate_catalog_integer(filters.get("before"), field="before", minimum=0, maximum=9_223_372_036_854_775_807)
-        if any(value is not None and value % 1000 != 0 for value in (after, before)):
-            raise ValueError("after and before must use whole-second boundaries in Unix milliseconds (multiples of 1000).")
         if after is not None and before is not None and after > before:
             raise ValueError("after must be less than or equal to before.")
-        limit = _validate_catalog_integer(filters.get("limit"), field="limit", minimum=1, maximum=500)
-        from_type = filters.get("from_type")
-        normalized_from_type: str | None = None
-        if from_type not in (None, ""):
-            normalized_from_type = str(from_type).strip().upper()
-            if normalized_from_type not in _TRANSFER_ACCOUNT_TYPES:
-                raise ValueError("from_type is not a supported Spot account type.")
+        if any(bound is not None and bound % 1000 for bound in (after, before)):
+            raise ValueError("after and before must use whole-second boundaries in Unix milliseconds (multiples of 1000).")
+        _validate_catalog_integer(filters.get("limit"), field="limit", minimum=1, maximum=2_147_483_647)
         query: dict[str, Any] = {}
-        _put_if_present(query, "coinId", filters.get("coin_id"))
-        _put_if_present(query, "fromType", normalized_from_type)
-        _put_if_present(query, "limit", str(limit) if limit is not None else None)
-        downstream_start = after // 1000 if after is not None else None
-        downstream_end = before // 1000 if before is not None else None
-        current_ms = int(self.time_func() * 1000)
-        effective_start_ms = after if after is not None else current_ms - _TRANSFER_DEFAULT_RANGE_MS
-        effective_end_ms = before if before is not None else current_ms
-        if effective_start_ms > effective_end_ms:
-            raise ValueError("after and before do not contain a valid downstream time range.")
-        if effective_end_ms - effective_start_ms >= _TRANSFER_MAX_RANGE_MS:
-            raise ValueError("Transfer record time range is too large for the downstream endpoint.")
-        _put_if_present(query, "after", downstream_end)
-        _put_if_present(query, "before", downstream_start)
-        credential = self.secret_provider.resolve(
-            credential_argument=credential_argument, context=context, required_permission="USER_DATA"
+        for source, target in (("coin_id", "coinId"), ("from_type", "fromType"), ("limit", "limit")):
+            _put_if_present(query, target, filters.get(source))
+        # The transfer endpoint names its lower bound before and takes seconds.
+        _put_if_present(query, "after", before // 1000 if before is not None else None)
+        _put_if_present(query, "before", after // 1000 if after is not None else None)
+        credential = self._resolve_credential(
+            context=context,
+            market=normalized_market,
+            trading_mode=normalized_mode,
+            action="get_transfer_records",
         )
         payload = self._signed_request(
             market=normalized_market,
@@ -689,8 +740,25 @@ class WeexAccountRestAdapter:
             "trading_mode": normalized_mode,
             "transfer_records": records,
             "source": "weex_private_rest",
-            "raw": raw_rest_payload(payload),
         }, payload)
+
+    def _resolve_credential(
+        self,
+        *,
+        context: AuthenticatedInvocationContext,
+        market: str,
+        trading_mode: str,
+        action: str,
+    ) -> Any:
+        if market == "futures" and trading_mode == "live" and self._uses_official_demo_origin:
+            raise ValueError("The official futures demo origin only supports demo trading_mode.")
+        return resolve_bound_credential(
+            self.secret_provider,
+            invocation_context=context,
+            required_capabilities=frozenset(
+                {f"account.{market}.{action}", "accountDetails"}
+            ),
+        )
 
     def _signed_request(
         self,
@@ -765,6 +833,8 @@ def _sign(*, api_secret: str, timestamp_ms: str, method: str, path: str, query_s
 
 
 def _compact_json(value: dict[str, Any]) -> str:
+    if not value:
+        return ""
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -804,21 +874,21 @@ def _reject_spot_demo(market: str, trading_mode: str) -> None:
         raise ValueError("Spot account queries only support live trading_mode.")
 
 
-def _balance_path(*, market: str, trading_mode: str) -> str:
+def _balance_path(*, market: str, trading_mode: str, official_demo_origin: bool = False) -> str:
     if market == "spot":
         return SPOT_BALANCE_PATH
-    if trading_mode == "demo":
+    if trading_mode == "demo" and not official_demo_origin:
         return FUTURES_SIM_BALANCE_PATH
     return FUTURES_BALANCE_PATH
 
 
-def _orders_path(*, market: str, trading_mode: str, status: str) -> str:
+def _orders_path(*, market: str, trading_mode: str, status: str, official_demo_origin: bool = False) -> str:
     if market == "spot":
         return {"open": SPOT_OPEN_ORDERS_PATH, "history": SPOT_ALL_ORDERS_PATH, "single": SPOT_ORDER_PATH}[status]
     if trading_mode == "demo":
         if status != "history":
             raise ValueError("Demo futures order query only supports status=history.")
-        return FUTURES_SIM_ORDER_HISTORY_PATH
+        return FUTURES_ORDER_HISTORY_PATH if official_demo_origin else FUTURES_SIM_ORDER_HISTORY_PATH
     return {"open": FUTURES_OPEN_ORDERS_PATH, "history": FUTURES_ORDER_HISTORY_PATH, "single": FUTURES_ORDER_PATH}[status]
 
 
@@ -847,13 +917,52 @@ def _normalize_balance_response(*, market: str, trading_mode: str, payload: Any)
             payload=payload,
         )
     _require_object_items(balances, resource="balances", payload=payload)
-    return add_http_status({
+    result = {
         "market": market,
         "trading_mode": trading_mode,
         "balances": balances,
         "source": "weex_private_rest",
-        "raw": raw,
-    }, payload)
+    }
+    if market == "spot" and isinstance(data, dict):
+        result.update(_spot_account_details(data))
+    return add_http_status(result, payload)
+
+
+def _spot_account_details(data: dict[str, Any]) -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    for field in ("canTrade", "canDeposit", "canWithdraw"):
+        value = data.get(field)
+        if isinstance(value, bool):
+            details[field] = value
+    for field in ("makerCommission", "takerCommission", "uid", "updateTime"):
+        value = data.get(field)
+        if isinstance(value, int) and not isinstance(value, bool):
+            details[field] = value
+    account_type = data.get("accountType")
+    if isinstance(account_type, str) and account_type:
+        details["accountType"] = account_type
+    permissions = data.get("permissions")
+    if isinstance(permissions, list) and all(isinstance(value, str) for value in permissions):
+        details["permissions"] = permissions
+    rates = _spot_commission_fields(data.get("commissionRates"), "maker", "taker")
+    if rates:
+        details["commissionRates"] = rates
+    symbol_commissions = data.get("symbolCommissions")
+    if isinstance(symbol_commissions, dict):
+        projected = {}
+        for symbol, value in symbol_commissions.items():
+            fields = _spot_commission_fields(value, "makerCommission", "takerCommission")
+            if fields:
+                projected[symbol] = fields
+        if projected:
+            details["symbolCommissions"] = projected
+    return details
+
+
+def _spot_commission_fields(data: Any, *fields: str) -> dict[str, str]:
+    if not isinstance(data, dict):
+        return {}
+    return {field: data[field] for field in fields if isinstance(data.get(field), str) and data[field]}
 
 
 def _extract_object_payload(payload: Any, *, resource: str) -> dict[str, Any]:
@@ -877,6 +986,7 @@ def _normalize_private_resource(
     resource: str,
     payload: Any,
     extra: dict[str, Any] | None = None,
+    official_demo_origin: bool = False,
 ) -> dict[str, Any]:
     raw = raw_rest_payload(payload)
     data = raw.get("data") if isinstance(raw, dict) and "data" in raw else raw
@@ -895,26 +1005,17 @@ def _normalize_private_resource(
             message=f"WEEX account response did not contain valid {resource} data.",
             payload=payload,
         )
-    id_fields = (_FUTURES_READ_ID_FIELDS if market == "futures" else _SPOT_READ_ID_FIELDS).get(resource, ())
     if isinstance(items, list):
-        rows = _require_object_items(items, resource=resource, payload=payload)
-        if id_fields:
-            items = [_stringify_id_fields(row, id_fields) for row in rows]
+        _require_object_items(items, resource=resource, payload=payload)
     elif resource == "bills" and isinstance(items, dict):
-        rows = _require_object_items(items.get("items"), resource="bills", payload=payload)
-        if id_fields:
-            items = {**items, "items": [_stringify_id_fields(row, id_fields) for row in rows]}
-            if isinstance(next_key := items.get("nextKey"), dict):
-                items["nextKey"] = _stringify_id_fields(next_key, ("nextKeyId",))
-    elif id_fields:
-        items = _stringify_id_fields(items, id_fields)
-    items = _normalize_demo_resource_symbols(items, resource=resource, trading_mode=trading_mode)
+        _require_object_items(items.get("items"), resource="bills", payload=payload)
+    if not official_demo_origin:
+        items = _normalize_demo_resource_symbols(items, resource=resource, trading_mode=trading_mode)
     result = {
         "market": market,
         "trading_mode": trading_mode,
         resource: items,
         "source": "weex_private_rest",
-        "raw": raw,
     }
     if extra:
         result.update(extra)
@@ -925,10 +1026,6 @@ def _has_single_order_fields(value: dict[str, Any]) -> bool:
     order_identity = any(value.get(key) not in (None, "") for key in ("orderId", "order_id", "clientOrderId", "client_order_id"))
     order_attributes = any(value.get(key) not in (None, "") for key in ("status", "symbol", "side", "type", "orderType"))
     return order_identity and order_attributes
-
-
-def _stringify_id_fields(row: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
-    return {key: str(value) if key in fields and type(value) is int else value for key, value in row.items()}
 
 
 def _require_object_items(items: Any, *, resource: str, payload: Any) -> list[dict[str, Any]]:
@@ -979,10 +1076,10 @@ def _normalize_demo_symbol_for_request(symbol: str) -> str:
     return normalized
 
 
-def _normalize_account_symbol(symbol: str, *, trading_mode: str) -> str:
+def _normalize_account_symbol(symbol: str, *, trading_mode: str, official_demo_origin: bool = False) -> str:
     normalized = _normalize_symbol(symbol)
     assert normalized is not None
-    if trading_mode == "demo":
+    if trading_mode == "demo" and not official_demo_origin:
         return _normalize_demo_symbol_for_display(normalized)
     return normalized
 
@@ -1028,7 +1125,9 @@ def _filter_query(filters: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _build_orders_query(*, market: str, trading_mode: str, status: str, filters: dict[str, Any]) -> dict[str, Any]:
+def _build_orders_query(
+    *, market: str, trading_mode: str, status: str, filters: dict[str, Any], official_demo_origin: bool = False,
+) -> dict[str, Any]:
     if status == "single":
         query: dict[str, Any] = {}
         _put_if_present(query, "orderId", filters.get("order_id"))
@@ -1054,11 +1153,13 @@ def _build_orders_query(*, market: str, trading_mode: str, status: str, filters:
     if status == "history":
         query = {}
         symbol = filters.get("symbol")
-        if symbol and market == "futures" and trading_mode == "demo":
+        if symbol and market == "futures" and trading_mode == "demo" and not official_demo_origin:
             symbol = _normalize_demo_symbol_for_request(str(symbol))
         elif symbol:
             symbol = _normalize_symbol(str(symbol))
         _put_if_present(query, "symbol", symbol)
+        if market == "spot":
+            _put_if_present(query, "orderId", filters.get("order_id"))
         for source, target in (
             ("start_time", "startTime"),
             ("end_time", "endTime"),
@@ -1073,19 +1174,20 @@ def _build_orders_query(*, market: str, trading_mode: str, status: str, filters:
 def _validate_order_filters(*, market: str, status: str, filters: dict[str, Any]) -> None:
     supported: dict[tuple[str, str], set[str]] = {
         ("spot", "open"): {"symbol"},
-        ("spot", "history"): {"symbol", "start_time", "end_time", "limit", "page"},
+        ("spot", "history"): {"symbol", "order_id", "start_time", "end_time", "limit", "page"},
         ("spot", "single"): {"order_id", "client_order_id"},
         ("futures", "open"): {"symbol", "order_id", "start_time", "end_time", "limit", "page"},
         ("futures", "history"): {"symbol", "start_time", "end_time", "limit", "page"},
         ("futures", "single"): {"order_id"},
     }
     _reject_unsupported_filters(filters=filters, supported=supported[(market, status)], resource="order")
-    if market == "spot" and status == "history" and not filters.get("symbol"):
-        raise ValueError("symbol is required for spot order history.")
     if status != "single":
         return
-    if market == "spot" and not (filters.get("order_id") or filters.get("client_order_id")):
-        raise ValueError("order_id or client_order_id is required for a spot single-order query.")
+    if market == "spot":
+        has_order_id = filters.get("order_id") not in (None, "")
+        has_client_order_id = filters.get("client_order_id") not in (None, "")
+        if has_order_id == has_client_order_id:
+            raise ValueError("Exactly one of order_id or client_order_id is required for a spot single-order query.")
     if market == "futures" and not filters.get("order_id"):
         raise ValueError("order_id is required for a futures single-order query.")
 
@@ -1100,7 +1202,7 @@ def _validate_trade_filters(*, market: str, filters: dict[str, Any]) -> None:
 
 def _validate_bill_filters(*, market: str, bill_type: str, filters: dict[str, Any]) -> None:
     supported_by_type: dict[tuple[str, str], set[str]] = {
-        ("spot", "account"): {"coin_id", "biz_type", "start_time", "end_time", "limit"},
+        ("spot", "account"): {"coin_id", "biz_type", "after", "before", "limit"},
         ("spot", "funding"): {"coin_id", "biz_type", "start_time", "end_time", "limit", "page"},
         ("spot", "tax"): {"asset", "biz_type", "month", "limit", "page"},
         ("futures", "income"): {"asset", "symbol", "income_type", "start_time", "end_time", "limit", "next_key_id", "next_key_time"},
@@ -1113,37 +1215,19 @@ def _validate_bill_filters(*, market: str, bill_type: str, filters: dict[str, An
 
 
 def _validate_order_numeric_filters(
-    *,
-    market: str,
-    trading_mode: str,
-    status: str,
-    filters: dict[str, Any],
-    now_ms: int | None = None,
+    *, market: str, status: str, filters: dict[str, Any], legacy_demo_history: bool = False,
 ) -> None:
     _validate_catalog_integer(filters.get("order_id"), field="order_id", minimum=1, maximum=9_223_372_036_854_775_807)
+    history_span_ms = _SPOT_HISTORY_MAX_RANGE_MS if market == "spot" else _FUTURES_ORDER_HISTORY_MAX_RANGE_MS
     _validate_time_range(
         filters,
-        maximum_span_ms=_FUTURES_ORDER_HISTORY_MAX_RANGE_MS if market == "futures" and status == "history" else None,
+        maximum_span_ms=history_span_ms if status == "history" else None,
     )
-    if market == "spot" and status == "history":
-        _validate_openapi_history_time_range(filters, now_ms=now_ms, resource="Spot order history")
-    if market == "futures" and status == "history":
-        start = _validate_catalog_integer(filters.get("start_time"), field="start_time", minimum=0, maximum=9_223_372_036_854_775_807)
-        end = _validate_catalog_integer(filters.get("end_time"), field="end_time", minimum=0, maximum=9_223_372_036_854_775_807)
-        if (start is None) != (end is None):
-            single_bound = start if start is not None else end
-            current_ms = int(time.time() * 1000) if now_ms is None else now_ms
-            assert single_bound is not None
-            if current_ms - single_bound > _FUTURES_ORDER_HISTORY_MAX_RANGE_MS:
-                raise ValueError("Futures order history single time bound cannot be more than 90 days old.")
     if filters.get("limit") not in (None, ""):
-        maximum = (
-            200
-            if market == "spot"
-            else 100
-            if status == "open" or (status == "history" and trading_mode == "live")
-            else 1000
-        )
+        if market == "spot":
+            maximum = 200
+        else:
+            maximum = 1000 if status == "history" and legacy_demo_history else 100
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
     if filters.get("page") not in (None, ""):
         minimum = 1 if market == "spot" else 0
@@ -1154,34 +1238,21 @@ def _validate_trade_numeric_filters(*, market: str, filters: dict[str, Any], now
     _validate_catalog_integer(filters.get("order_id"), field="order_id", minimum=1, maximum=9_223_372_036_854_775_807)
     _validate_time_range(
         filters,
-        maximum_span_ms=_FUTURES_TRADE_MAX_RANGE_MS if market == "futures" else None,
+        maximum_span_ms=_FUTURES_TRADE_MAX_RANGE_MS if market == "futures" else _SPOT_HISTORY_MAX_RANGE_MS,
         require_pair=False,
-    )
-    _validate_openapi_history_time_range(
-        filters,
-        now_ms=now_ms,
-        resource="Spot trade history" if market == "spot" else "Futures trade history",
+        minimum=_MILLISECOND_TIMESTAMP_MIN if market == "futures" else 0,
+        allow_zero_pair=market == "futures",
     )
     if market == "futures":
-        start = (
-            int(str(filters["start_time"]))
-            if filters.get("start_time") not in (None, "")
-            else None
-        )
-        end = (
-            int(str(filters["end_time"]))
-            if filters.get("end_time") not in (None, "")
-            else None
-        )
         current_ms = int(time.time() * 1000) if now_ms is None else now_ms
-        if (start == 0) != (end == 0):
-            raise ValueError("Futures trade history accepts zero only as the 0/0 sentinel.")
-        if start not in (None, 0) and start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
-            raise ValueError("Futures trade history cannot query more than 365 days in the past.")
-        if start is not None and end is None and not current_ms - _FUTURES_TRADE_MAX_RANGE_MS <= start <= current_ms:
-            raise ValueError("Futures trade history start_time without end_time must be within the last 7 days.")
-        if end not in (None, 0) and end > current_ms:
-            raise ValueError("Futures trade history cannot query a future end_time.")
+        zero_pair = (
+            str(filters.get("start_time")) == "0"
+            and str(filters.get("end_time")) == "0"
+        )
+        if not zero_pair and filters.get("start_time") not in (None, ""):
+            start = int(str(filters["start_time"]))
+            if start < current_ms - _FUTURES_TRADE_MAX_AGE_MS:
+                raise ValueError("Futures trade history cannot query more than 365 days in the past.")
     if filters.get("limit") not in (None, ""):
         maximum = 100 if market == "futures" else 200
         _validate_catalog_integer(filters["limit"], field="limit", minimum=1, maximum=maximum)
@@ -1194,12 +1265,21 @@ def _validate_bill_numeric_filters(*, market: str, bill_type: str, filters: dict
         maximum_span_ms=_FUTURES_INCOME_MAX_RANGE_MS if market == "futures" and bill_type == "income" else None,
     )
     if market == "spot" and bill_type == "tax" and filters.get("month") not in (None, ""):
-        if not isinstance(filters["month"], str) or _SPOT_TAX_MONTH_PATTERN.fullmatch(filters["month"]) is None:
-            raise ValueError("month must use YYYY-MM format with a month from 01 to 12.")
-    next_key_id = _validate_catalog_integer(filters.get("next_key_id"), field="next_key_id", minimum=0, maximum=9_223_372_036_854_775_807)
-    next_key_time = _validate_catalog_integer(filters.get("next_key_time"), field="next_key_time", minimum=0, maximum=9_223_372_036_854_775_807)
-    if (next_key_id is None) != (next_key_time is None):
+        if (
+            not isinstance(filters["month"], str)
+            or _SPOT_TAX_MONTH_PATTERN.fullmatch(filters["month"]) is None
+            or filters["month"] < _SPOT_TAX_MIN_MONTH
+        ):
+            raise ValueError("month must use YYYY-MM format and must not be earlier than 2021-01.")
+    if market == "futures" and bill_type == "income" and filters.get("income_type") not in (None, ""):
+        if filters["income_type"] not in _FUTURES_INCOME_TYPES:
+            raise ValueError("income_type is not supported by the Futures income endpoint.")
+    _validate_catalog_integer(filters.get("next_key_id"), field="next_key_id", minimum=0, maximum=9_223_372_036_854_775_807)
+    _validate_catalog_integer(filters.get("next_key_time"), field="next_key_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    if (filters.get("next_key_id") in (None, "")) != (filters.get("next_key_time") in (None, "")):
         raise ValueError("next_key_id and next_key_time must be provided together.")
+    _validate_catalog_integer(filters.get("after"), field="after", minimum=0, maximum=9_223_372_036_854_775_807)
+    _validate_catalog_integer(filters.get("before"), field="before", minimum=0, maximum=9_223_372_036_854_775_807)
     if filters.get("limit") not in (None, ""):
         maximum = {
             ("spot", "account"): 100,
@@ -1217,47 +1297,23 @@ def _validate_time_range(
     *,
     maximum_span_ms: int | None = None,
     require_pair: bool = False,
+    minimum: int = 0,
+    allow_zero_pair: bool = False,
 ) -> None:
-    start = _validate_catalog_integer(filters.get("start_time"), field="start_time", minimum=0, maximum=9_223_372_036_854_775_807)
-    end = _validate_catalog_integer(filters.get("end_time"), field="end_time", minimum=0, maximum=9_223_372_036_854_775_807)
+    if (
+        allow_zero_pair
+        and str(filters.get("start_time")) == "0"
+        and str(filters.get("end_time")) == "0"
+    ):
+        return
+    start = _validate_catalog_integer(filters.get("start_time"), field="start_time", minimum=minimum, maximum=9_223_372_036_854_775_807)
+    end = _validate_catalog_integer(filters.get("end_time"), field="end_time", minimum=minimum, maximum=9_223_372_036_854_775_807)
     if require_pair and (start is None) != (end is None):
         raise ValueError("start_time and end_time must be provided together.")
     if start is not None and end is not None and start > end:
         raise ValueError("start_time must be less than or equal to end_time.")
     if start is not None and end is not None and maximum_span_ms is not None and end - start > maximum_span_ms:
         raise ValueError(f"start_time and end_time must span no more than {maximum_span_ms} milliseconds.")
-
-
-def _validate_openapi_history_time_range(
-    filters: dict[str, Any],
-    *,
-    now_ms: int | None,
-    resource: str,
-) -> None:
-    start = _validate_catalog_integer(
-        filters.get("start_time"),
-        field="start_time",
-        minimum=0,
-        maximum=9_223_372_036_854_775_807,
-    )
-    end = _validate_catalog_integer(
-        filters.get("end_time"),
-        field="end_time",
-        minimum=0,
-        maximum=9_223_372_036_854_775_807,
-    )
-    if start in (None, 0) and end in (None, 0):
-        return
-    if start == 0 or end == 0:
-        raise ValueError(f"{resource} uses zero only with a missing or zero opposite bound.")
-    for field, value in (("start_time", start), ("end_time", end)):
-        if value is not None and value < _MILLISECOND_TIMESTAMP_MIN:
-            raise ValueError(f"{field} must be a Unix millisecond timestamp.")
-    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    if start is not None and start < current_ms - _SPOT_HISTORY_MAX_AGE_MS:
-        raise ValueError(f"{resource} cannot query more than 365 days in the past.")
-    if start is not None and end is not None and end - start > _SPOT_HISTORY_MAX_RANGE_MS:
-        raise ValueError(f"{resource} time range cannot exceed 90 days.")
 
 
 def _validate_catalog_integer(value: Any, *, field: str, minimum: int, maximum: int) -> int | None:
@@ -1284,11 +1340,12 @@ def _reject_unsupported_filters(*, filters: dict[str, Any], supported: set[str],
 def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -> dict[str, Any]:
     mapping: tuple[tuple[str, str], ...]
     if market == "spot" and bill_type == "account":
+        # OpenAPI maps these two names directly to the inclusive start and exclusive end.
         mapping = (
             ("coin_id", "coinId"),
             ("biz_type", "bizType"),
-            ("start_time", "after"),
-            ("end_time", "before"),
+            ("after", "after"),
+            ("before", "before"),
             ("limit", "limit"),
         )
     elif market == "spot" and bill_type == "funding":
@@ -1325,15 +1382,39 @@ def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -
         value = filters.get(source)
         if source == "symbol" and value not in (None, ""):
             value = _normalize_symbol(str(value))
+        elif source in _BILL_INTEGER_FIELDS and value not in (None, ""):
+            value = int(str(value))
         _put_if_present(body, target, value)
-    if market == "spot" and bill_type == "account" and "before" in body:
-        # The public bound is inclusive; the Spot account bill endpoint uses an exclusive millisecond bound.
-        inclusive_end = int(body["before"])
-        if inclusive_end == 9_223_372_036_854_775_807:
-            raise ValueError("end_time is too large to represent as an exclusive downstream bound.")
-        body["before"] = str(inclusive_end + 1)
-    if market == "futures" and ("startTime" in body) != ("endTime" in body):
-        # Omission leaves the upstream DTO at zero; only null invokes its one-sided default.
-        body.setdefault("startTime", None)
-        body.setdefault("endTime", None)
     return body
+
+
+def _require_single_order_identity(
+    value: Any,
+    *,
+    filters: dict[str, Any],
+    payload: Any,
+) -> None:
+    if not isinstance(value, dict):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX single-order response was not an object.",
+            payload=payload,
+        )
+    requested_order_id = filters.get("order_id")
+    requested_client_id = filters.get("client_order_id")
+    if requested_order_id not in (None, ""):
+        response_identity = value.get("orderId", value.get("order_id"))
+        expected_identity = str(requested_order_id)
+    else:
+        response_identity = value.get("clientOrderId", value.get("client_order_id"))
+        expected_identity = str(requested_client_id)
+    if (
+        isinstance(response_identity, bool)
+        or response_identity in (None, "")
+        or str(response_identity) != expected_identity
+    ):
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX single-order response identity did not match the request.",
+            payload=payload,
+        )

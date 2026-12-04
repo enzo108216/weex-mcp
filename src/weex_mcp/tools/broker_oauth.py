@@ -3,128 +3,83 @@ from __future__ import annotations
 from typing import Any
 
 from ..adapters.broker_oauth import BrokerOAuthAdapter, BrokerOAuthError
-from ..response import error_response, sensitive_ok_response
+from ..response import error_response
 
-_BROKER_ERROR_MESSAGES = {
+_START_FIELDS = ("client_id", "redirect_uri")
+_EXCHANGE_FIELDS = ("client_id", "client_secret", "redirect_uri", "code", "code_verifier")
+_SECURITY_FIELDS = ("state", "code_verifier", "code_challenge")
+_CREDENTIAL_FIELDS = ("api_key", "api_secret", "api_passphrase")
+
+_EXCHANGE_ERRORS = {
     "token_exchange_failed": "WEEX Broker token exchange failed.",
-    "api_key_creation_failed": "WEEX Broker API key creation failed.",
+    "api_key_creation_failed": "WEEX Broker API key creation was rejected.",
     "api_key_already_bound": "The WEEX user already has an API key bound to this Broker client.",
-    "api_key_creation_result_unknown": (
-        "WEEX Broker API key creation result is unknown; do not retry automatically."
-    ),
+    "api_key_creation_result_unknown": "WEEX Broker API key creation could not be verified. Do not retry automatically.",
 }
 
 
-def generate_authorization_url(
-    arguments: dict[str, Any],
-    *,
-    adapter: BrokerOAuthAdapter,
-) -> dict[str, Any]:
-    missing = _missing_fields(arguments, ("client_id", "redirect_uri"))
-    if missing:
-        return error_response(
-            "missing_fields",
-            "Broker OAuth authorization URL request is missing required fields.",
-            details={"fields": missing},
-        )
-    try:
-        data = adapter.generate_authorization_url(
-            client_id=str(arguments["client_id"]),
-            redirect_uri=str(arguments["redirect_uri"]),
-            oauth_security=(
-                dict(arguments["oauth_security"])
-                if isinstance(arguments.get("oauth_security"), dict)
-                else None
-            ),
-        )
-        security = data.get("oauth_security")
-        if not isinstance(security, dict):
-            raise RuntimeError("Broker OAuth adapter returned an invalid security group.")
-        projected_data = {
-            "authorization_url": _result_text(data, "authorization_url"),
-            "client_id": _result_text(data, "client_id"),
-            "redirect_uri": _result_text(data, "redirect_uri"),
-            "oauth_security": {
-                "state": _result_text(security, "state"),
-                "code_verifier": _result_text(security, "code_verifier"),
-                "code_challenge": _result_text(security, "code_challenge"),
-                "code_challenge_method": _result_text(security, "code_challenge_method"),
-            },
-        }
-    except ValueError as exc:
-        return error_response("invalid_arguments", str(exc))
-    except Exception as exc:
-        return error_response(
-            "upstream_error",
-            "Broker OAuth authorization URL generation failed.",
-            details={"reason": exc.__class__.__name__},
-        )
-    return sensitive_ok_response(data=projected_data)
+def _text_fields(value: Any, fields: tuple[str, ...]) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    result: dict[str, str] = {}
+    for name in fields:
+        item = value.get(name)
+        if not isinstance(item, str) or not item.strip():
+            return None
+        result[name] = item
+    return result
 
 
-def exchange_code_for_api_key(
-    arguments: dict[str, Any],
-    *,
-    adapter: BrokerOAuthAdapter,
-) -> dict[str, Any]:
-    required = ("client_id", "client_secret", "redirect_uri", "code", "code_verifier")
-    missing = _missing_fields(arguments, required)
-    if missing:
-        return error_response(
-            "missing_fields",
-            "Broker OAuth code exchange is missing required fields.",
-            details={"fields": missing},
-        )
-    try:
-        credential = adapter.exchange_code_for_api_key(
-            client_id=str(arguments["client_id"]),
-            client_secret=str(arguments["client_secret"]),
-            redirect_uri=str(arguments["redirect_uri"]),
-            code=str(arguments["code"]),
-            code_verifier=str(arguments["code_verifier"]),
-        )
-        credential_fields = ("api_key", "api_secret", "api_passphrase")
-        if not isinstance(credential, dict) or any(
-            not isinstance(credential.get(field), str) or not credential[field]
-            for field in credential_fields
-        ):
-            return error_response(
-                "api_key_creation_result_unknown",
-                _BROKER_ERROR_MESSAGES["api_key_creation_result_unknown"],
-                details={"stage": "api_key_creation"},
+class BrokerOAuthWorkflow:
+    """Stateless Broker adapter dispatch; the Host owns validation and storage."""
+
+    def __init__(self, *, adapter: BrokerOAuthAdapter) -> None:
+        self._adapter = adapter
+
+    def start(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        parameters = _text_fields(arguments, _START_FIELDS)
+        if parameters is None or set(arguments) - {*_START_FIELDS, "oauth_security"}:
+            return error_response("invalid_arguments", "The Broker OAuth authorization request is invalid.")
+        security = None
+        if "oauth_security" in arguments:
+            provided = arguments["oauth_security"]
+            security = _text_fields(provided, _SECURITY_FIELDS)
+            if security is None or set(provided) != set(_SECURITY_FIELDS):
+                return error_response("invalid_arguments", "The Broker OAuth security group is invalid.")
+
+        try:
+            prepared = self._adapter.generate_authorization_url(
+                client_id=parameters["client_id"],
+                redirect_uri=parameters["redirect_uri"],
+                oauth_security=security,
             )
-    except BrokerOAuthError as exc:
-        return error_response(
-            exc.code,
-            _BROKER_ERROR_MESSAGES.get(exc.code, "WEEX Broker OAuth request failed."),
-            details=exc.safe_details(),
-        )
-    except ValueError as exc:
-        return error_response("invalid_arguments", str(exc))
-    except Exception as exc:
-        return error_response(
-            "upstream_error",
-            "Broker OAuth adapter failed.",
-            details={"reason": exc.__class__.__name__},
-        )
-    return sensitive_ok_response(
-        data={
-            "credential": {
-                "type": "plaintext",
-                "api_key": credential["api_key"],
-                "api_secret": credential["api_secret"],
-                "api_passphrase": credential["api_passphrase"],
-            }
-        }
-    )
+        except ValueError:
+            return error_response("invalid_arguments", "The Broker OAuth authorization request is invalid.")
+        except Exception:
+            return error_response("broker_oauth_start_failed", "The Broker OAuth flow could not be started.")
 
+        data = _text_fields(prepared, ("authorization_url", *_START_FIELDS))
+        prepared_security = _text_fields(
+            prepared.get("oauth_security"), (*_SECURITY_FIELDS, "code_challenge_method"),
+        ) if isinstance(prepared, dict) else None
+        if data is None or prepared_security is None or prepared_security["code_challenge_method"] != "S256":
+            return error_response("broker_oauth_start_failed", "The Broker OAuth flow could not be started.")
+        return {"ok": True, "data": {**data, "oauth_security": prepared_security}}
 
-def _missing_fields(arguments: dict[str, Any], fields: tuple[str, ...]) -> list[str]:
-    return [field for field in fields if not arguments.get(field)]
+    def exchange(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        parameters = _text_fields(arguments, _EXCHANGE_FIELDS)
+        if parameters is None or set(arguments) != set(_EXCHANGE_FIELDS):
+            return error_response("invalid_arguments", "The Broker OAuth exchange request is invalid.")
 
+        try:
+            credentials = self._adapter.exchange_code_for_api_key(**parameters)
+            credential = _text_fields(credentials, _CREDENTIAL_FIELDS)
+            if credential is None:
+                raise ValueError("Broker OAuth credentials are incomplete.")
+        except BrokerOAuthError as exc:
+            code = exc.code if exc.code in _EXCHANGE_ERRORS else "api_key_creation_result_unknown"
+            return error_response(code, _EXCHANGE_ERRORS[code])
+        except Exception:
+            return error_response("api_key_creation_result_unknown", _EXCHANGE_ERRORS["api_key_creation_result_unknown"])
 
-def _result_text(value: dict[str, Any], field: str) -> str:
-    item = value.get(field)
-    if not isinstance(item, str) or not item:
-        raise RuntimeError(f"Broker OAuth adapter result is missing {field}.")
-    return item
+        return {"ok": True, "data": {"credential": {"type": "plaintext", **credential}}}

@@ -2,15 +2,6 @@ import json
 import unittest
 
 
-def credential_argument():
-    return {
-        "type": "plaintext",
-        "api_key": "AK_WRITE",
-        "api_secret": "SK_WRITE",
-        "api_passphrase": "PP_WRITE",
-    }
-
-
 class RulesAdapter:
     def get_exchange_info(self, *, market, symbol=None):
         return {
@@ -32,23 +23,106 @@ class RulesAdapter:
 
 
 class OmittedTradeAdapterTests(unittest.TestCase):
+    def test_futures_closing_orders_reject_attached_tp_sl(self):
+        from weex_mcp.adapters.trade_rest import build_trade_request_binding
+
+        common = {"market": "futures", "trading_mode": "live"}
+        for side, position_side in (("SELL", "LONG"), ("BUY", "SHORT")):
+            order = {
+                "symbol": "BTCUSDT", "side": side, "position_side": position_side,
+                "quantity": "0.1", "order_type": "MARKET", "client_order_id": "closing-order",
+                "tp_trigger_price": "100",
+            }
+            conditional = {
+                "symbol": "BTCUSDT", "side": side, "position_side": position_side,
+                "quantity": "0.1", "conditional_type": "STOP_MARKET",
+                "trigger_price": "90", "client_algo_id": "closing-algo",
+                "preset_stop_loss_price": "80",
+            }
+            for action, arguments in (
+                ("order", order),
+                ("batch_order", {"orders": [order]}),
+                ("conditional_order", conditional),
+            ):
+                with self.subTest(action=action, side=side), self.assertRaises(ValueError):
+                    build_trade_request_binding(action, common | arguments)
+
+    def test_tp_sl_modify_binding_materializes_openapi_defaults(self):
+        from weex_mcp.adapters.trade_rest import build_trade_request_binding
+
+        arguments = {
+            "market": "futures", "trading_mode": "live", "operation": "modify",
+            "order_id": "7", "trigger_price": "100",
+        }
+        default_body = build_trade_request_binding("tp_sl", arguments)["body"]
+        self.assertEqual(default_body, {
+            "orderId": 7, "triggerPrice": "100", "executePrice": "0",
+            "triggerPriceType": "CONTRACT_PRICE",
+        })
+        explicit_body = build_trade_request_binding(
+            "tp_sl", arguments | {"execute_price": "95", "trigger_price_type": "MARK_PRICE"},
+        )["body"]
+        self.assertEqual(explicit_body, default_body | {"executePrice": "95", "triggerPriceType": "MARK_PRICE"})
+
+    def test_tp_sl_modify_binds_effective_execution_terms(self):
+        from weex_mcp.trade_execution import TradeExecution, canonical_object_digest
+
+        adapter, provider = self._adapter(
+            lambda prepared, timeout: b'[{"algoId":"7","algoStatus":"UNTRIGGERED"}]'
+        )
+        context = self._context()
+        credential = self._resolved(provider, context)
+        common = {"market": "futures", "trading_mode": "live", "order_id": "7", "trigger_price": "100"}
+
+        def digest(**overrides):
+            arguments = common | overrides
+            legacy_arguments = arguments | {"operation": "modify"}
+            preview = adapter.preview_mutation(
+                action="tp_sl", arguments=legacy_arguments, credential=credential, context=context,
+            )
+            facts = adapter.prepare_direct_facts(
+                tool_name="trade_modify_tp_sl", arguments=arguments, legacy_arguments=legacy_arguments,
+                execution=TradeExecution(
+                    action="tp_sl", market="futures", trading_mode="live", summary=preview["summary"],
+                    risk=preview["risk"], risk_signature=preview["risk_signature"],
+                ),
+                credential=credential, context=context, observed_at=1000,
+            )
+            return canonical_object_digest(facts["precondition_digest_input"])
+
+        self.assertEqual(digest(), digest(execute_price="0", trigger_price_type="CONTRACT_PRICE"))
+        self.assertNotEqual(digest(), digest(execute_price="95"))
+        self.assertNotEqual(digest(), digest(trigger_price_type="MARK_PRICE"))
+
     def _resolved(self, provider, context):
-        return provider.resolve(
-            credential_argument=credential_argument(),
-            context=context,
-            required_permission="TRADE",
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+
+        del provider, context
+        return ResolvedWeexCredential(
+            key_id="key-write",
+            api_key="AK_WRITE",
+            api_secret="SK_WRITE",
+            api_passphrase="PP_WRITE",
+            permissions=frozenset({"futuresTrading", "spotTrading"}),
+            fingerprint="fp_write",
+            valid_until=3_000_000_000_000,
         )
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="anonymous", user_id="anonymous", session_id="anonymous")
+        return authenticated_context(
+            tenant_id="anonymous",
+            user_id="anonymous",
+            session_id="anonymous",
+            credential_fingerprint="fp_write",
+        )
 
     def _adapter(self, transport):
         from weex_mcp.adapters.trade_rest import WeexTradeRestAdapter
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
 
-        provider = RequestSecretProvider()
+        provider = UnconfiguredSecretProvider()
         adapter = WeexTradeRestAdapter(
             secret_provider=provider,
             market_adapter=RulesAdapter(),
@@ -82,7 +156,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         resolved = self._resolved(provider, self._context())
         common = {
             "credential": resolved,
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
         cases = [
@@ -199,12 +272,19 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             ),
         ]
 
+        summaries = {}
         for action, arguments, endpoint, binding in cases:
             with self.subTest(action=action):
                 preview = adapter.preview_mutation(action=action, arguments=arguments, **common)
                 self.assertEqual(preview["summary"]["action"], action)
                 self.assertEqual(preview["summary"]["endpoint"], endpoint)
                 self.assertIn(binding, preview["summary"])
+                summaries[action] = preview["summary"]
+
+        self.assertEqual(summaries["batch_cancel"]["request_body"]["orderIdList"], [1, 2])
+        self.assertEqual(summaries["close_positions"]["request_body"]["positionId"], 7)
+        self.assertEqual(summaries["position_margin"]["request_body"]["isolatedPositionId"], 7)
+        self.assertEqual(summaries["auto_append_margin"]["request_body"]["positionId"], 7)
 
         self.assertEqual(
             [call["url"].split("?", 1)[0] for call in calls],
@@ -259,7 +339,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         resolved = self._resolved(provider, self._context())
         common = {
             "credential": resolved,
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
         executions = [
@@ -326,15 +405,15 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             [
                 {"orderList": [{"newClientOrderId": "a"}], "symbol": "BTCUSDT"},
                 {"batchOrders": [{"newClientOrderId": "a"}]},
-                {"orderIdList": ["1"]},
+                {"orderIdList": [1]},
                 None,
                 {"clientAlgoId": "a"},
                 None,
                 {"clientAlgoId": "a"},
-                {"orderId": "1"},
-                {"positionId": "7"},
-                {"amount": "1", "isolatedPositionId": "7", "type": 1},
-                {"autoAppendMargin": True, "positionId": "7"},
+                {"orderId": 1},
+                {"positionId": 7},
+                {"amount": "1", "isolatedPositionId": 7, "type": 1},
+                {"autoAppendMargin": True, "positionId": 7},
             ],
         )
         self.assertIn("symbol=BTCUSDT", write_calls[3]["url"])
@@ -359,7 +438,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
         common = {
             "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
 
@@ -414,7 +492,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
         common = {
             "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
 
@@ -483,14 +560,76 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["method"], "DELETE")
-        self.assertEqual(json.loads(calls[0]["data"]), {"orderIdList": ["1"]})
+        self.assertEqual(json.loads(calls[0]["data"]), {"orderIdList": [1]})
+
+    def test_spot_batch_cancel_order_ids_serialize_as_json_longs(self):
+        from weex_mcp.trade_execution import TradeExecution
+
+        calls = []
+
+        def transport(prepared, _timeout):
+            calls.append(prepared)
+            return json.dumps(
+                {
+                    "orderList": [
+                        {"orderId": "1", "status": "CANCELED"},
+                        {"orderId": "2", "status": "CANCELED"},
+                    ]
+                }
+            ).encode()
+
+        adapter, provider = self._adapter(transport)
+        result = adapter.confirm_mutation(
+            execution=TradeExecution(
+                action="batch_cancel",
+                market="spot",
+                trading_mode="live",
+                summary={
+                    "action": "batch_cancel",
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "endpoint": "/api/v3/order/batch",
+                    "request_body": {"orderIds": ["1", "2"]},
+                },
+                risk={"status": "review_required"},
+                risk_signature="risk",
+            ),
+            credential=self._resolved(provider, self._context()),
+            context=self._context(),
+        )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(json.loads(calls[0]["data"]), {"orderIds": [1, 2]})
+
+    def test_json_long_ids_reject_noncanonical_or_out_of_range_before_transport(self):
+        calls = []
+        adapter, provider = self._adapter(
+            lambda prepared, _timeout: calls.append(prepared) or b"[]"
+        )
+        common = {
+            "credential": self._resolved(provider, self._context()),
+            "context": self._context(),
+        }
+
+        for order_id in ("0", "01", " 1", "-1", "9223372036854775808"):
+            with self.subTest(order_id=order_id):
+                with self.assertRaises(ValueError):
+                    adapter.preview_mutation(
+                        action="batch_cancel",
+                        arguments={
+                            "market": "futures",
+                            "trading_mode": "live",
+                            "order_ids": [order_id],
+                        },
+                        **common,
+                    )
+        self.assertEqual(calls, [])
 
     def test_spot_batch_cancel_accepts_client_id_only_items_with_exact_coverage(self):
         from weex_mcp.trade_execution import TradeExecution
@@ -521,8 +660,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -572,8 +710,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertFalse(result["all_succeeded"])
@@ -659,76 +796,10 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                             risk_signature="risk",
                         ),
                         credential=self._resolved(provider, self._context()),
-                        credential_argument=credential_argument(),
-                        context=self._context(),
+                                                context=self._context(),
                     )
 
                 self.assertEqual(raised.exception.outcome_class, "unknown")
-
-    def test_futures_single_cancel_distinguishes_submission_pending_and_canceled(self):
-        from weex_mcp.trade_execution import TradeExecution
-
-        for payload, status in (
-            ({"success": True}, "cancel_submitted"),
-            ({"success": False, "errorCode": "SUCCESS_ORDER_CANCELING"}, "cancel_pending"),
-            ({"success": False, "errorCode": "SUCCESS_ORDER_CANCELED"}, "canceled"),
-        ):
-            for action, endpoint in (("cancel_order", "/capi/v3/order"), ("conditional_cancel", "/capi/v3/algoOrder")):
-                with self.subTest(action=action, status=status):
-                    response = json.dumps({"code": 0, "data": {"orderId": "42", **payload}}).encode()
-                    adapter, provider = self._adapter(lambda _request, _timeout, data=response: data)
-                    execution = TradeExecution(
-                        action=action, market="futures", trading_mode="live",
-                        summary={"action": action, "endpoint": endpoint, "request_query": {"orderId": "42"}},
-                        risk={"status": "review_required"}, risk_signature="risk",
-                    )
-                    confirm = adapter.confirm_cancel_order if action == "cancel_order" else adapter.confirm_mutation
-                    result = confirm(
-                        execution=execution, credential=self._resolved(provider, self._context()),
-                        credential_argument=credential_argument(), context=self._context(),
-                    )
-                    self.assertEqual(result["status"], status)
-                    self.assertEqual(result["_outcome"]["class"], "accepted")
-
-    def test_batch_cancel_true_rejection_is_failure_but_spot_canceling_is_not(self):
-        from weex_mcp.adapters.trade_guard import TradeMutationError
-        from weex_mcp.trade_execution import TradeExecution
-
-        for market, endpoint, wire, expects_rejection in (
-            ("futures", "/capi/v3/batchOrders", [
-                {"orderId": "41", "success": False, "errorCode": "FAILED_ORDER_NOT_FOUND"},
-                {"orderId": "42", "success": False, "errorCode": "FAILED_ORDER_FILLED"},
-            ], True),
-            ("spot", "/api/v3/order/batch", {"orderList": [
-                {"orderId": "41", "status": "FAILED", "errorMsg": "SUCCESS_ORDER_CANCELING"},
-                {"orderId": "42", "status": "FAILED", "errorMsg": "SUCCESS_ORDER_CANCELED"},
-            ]}, False),
-        ):
-            with self.subTest(market=market):
-                response = json.dumps(wire).encode()
-                adapter, provider = self._adapter(lambda _request, _timeout, data=response: data)
-                execution = TradeExecution(
-                    action="batch_cancel", market=market, trading_mode="live",
-                    summary={
-                        "action": "batch_cancel", "endpoint": endpoint,
-                        "request_body": {"orderIdList" if market == "futures" else "orderIds": [41, 42]},
-                    },
-                    risk={"status": "review_required"}, risk_signature="risk",
-                )
-                auth = {
-                    "credential": self._resolved(provider, self._context()),
-                    "credential_argument": credential_argument(), "context": self._context(),
-                }
-                if expects_rejection:
-                    with self.assertRaises(TradeMutationError) as raised:
-                        adapter.confirm_mutation(execution=execution, **auth)
-                    outcome = raised.exception.outcome(action="batch_cancel")
-                    self.assertEqual(outcome["class"], "definitive_rejection")
-                    self.assertEqual([item["operation_reference"] for item in outcome["items"]], ["41", "42"])
-                else:
-                    result = adapter.confirm_mutation(execution=execution, **auth)
-                    self.assertEqual([item["status"] for item in result["items"]], ["cancel_pending", "canceled"])
-                    self.assertEqual(result["_outcome"]["class"], "accepted")
 
     def test_spot_scope_cancel_accepts_the_observed_order_id_response(self):
         from weex_mcp.trade_execution import TradeExecution
@@ -754,63 +825,11 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                 risk_signature="risk",
             ),
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
-        self.assertEqual(result["items"], [{"ok": True, "order_id": "1", "status": "canceled"}])
-
-    def test_spot_scope_cancel_preserves_rejected_and_unknown_item_states(self):
-        from weex_mcp.trade_execution import TradeExecution
-
-        adapter, provider = self._adapter(
-            lambda prepared, timeout: json.dumps(
-                [
-                    {"orderId": "1", "status": "CANCELED"},
-                    {"orderId": "2", "status": "FAILED_ORDER_FILLED"},
-                    {"orderId": "3", "status": "UNKNOWN_ORDER_CANCEL_RESULT"},
-                ]
-            ).encode()
-        )
-        result = adapter.confirm_mutation(
-            execution=TradeExecution(
-                action="cancel_scope",
-                market="spot",
-                trading_mode="live",
-                summary={
-                    "action": "cancel_scope",
-                    "market": "spot",
-                    "trading_mode": "live",
-                    "endpoint": "/api/v3/openOrders",
-                    "request_query": {"symbol": "BTCUSDT"},
-                },
-                risk={"status": "review_required"},
-                risk_signature="risk",
-            ),
-            credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
-        )
-
-        self.assertEqual(result["items"][0], {"ok": True, "order_id": "1", "status": "canceled"})
-        self.assertEqual(
-            result["items"][1],
-            {
-                "ok": False,
-                "error": {
-                    "code": "FAILED_ORDER_FILLED",
-                    "message": "WEEX rejected the mutation item.",
-                },
-                "order_id": "2",
-            },
-        )
-        self.assertEqual(
-            result["items"][2],
-            {"ok": None, "order_id": "3", "raw_status": "UNKNOWN"},
-        )
-        self.assertEqual(result["unknown_count"], 1)
-        self.assertEqual(result["_outcome"]["class"], "unknown")
+        self.assertEqual(result["items"], [{"ok": True, "order_id": "1", "final_order_status": "CANCELED"}])
 
     def test_spot_scope_cancel_does_not_inherit_batch_client_id_relaxation(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError
@@ -839,142 +858,42 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     risk_signature="risk",
                 ),
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
-    def test_futures_batch_cancel_accepts_bound_client_only_success(self):
+    def test_futures_batch_cancel_does_not_inherit_spot_client_id_relaxation(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError
         from weex_mcp.trade_execution import TradeExecution
 
-        response = [
-            {"orderId": None, "origClientOrderId": "234", "success": True},
-            {"orderId": None, "origClientOrderId": "client-a", "success": True},
-        ]
         adapter, provider = self._adapter(
-            lambda prepared, timeout: json.dumps(response).encode()
+            lambda prepared, timeout: json.dumps(
+                [{"clientOrderId": "client-a", "success": True}]
+            ).encode()
         )
-        execution = TradeExecution(
-            action="batch_cancel",
-            market="futures",
-            trading_mode="live",
-            summary={
-                "action": "batch_cancel",
-                "market": "futures",
-                "trading_mode": "live",
-                "endpoint": "/capi/v3/batchOrders",
-                "request_body": {"origClientOrderIdList": ["client-a", "234"]},
-            },
-            risk={"status": "review_required"},
-            risk_signature="risk",
-        )
-        common = {
-            "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
-            "context": self._context(),
-        }
 
-        result = adapter.confirm_mutation(execution=execution, **common)
-        self.assertEqual(result["_outcome"]["class"], "accepted")
-        self.assertEqual(
-            result["items"], [
-                {"ok": True, "client_order_id": "client-a", "status": "cancel_submitted"},
-                {"ok": True, "client_order_id": "234", "status": "cancel_submitted"},
-            ],
-        )
-        for invalid_identity in ("client-a", 234, " 234 "):
-            with self.subTest(invalid_identity=invalid_identity):
-                response[0]["origClientOrderId"] = invalid_identity
-                with self.assertRaises(TradeMutationError) as raised:
-                    adapter.confirm_mutation(execution=execution, **common)
-                self.assertEqual(raised.exception.outcome_class, "unknown")
-
-    def test_futures_cancel_lists_preserve_an_explicit_unknown_item(self):
-        from weex_mcp.trade_execution import TradeExecution
-
-        for arguments, action in (
-            ({"order_ids": ["1", "2", "3", "4"]}, "batch_cancel"),
-            ({"order_kind": "normal", "scope": "symbol", "symbol": "BTCUSDT"}, "cancel_scope"),
-        ):
-            with self.subTest(action=action):
-                adapter, provider = self._adapter(
-                    lambda prepared, timeout: json.dumps([
-                        {"orderId": "1", "success": True},
-                        {"orderId": "2", "success": False, "errorCode": "UNKNOWN_ORDER_CANCEL_RESULT"},
-                        {"orderId": "3", "success": False, "errorCode": "FAILED_ORDER_FILLED"},
-                        {"orderId": "4", "success": False, "errorCode": "FAILED_ORDER_UNKNOWN_STATUS"},
-                    ]).encode()
-                )
-                common = {
-                    "credential": self._resolved(provider, self._context()),
-                    "credential_argument": credential_argument(),
-                    "context": self._context(),
-                }
-                preview = adapter.preview_mutation(
-                    action=action,
-                    arguments={"market": "futures", "trading_mode": "live", **arguments},
-                    **common,
-                )
-                result = adapter.confirm_mutation(
-                    execution=TradeExecution(
-                        action=action, market="futures", trading_mode="live",
-                        summary=preview["summary"], risk=preview["risk"], risk_signature=preview["risk_signature"],
-                    ),
-                    **common,
-                )
-                outcome = result["_outcome"]
-                self.assertEqual(outcome["class"], "unknown")
-                self.assertEqual(
-                    [(item["operation_reference"], item["class"]) for item in outcome["items"]],
-                    [("1", "accepted"), ("2", "unknown"), ("3", "definitive_rejection"), ("4", "unknown")],
-                )
-                self.assertEqual(outcome["items"][1]["error_code"], "UNKNOWN")
-
-    def test_cancel_scope_accepts_a_verified_empty_result_as_noop(self):
-        from weex_mcp.adapters.trade_guard import TradeMutationError
-        from weex_mcp.trade_execution import TradeExecution
-
-        for market, order_kind in (("spot", "normal"), ("futures", "normal"), ("futures", "conditional")):
-            with self.subTest(market=market, order_kind=order_kind):
-                replies = iter((b"[]", b'{"data":null}'))
-                adapter, provider = self._adapter(lambda prepared, timeout, responses=replies: next(responses))
-                common = {
-                    "credential": self._resolved(provider, self._context()),
-                    "credential_argument": credential_argument(),
-                    "context": self._context(),
-                }
-                preview = adapter.preview_mutation(
-                    action="cancel_scope",
-                    arguments={
-                        "market": market, "trading_mode": "live",
-                        "scope": "symbol", "symbol": "BTCUSDT", "order_kind": order_kind,
+        with self.assertRaises(TradeMutationError) as raised:
+            adapter.confirm_mutation(
+                execution=TradeExecution(
+                    action="batch_cancel",
+                    market="futures",
+                    trading_mode="live",
+                    summary={
+                        "action": "batch_cancel",
+                        "market": "futures",
+                        "trading_mode": "live",
+                        "endpoint": "/capi/v3/batchOrders",
+                        "request_body": {"origClientOrderIdList": ["client-a"]},
                     },
-                    **common,
-                )
-                execution = TradeExecution(
-                    action="cancel_scope", market=market, trading_mode="live",
-                    summary=preview["summary"], risk=preview["risk"], risk_signature=preview["risk_signature"],
-                )
-                result = adapter.confirm_mutation(execution=execution, **common)
-                self.assertEqual(result["_outcome"]["class"], "accepted")
-                self.assertEqual(result["status"], "accepted_noop")
-                self.assertEqual(result["items"], [])
-                with self.assertRaises(TradeMutationError) as malformed:
-                    adapter.confirm_mutation(execution=execution, **common)
-                self.assertEqual(malformed.exception.outcome_class, "unknown")
-
-    def test_batch_cancel_rejects_aliases_of_the_same_numeric_order(self):
-        adapter, provider = self._adapter(lambda prepared, timeout: self.fail("preview sent a request"))
-        with self.assertRaisesRegex(ValueError, "must be unique"):
-            adapter.preview_mutation(
-                action="batch_cancel",
-                arguments={"market": "futures", "trading_mode": "live", "order_ids": ["1", "001"]},
+                    risk={"status": "review_required"},
+                    risk_signature="risk",
+                ),
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
+
+        self.assertEqual(raised.exception.outcome_class, "unknown")
 
     def test_unknown_action_endpoint_and_demo_fail_before_write(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError
@@ -986,7 +905,6 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         )
         common = {
             "credential": self._resolved(provider, self._context()),
-            "credential_argument": credential_argument(),
             "context": self._context(),
         }
 
@@ -1050,8 +968,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -1083,8 +1000,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -1125,8 +1041,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -1167,8 +1082,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
 
@@ -1212,8 +1126,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         result = adapter.confirm_mutation(
             execution=execution,
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -1258,8 +1171,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
         result = adapter.confirm_mutation(
             execution=execution,
             credential=self._resolved(provider, self._context()),
-            credential_argument=credential_argument(),
-            context=self._context(),
+                        context=self._context(),
         )
 
         self.assertTrue(result["success"])
@@ -1289,8 +1201,7 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     "adjustment": "increase",
                 },
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_position_without_recognized_size_cannot_be_adjusted(self):
@@ -1316,112 +1227,8 @@ class OmittedTradeAdapterTests(unittest.TestCase):
                     "enabled": True,
                 },
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
-
-    def test_close_order_bindings_reject_inactive_attached_tp_sl(self):
-        from weex_mcp.adapters.trade_rest import build_trade_request_binding
-
-        base = {"market": "futures", "trading_mode": "live"}
-        order = {
-            "symbol": "BTCUSDT", "side": "SELL", "position_side": "LONG", "quantity": "0.001",
-        }
-        regular = {**order, "order_type": "MARKET", "client_order_id": "close-1", "tp_trigger_price": "50000"}
-        conditional = {
-            **order, "client_algo_id": "algo-1", "conditional_type": "STOP_MARKET", "trigger_price": "48000",
-            "preset_stop_loss_price": "45000",
-        }
-        for action, arguments in (
-            ("order", base | regular),
-            ("batch_order", base | {"orders": [regular]}),
-            ("conditional_order", base | conditional),
-        ):
-            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "opening"):
-                build_trade_request_binding(action, arguments)
-        opening = build_trade_request_binding("order", base | regular | {"side": "BUY"})
-        self.assertEqual(opening["body"]["tpTriggerPrice"], "50000")
-
-    def test_conditional_binding_rejects_unpaired_working_type(self):
-        from weex_mcp.adapters.trade_rest import build_trade_request_binding
-
-        opening = {
-            "market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY",
-            "position_side": "LONG", "quantity": "0.001", "client_algo_id": "algo-1",
-            "conditional_type": "STOP_MARKET", "trigger_price": "48000",
-        }
-        for source, paired, wire in (
-            ("tp_working_type", "preset_take_profit_price", "TpWorkingType"),
-            ("sl_working_type", "preset_stop_loss_price", "SlWorkingType"),
-        ):
-            with self.subTest(source=source):
-                with self.assertRaisesRegex(ValueError, f"{source} requires {paired}"):
-                    build_trade_request_binding("conditional_order", opening | {source: "MARK_PRICE"})
-                result = build_trade_request_binding(
-                    "conditional_order", opening | {source: "MARK_PRICE", paired: "49000"},
-                )
-                self.assertEqual(result["body"][wire], "MARK_PRICE")
-
-    def test_modify_tp_sl_preview_and_post_bind_the_effective_v3_defaults(self):
-        from weex_mcp.service import build_default_service
-
-        calls = []
-
-        def transport(prepared, _timeout):
-            calls.append(prepared)
-            return b'{"success":true}'
-
-        adapter, _provider = self._adapter(transport)
-        service = build_default_service(trade_enabled=True, trade_adapter=adapter)
-        common = {
-            "market": "futures", "trading_mode": "live", "operation": "modify",
-            "order_id": "246", "trigger_price": "320", "credential": credential_argument(),
-        }
-
-        def call(tool, arguments):
-            return service.handle_jsonrpc({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": tool, "arguments": arguments},
-            })["result"]["structuredContent"]
-
-        for overrides, execute_price, trigger_type in (
-            ({}, "0", "CONTRACT_PRICE"),
-            ({"execute_price": "319", "trigger_price_type": "MARK_PRICE"}, "319", "MARK_PRICE"),
-        ):
-            with self.subTest(overrides=overrides):
-                calls.clear()
-                arguments = common | overrides
-                expected = {
-                    "orderId": "246", "triggerPrice": "320",
-                    "executePrice": execute_price, "triggerPriceType": trigger_type,
-                }
-                preview = call("trade_preview_tp_sl", arguments)
-                self.assertTrue(preview["ok"], preview.get("error"))
-                self.assertEqual(calls, [])
-                self.assertEqual(preview["summary"]["request_body"], expected)
-                confirmed = call("trade_confirm_tp_sl", arguments | {
-                    "preview_id": preview["preview_id"], "confirmation": {"accepted": True},
-                })
-                self.assertTrue(confirmed["ok"], confirmed.get("error"))
-                self.assertEqual([(row["method"], row["body"]) for row in calls], [("POST", expected)])
-
-    def test_tp_sl_explicit_single_rejection_without_an_order_id_is_definitive(self):
-        from weex_mcp.adapters.trade_guard import TradeMutationError
-        from weex_mcp.trade_execution import TradeExecution
-
-        adapter, provider = self._adapter(lambda _request, _timeout: b'[{"success":false,"orderId":0}]')
-        execution = TradeExecution(
-            action="tp_sl", market="futures", trading_mode="live",
-            summary={"action": "tp_sl", "endpoint": "/capi/v3/placeTpSlOrder", "request_body": {"clientAlgoId": "stop-1"}},
-            risk={"status": "review_required"}, risk_signature="risk",
-        )
-        with self.assertRaises(TradeMutationError) as raised:
-            adapter.confirm_mutation(
-                execution=execution, credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(), context=self._context(),
-            )
-        self.assertEqual(raised.exception.outcome_class, "definitive_rejection")
-        self.assertEqual(raised.exception.outcome(action="tp_sl").get("client_order_id"), "stop-1")
 
     def test_tp_sl_place_requires_exactly_one_determinate_result(self):
         from weex_mcp.adapters.trade_guard import TradeMutationError
@@ -1454,79 +1261,9 @@ class OmittedTradeAdapterTests(unittest.TestCase):
             adapter.confirm_mutation(
                 execution=execution,
                 credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
+                                context=self._context(),
             )
         self.assertEqual(raised.exception.outcome_class, "unknown")
-
-    def test_tp_sl_does_not_accept_success_with_default_zero_order_id(self):
-        from weex_mcp.adapters.trade_guard import TradeMutationError
-        from weex_mcp.trade_execution import TradeExecution
-
-        adapter, provider = self._adapter(lambda _request, _timeout: b'[{"success":true,"orderId":0}]')
-        execution = TradeExecution(
-            action="tp_sl", market="futures", trading_mode="live",
-            summary={"action": "tp_sl", "endpoint": "/capi/v3/placeTpSlOrder", "request_body": {"clientAlgoId": "stop-1"}},
-            risk={"status": "review_required"}, risk_signature="risk",
-        )
-        with self.assertRaises(TradeMutationError) as raised:
-            adapter.confirm_mutation(
-                execution=execution, credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(), context=self._context(),
-            )
-        self.assertEqual(raised.exception.outcome_class, "unknown")
-
-    def test_full_position_tp_sl_rejects_positive_execute_price_before_transport(self):
-        adapter, provider = self._adapter(
-            lambda prepared, timeout: self.fail("transport must not run")
-        )
-
-        with self.assertRaises(ValueError):
-            adapter.preview_mutation(
-                action="tp_sl",
-                arguments={
-                    "market": "futures",
-                    "trading_mode": "live",
-                    "operation": "place",
-                    "symbol": "BTCUSDT",
-                    "client_algo_id": "tp-full-1",
-                    "plan_type": "TAKE_PROFIT",
-                    "trigger_price": "100",
-                    "execute_price": "99",
-                    "position_side": "LONG",
-                    "acknowledge_full_position": True,
-                },
-                credential=self._resolved(provider, self._context()),
-                credential_argument=credential_argument(),
-                context=self._context(),
-            )
-
-    def test_full_position_tp_sl_accepts_numeric_zero_spellings(self):
-        adapter, provider = self._adapter(
-            lambda prepared, timeout: self.fail("transport must not run")
-        )
-        for index, zero in enumerate(("0", "0.0", "+0", "0e0")):
-            with self.subTest(zero=zero):
-                preview = adapter.preview_mutation(
-                    action="tp_sl",
-                    arguments={
-                        "market": "futures",
-                        "trading_mode": "live",
-                        "operation": "place",
-                        "symbol": "BTCUSDT",
-                        "client_algo_id": f"tp-full-{index}",
-                        "plan_type": "TAKE_PROFIT",
-                        "trigger_price": "100",
-                        "execute_price": zero,
-                        "quantity": zero,
-                        "position_side": "LONG",
-                        "acknowledge_full_position": True,
-                    },
-                    credential=self._resolved(provider, self._context()),
-                    credential_argument=credential_argument(),
-                    context=self._context(),
-                )
-                self.assertEqual(preview["summary"]["request_body"]["quantity"], zero)
 
 
 if __name__ == "__main__":

@@ -2,184 +2,219 @@ import unittest
 
 
 class SecretProviderTests(unittest.TestCase):
-    def test_plaintext_fingerprint_changes_when_any_credential_field_changes(self):
-        from weex_mcp.secret_provider import PlaintextSecretProvider
-        from weex_mcp.tenant_context import TenantContext
-
-        provider = PlaintextSecretProvider()
-        context = TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request")
-
-        def resolve(api_key: str, api_secret: str, api_passphrase: str):
-            return provider.resolve(
-                credential_argument={
-                    "type": "plaintext",
-                    "api_key": api_key,
-                    "api_secret": api_secret,
-                    "api_passphrase": api_passphrase,
-                },
-                context=context,
-                required_permission="USER_DATA",
-            )
-
-        fingerprints = {
-            resolve("AK", "SK", "PP").fingerprint,
-            resolve("AK_CHANGED", "SK", "PP").fingerprint,
-            resolve("AK", "SK_CHANGED", "PP").fingerprint,
-            resolve("AK", "SK", "PP_CHANGED").fingerprint,
-        }
-        self.assertEqual(len(fingerprints), 4)
-        for fingerprint in fingerprints:
-            self.assertNotIn("AK", fingerprint)
-            self.assertNotIn("SK", fingerprint)
-            self.assertNotIn("PP", fingerprint)
-
-    def test_plaintext_provider_resolves_request_credential_without_persisting_secret(self):
-        from weex_mcp.secret_provider import PlaintextSecretProvider
-        from weex_mcp.tenant_context import TenantContext
-
-        provider = PlaintextSecretProvider()
-        resolved = provider.resolve(
-            credential_argument={
-                "type": "plaintext",
-                "api_key": "AK_INLINE",
-                "api_secret": "SK_INLINE",
-                "api_passphrase": "PP_INLINE",
-            },
-            context=TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request"),
-            required_permission="USER_DATA",
+    def _authenticated_context(
+        self,
+        *,
+        host_capabilities=frozenset({"account.spot.get_balance"}),
+        evidence=None,
+        fingerprint=None,
+        valid_until=4_000_000_000_000,
+    ):
+        from weex_mcp.invocation_context import (
+            AccountBinding,
+            AuthenticatedInvocationContext,
+            CorrelationContext,
+            CredentialBinding,
+            VerifiedPrincipal,
         )
 
-        self.assertEqual(resolved.api_key, "AK_INLINE")
-        self.assertEqual(resolved.api_secret, "SK_INLINE")
-        self.assertEqual(resolved.api_passphrase, "PP_INLINE")
-        self.assertNotIn(
-            "USER_DATA",
-            resolved.permissions,
-            "request-scoped plaintext cannot self-assert verified WEEX permissions",
-        )
-        self.assertNotIn("SK_INLINE", str(resolved.safe_audit_dict()))
-        self.assertNotIn("PP_INLINE", str(resolved.safe_audit_dict()))
+        if fingerprint is None:
+            from tests.context_helpers import credential_fingerprint
 
-    def test_plaintext_provider_does_not_grant_caller_declared_trade_permission(self):
-        from weex_mcp.secret_provider import PlaintextSecretProvider
-        from weex_mcp.tenant_context import TenantContext
-
-        resolved = PlaintextSecretProvider().resolve(
-            credential_argument={
-                "type": "plaintext",
-                "api_key": "AK_INLINE",
-                "api_secret": "SK_INLINE",
-                "api_passphrase": "PP_INLINE",
-                "permissions": ["TRADE"],
-            },
-            context=TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request"),
-            required_permission="TRADE",
-        )
-
-        self.assertNotIn("TRADE", resolved.permissions)
-
-    def test_plaintext_provider_rejects_incomplete_request_credential(self):
-        from weex_mcp.secret_provider import PlaintextSecretProvider, SecretProviderError
-        from weex_mcp.tenant_context import TenantContext
-
-        with self.assertRaises(SecretProviderError) as ctx:
-            PlaintextSecretProvider().resolve(
-                credential_argument={
-                    "type": "plaintext",
-                    "api_key": "AK_INLINE",
-                    "api_secret": "SK_INLINE",
-                },
-                context=TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request"),
-                required_permission="TRADE",
+            fingerprint = credential_fingerprint(
+                key_id="key-a",
+                api_key="AK",
+                api_secret="SK",
+                api_passphrase="PP",
             )
+        return AuthenticatedInvocationContext(
+            principal=VerifiedPrincipal(
+                "user",
+                "tenant",
+                "local_host",
+                1_800_000_000_000,
+                "local_process",
+            ),
+            account_binding=AccountBinding(
+                "account",
+                "profile",
+                frozenset({"spot"}),
+                "sha256:" + "a" * 64,
+            ),
+            credential_binding=CredentialBinding(
+                "binding-a",
+                fingerprint,
+                host_capabilities,
+                evidence or {"accountDetails": "verified"},
+                valid_until,
+            ),
+            execution_grant=None,
+            correlation=CorrelationContext("request", "session"),
+        )
 
-        self.assertEqual(ctx.exception.code, "credential_invalid")
-
-    def test_unconfigured_secret_provider_fails_closed_without_leaking_ref(self):
-        from weex_mcp.secret_provider import SecretProviderError, UnconfiguredSecretProvider
-        from weex_mcp.tenant_context import TenantContext
-
-        provider = UnconfiguredSecretProvider()
-        with self.assertRaises(SecretProviderError) as ctx:
-            provider.resolve(
-                credential_argument={"type": "credential_ref", "ref": "credref_secret", "key_id": "key_a"},
-                context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
-                required_permission="USER_DATA",
-            )
-
-        self.assertEqual(ctx.exception.code, "secret_provider_unconfigured")
-        self.assertNotIn("credref_secret", str(ctx.exception))
-
-    def test_static_mapping_secret_provider_resolves_credential_ref_for_tests(self):
+    def test_static_provider_resolves_only_from_authenticated_binding(self):
         from weex_mcp.secret_provider import StaticMappingSecretProvider
-        from weex_mcp.tenant_context import TenantContext
 
         provider = StaticMappingSecretProvider(
             {
-                "credref_a": {
+                "binding-a": {
+                    "key_id": "key-a",
                     "api_key": "AK",
                     "api_secret": "SK",
                     "api_passphrase": "PP",
-                    "permissions": ["USER_DATA"],
+                    "fingerprint": "fp_credential",
+                    "valid_until": 3_000_000_000_000,
                 }
             }
         )
         resolved = provider.resolve(
-            credential_argument={"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"},
-            context=TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a"),
-            required_permission="USER_DATA",
+            invocation_context=self._authenticated_context(),
+            required_capabilities=frozenset(
+                {"account.spot.get_balance", "accountDetails"}
+            ),
         )
 
-        self.assertEqual(resolved.api_key, "AK")
-        self.assertEqual(resolved.key_id, "key_a")
-        self.assertIn("USER_DATA", resolved.permissions)
-        self.assertNotIn("SK", str(resolved.safe_audit_dict()))
+        self.assertEqual(resolved.key_id, "key-a")
+        self.assertEqual(
+            resolved.fingerprint,
+            self._authenticated_context().credential_binding.credential_fingerprint,
+        )
+        self.assertEqual(resolved.valid_until, 3_000_000_000_000)
+        self.assertNotIn("SK", repr(resolved.safe_audit_dict()))
 
-    def test_static_mapping_fingerprint_changes_when_ref_is_rebound_to_another_api_key(self):
-        from weex_mcp.secret_provider import StaticMappingSecretProvider
-        from weex_mcp.tenant_context import TenantContext
+    def test_provider_rejects_host_capability_and_denied_evidence(self):
+        from weex_mcp.secret_provider import SecretProviderError, StaticMappingSecretProvider
 
-        records = {
-            "credref_a": {
-                "api_key": "AK_BEFORE",
-                "api_secret": "SK",
-                "api_passphrase": "PP",
-                "permissions": ["TRADE"],
+        provider = StaticMappingSecretProvider(
+            {
+                "binding-a": {
+                    "key_id": "key-a",
+                    "api_key": "AK",
+                    "api_secret": "SK",
+                    "api_passphrase": "PP",
+                    "fingerprint": "fp_credential",
+                    "valid_until": 3_000_000_000_000,
+                }
             }
-        }
-        provider = StaticMappingSecretProvider(records)
-        arguments = {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"}
-        context = TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
+        )
+        with self.assertRaises(SecretProviderError) as missing:
+            provider.resolve(
+                invocation_context=self._authenticated_context(
+                    host_capabilities=frozenset()
+                ),
+                required_capabilities=frozenset(
+                    {"account.spot.get_balance", "accountDetails"}
+                ),
+            )
+        self.assertEqual(missing.exception.code, "permission_denied")
 
-        before = provider.resolve(credential_argument=arguments, context=context, required_permission="TRADE")
-        records["credref_a"]["api_key"] = "AK_AFTER"
-        after = provider.resolve(credential_argument=arguments, context=context, required_permission="TRADE")
+        with self.assertRaises(SecretProviderError) as denied:
+            provider.resolve(
+                invocation_context=self._authenticated_context(
+                    evidence={"accountDetails": "denied"}
+                ),
+                required_capabilities=frozenset(
+                    {"account.spot.get_balance", "accountDetails"}
+                ),
+            )
+        self.assertEqual(denied.exception.code, "permission_denied")
 
-        self.assertNotEqual(before.fingerprint, after.fingerprint)
-        self.assertNotIn("AK_BEFORE", before.fingerprint)
-        self.assertNotIn("AK_AFTER", after.fingerprint)
-
-    def test_static_mapping_fingerprint_changes_when_secret_or_passphrase_changes(self):
-        from weex_mcp.secret_provider import StaticMappingSecretProvider
-        from weex_mcp.tenant_context import TenantContext
+    def test_provider_rejects_fingerprint_and_expiry_mismatch(self):
+        from weex_mcp.secret_provider import SecretProviderError, StaticMappingSecretProvider
 
         record = {
+            "key_id": "key-a",
             "api_key": "AK",
-            "api_secret": "SK_BEFORE",
-            "api_passphrase": "PP_BEFORE",
-            "permissions": ["TRADE"],
+            "api_secret": "SK_ROTATED",
+            "api_passphrase": "PP",
+            "valid_until": 3_000_000_000_000,
         }
-        provider = StaticMappingSecretProvider({"credref_a": record})
-        arguments = {"type": "credential_ref", "ref": "credref_a", "key_id": "key_a"}
-        context = TenantContext(tenant_id="tenant_a", user_id="user_a", session_id="session_a")
+        provider = StaticMappingSecretProvider({"binding-a": record})
+        with self.assertRaises(SecretProviderError) as fingerprint:
+            provider.resolve(
+                invocation_context=self._authenticated_context(),
+                required_capabilities=frozenset(
+                    {"account.spot.get_balance", "accountDetails"}
+                ),
+            )
+        self.assertEqual(fingerprint.exception.code, "credential_invalid")
 
-        before = provider.resolve(credential_argument=arguments, context=context, required_permission="TRADE")
-        record["api_secret"] = "SK_AFTER"
-        changed_secret = provider.resolve(credential_argument=arguments, context=context, required_permission="TRADE")
-        record["api_passphrase"] = "PP_AFTER"
-        changed_passphrase = provider.resolve(credential_argument=arguments, context=context, required_permission="TRADE")
+        record["api_secret"] = "SK"
+        record["valid_until"] = 5_000_000_000_000
+        with self.assertRaises(SecretProviderError) as expiry:
+            provider.resolve(
+                invocation_context=self._authenticated_context(),
+                required_capabilities=frozenset(
+                    {"account.spot.get_balance", "accountDetails"}
+                ),
+            )
+        self.assertEqual(expiry.exception.code, "credential_invalid")
 
-        self.assertEqual(len({before.fingerprint, changed_secret.fingerprint, changed_passphrase.fingerprint}), 3)
+    def test_provider_rejects_market_outside_account_binding(self):
+        from weex_mcp.secret_provider import SecretProviderError, StaticMappingSecretProvider
+
+        provider = StaticMappingSecretProvider(
+            {
+                "binding-a": {
+                    "key_id": "key-a",
+                    "api_key": "AK",
+                    "api_secret": "SK",
+                    "api_passphrase": "PP",
+                    "valid_until": 3_000_000_000_000,
+                }
+            }
+        )
+        with self.assertRaises(SecretProviderError) as raised:
+            provider.resolve(
+                invocation_context=self._authenticated_context(
+                    host_capabilities=frozenset({"account.futures.get_balance"})
+                ),
+                required_capabilities=frozenset(
+                    {"account.futures.get_balance", "accountDetails"}
+                ),
+            )
+        self.assertEqual(raised.exception.code, "permission_denied")
+
+    def test_bound_resolution_rejects_lax_provider_output(self):
+        from weex_mcp.secret_provider import (
+            ResolvedWeexCredential,
+            SecretProviderError,
+            resolve_bound_credential,
+        )
+
+        class LaxProvider:
+            def resolve(self, *, invocation_context, required_capabilities):
+                return ResolvedWeexCredential(
+                    key_id="key",
+                    api_key="AK",
+                    api_secret="SK",
+                    api_passphrase="PP",
+                    permissions=required_capabilities,
+                    fingerprint="fp_wrong",
+                    valid_until=invocation_context.credential_binding.valid_until,
+                )
+
+        with self.assertRaises(SecretProviderError) as raised:
+            resolve_bound_credential(
+                LaxProvider(),
+                invocation_context=self._authenticated_context(),
+                required_capabilities=frozenset(
+                    {"account.spot.get_balance", "accountDetails"}
+                ),
+            )
+        self.assertEqual(raised.exception.code, "credential_invalid")
+
+    def test_unconfigured_secret_provider_fails_closed(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.secret_provider import SecretProviderError, UnconfiguredSecretProvider
+
+        with self.assertRaises(SecretProviderError) as ctx:
+            UnconfiguredSecretProvider().resolve(
+                invocation_context=authenticated_context(),
+                required_capabilities=frozenset({"accountDetails"}),
+            )
+        self.assertEqual(ctx.exception.code, "secret_provider_unconfigured")
 
 
 

@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import io
 import json
 import os
+import sys
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
-async def _call_asgi(app, *, method: str, path: str, headers: list[tuple[bytes, bytes]] | None = None) -> tuple[int, bytes]:
+async def _call_asgi(
+    app, *, method: str, path: str, headers: list[tuple[bytes, bytes]] | None = None, request_body: bytes = b"",
+) -> tuple[int, bytes]:
     sent: list[dict[str, object]] = []
-    events = [{"type": "http.request", "body": b"", "more_body": False}]
+    events = [{"type": "http.request", "body": request_body, "more_body": False}]
 
     async def receive() -> dict[str, object]:
         return events.pop(0)
@@ -38,24 +43,23 @@ async def _call_asgi(app, *, method: str, path: str, headers: list[tuple[bytes, 
 class CloudRuntimeTests(unittest.TestCase):
     def _cloud_env(self) -> dict[str, str]:
         return {
-            "WEEX_APPROVAL_TOKEN_SECRET": "S" * 48,
             "WEEX_SERVICE_AUTH_TOKEN": "T" * 48,
             "WEEX_TRADE_ENABLED": "false",
-            "WEEX_APPROVAL_TOKEN_TTL_SECONDS": "90",
             "WEEX_ALLOWED_ORIGINS": "https://mcp.example.com, https://agent.example.com",
         }
 
-    def test_cloud_environment_requires_shared_secret_and_service_auth(self):
-        with self.assertRaisesRegex(ValueError, "WEEX_APPROVAL_TOKEN_SECRET"):
-            from weex_mcp.settings import Settings
-
-            Settings.from_environment({"WEEX_SERVICE_AUTH_TOKEN": "token"}, require_cloud=True)
+    def test_cloud_environment_requires_service_auth(self):
         with self.assertRaisesRegex(ValueError, "WEEX_SERVICE_AUTH_TOKEN"):
             from weex_mcp.settings import Settings
 
-            Settings.from_environment({"WEEX_APPROVAL_TOKEN_SECRET": "S" * 48}, require_cloud=True)
+            Settings.from_environment({}, require_cloud=True)
+        settings = Settings.from_environment(
+            {"WEEX_SERVICE_AUTH_TOKEN": "S" * 32},
+            require_cloud=True,
+        )
+        self.assertEqual(settings.service_auth_token, "S" * 32)
 
-    def test_cloud_app_builds_broker_catalog_with_plaintext_credentials(self):
+    def test_cloud_app_is_public_only_without_broker_host(self):
         from weex_mcp.cloud import build_cloud_app
 
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
@@ -65,17 +69,13 @@ class CloudRuntimeTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": "broker-list", "method": "tools/list", "params": {}}
         )
         tools = {tool["name"]: tool for tool in listed["result"]["tools"]}
-        self.assertEqual(len(tools), 26)
-        self.assertIn("broker_oauth_generate_authorization_url", tools)
-        self.assertIn("broker_oauth_exchange_code_for_api_key", tools)
-        credential = tools["account_get_balance"]["inputSchema"]["properties"]["credential"]
-        self.assertEqual([variant["properties"]["type"]["const"] for variant in credential["oneOf"]], ["plaintext"])
-        self.assertNotIn("ref", credential["properties"])
+        self.assertEqual(len(tools), 13)
+        self.assertTrue(all(name.startswith("market_") for name in tools))
         discovered = service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "broker-discover", "method": "server/discover", "params": {}}
         )
         self.assertTrue(discovered["result"]["instructions"].startswith("WEEX MCP tools"))
-        self.assertIn("Broker OAuth", discovered["result"]["instructions"])
+        self.assertNotIn("Broker OAuth", discovered["result"]["instructions"])
         self.assertNotIn("preview/confirm trading", discovered["result"]["instructions"])
 
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
@@ -83,16 +83,104 @@ class CloudRuntimeTests(unittest.TestCase):
         trade_listed = trade_service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "broker-trade-list", "method": "tools/list", "params": {}}
         )
-        self.assertEqual(len(trade_listed["result"]["tools"]), 52)
-        trade_tools = {tool["name"]: tool for tool in trade_listed["result"]["tools"]}
-        self.assertNotIn(
-            "delegated_authorization",
-            trade_tools["trade_confirm_order"]["inputSchema"]["properties"],
+        self.assertEqual(len(trade_listed["result"]["tools"]), 13)
+        self.assertTrue(
+            all(tool["name"].startswith("market_") for tool in trade_listed["result"]["tools"])
         )
         trade_discovered = trade_service.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": "broker-trade-discover", "method": "server/discover", "params": {}}
         )
-        self.assertIn("preview/confirm trading", trade_discovered["result"]["instructions"])
+        self.assertNotIn("preview/confirm trading", trade_discovered["result"]["instructions"])
+
+    def test_explicit_default_serve_ignores_broker_factory_settings(self):
+        from weex_mcp.cloud import build_cloud_app
+
+        environment = self._cloud_env() | {
+            "WEEX_MCP_PROFILE": "default",
+            "WEEX_MCP_BROKER_FLOW_STORE_FACTORY": "not-a-factory",
+        }
+        with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
+            service = build_cloud_app(environment)
+        self.assertEqual(service.runtime_profile, "default")
+        self.assertEqual(len(service.compatibility_manifest["tools"]), 13)
+
+        del environment["WEEX_SERVICE_AUTH_TOKEN"]
+        with self.assertRaisesRegex(ValueError, "WEEX_SERVICE_AUTH_TOKEN"):
+            build_cloud_app(environment)
+
+    def test_serve_broker_needs_only_profile_and_ignores_old_oauth_environment(self):
+        from weex_mcp.__main__ import main
+
+        request = b'{"jsonrpc":"2.0","id":"broker-list","method":"tools/list","params":{}}'
+        protocol = [(b"mcp-protocol-version", b"2025-11-25")]
+        retired_settings = {
+            "WEEX_MCP_BROKER_FLOW_STORE_FACTORY": "unimportable_fixture:make_store",
+            "WEEX_MCP_BROKER_CLIENT_ID": " ",
+            "WEEX_MCP_BROKER_CLIENT_SECRET": " ",
+            "WEEX_MCP_BROKER_REDIRECT_URI": "relative/old-callback",
+        }
+        cases = (({}, ""), (retired_settings, ""), ({"WEEX_TRADE_ENABLED": "true"}, "T" * 32))
+        for environment_overrides, token in cases:
+            with self.subTest(settings=tuple(environment_overrides), service_token_configured=bool(token)):
+                environment = {"WEEX_MCP_PROFILE": "broker_server"} | environment_overrides
+                if token:
+                    environment["WEEX_SERVICE_AUTH_TOKEN"] = token
+
+                def start_server(target, *, factory, token=token, **_kwargs):
+                    self.assertTrue(factory)
+                    module, attribute = target.split(":")
+                    app = getattr(importlib.import_module(module), attribute)()
+                    headers = list(protocol)
+                    if token:
+                        denied, _ = asyncio.run(
+                            _call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=request)
+                        )
+                        self.assertEqual(denied, 401)
+                        headers.append((b"authorization", f"Bearer {token}".encode()))
+                    status, body = asyncio.run(
+                        _call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=request)
+                    )
+                    self.assertEqual(status, 200)
+                    tools = json.loads(body)["result"]["tools"]
+                    self.assertEqual(
+                        {tool["name"] for tool in tools},
+                        {"broker_oauth_generate_authorization_url", "broker_oauth_exchange_code_for_api_key"},
+                    )
+
+                run = Mock(side_effect=start_server)
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch.dict(sys.modules, {"uvicorn": SimpleNamespace(run=run)}),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(main(["serve"]), 0)
+                run.assert_called_once()
+
+    def test_serve_rejects_invalid_profile_or_configured_bearer_before_starting(self):
+        from weex_mcp.__main__ import main
+
+        cases = (
+            (self._cloud_env() | {"WEEX_MCP_PROFILE": "unknown-profile"}, "WEEX_MCP_PROFILE"),
+            (self._cloud_env() | {"WEEX_MCP_PROFILE": "local_user"}, "WEEX_MCP_PROFILE"),
+            (
+                {"WEEX_MCP_PROFILE": "broker_server", "WEEX_SERVICE_AUTH_TOKEN": "short-token-fixture"},
+                "WEEX_SERVICE_AUTH_TOKEN",
+            ),
+        )
+        for environment, expected in cases:
+            with self.subTest(expected=expected, configuration=tuple(environment)):
+                stderr = io.StringIO()
+                run = Mock()
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch.dict(sys.modules, {"uvicorn": SimpleNamespace(run=run)}),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(["serve"]), 2)
+                run.assert_not_called()
+                self.assertIn(expected, stderr.getvalue())
+                self.assertNotIn("short-token-fixture", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_cloud_broker_rejects_credential_ref_before_account_adapter(self):
         from weex_mcp.cloud import build_cloud_app
@@ -131,10 +219,11 @@ class CloudRuntimeTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(response["result"]["structuredContent"]["error"]["code"], "invalid_arguments")
+        self.assertNotIn("result", response)
+        self.assertEqual(response["error"]["code"], -32602)
         self.assertEqual(adapter.calls, 0)
 
-    def test_cloud_approval_binding_identifies_broker_without_raw_origins(self):
+    def test_cloud_public_only_service_has_no_approval_runtime(self):
         from weex_mcp.cloud import build_cloud_app
 
         environment = self._cloud_env() | {
@@ -143,20 +232,13 @@ class CloudRuntimeTests(unittest.TestCase):
         }
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
             service = build_cloud_app(environment)
-        token = service.approval_codec.issue(
-            action="order",
-            credential_fingerprint="fp_credential",
-            summary={"action": "order"},
-            risk={"status": "review_required"},
-            risk_signature="risk-1",
+        self.assertFalse(hasattr(service, "approval_codec"))
+        self.assertEqual(
+            len(service.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            )["result"]["tools"]),
+            13,
         )
-
-        binding = service.approval_codec.verify(token)["binding"]
-        self.assertEqual(binding.get("host_kind"), "broker_server")
-        self.assertTrue(str(binding.get("route_fingerprint") or "").startswith("fp_"))
-        serialized = json.dumps(binding, sort_keys=True)
-        self.assertNotIn("stg-spot.weex.tech", serialized)
-        self.assertNotIn("stg-futures.weex.tech", serialized)
 
     def test_cloud_environment_parses_and_redacts_sensitive_settings(self):
         from weex_mcp.settings import Settings
@@ -170,13 +252,11 @@ class CloudRuntimeTests(unittest.TestCase):
         settings = Settings.from_environment(environment, require_cloud=True)
 
         self.assertTrue(settings.trade_enabled is False)
-        self.assertEqual(settings.approval_token_ttl_seconds, 90)
         self.assertEqual(settings.max_request_bytes, 2_097_152)
         self.assertEqual(settings.market_timeout_seconds, 3.5)
         self.assertEqual(settings.account_timeout_seconds, 7.0)
         self.assertEqual(settings.allowed_origins, ("https://mcp.example.com", "https://agent.example.com"))
         self.assertEqual(settings.audit_log_file, "/var/log/weex-mcp/audit.log")
-        self.assertNotIn("S" * 48, repr(settings))
         self.assertNotIn("T" * 48, repr(settings))
 
     def test_service_bearer_requires_at_least_32_ascii_characters(self):
@@ -229,18 +309,6 @@ class CloudRuntimeTests(unittest.TestCase):
                         require_cloud=True,
                     )
 
-    def test_settings_origins_reject_empty_query_and_fragment_delimiters(self):
-        from weex_mcp.settings import Settings, SettingsError
-
-        for delimiter in ("?", "#"):
-            for field, value in (
-                ("spot_base_url", "https://api-spot.weex.com" + delimiter),
-                ("futures_base_url", "https://api-contract.weex.com/" + delimiter),
-                ("allowed_origins", ("https://mcp.example.com" + delimiter,)),
-            ):
-                with self.subTest(field=field, delimiter=delimiter), self.assertRaises(SettingsError):
-                    Settings(**{field: value})
-
     def test_default_service_wires_deployment_upstreams_to_all_rest_adapters(self):
         from weex_mcp.service import build_default_service
         from weex_mcp.settings import Settings
@@ -261,12 +329,23 @@ class CloudRuntimeTests(unittest.TestCase):
                 self.assertEqual(adapter.futures_base_url, settings.futures_base_url)
         self.assertEqual(service.market_adapter.max_attempts, settings.market_max_attempts)
 
+    def test_settings_reject_empty_query_and_fragment_delimiters(self):
+        from weex_mcp.settings import Settings, SettingsError
+
+        for delimiter in ("?", "#"):
+            for field, value in (
+                ("spot_base_url", "https://api-spot.weex.com" + delimiter),
+                ("futures_base_url", "https://api-contract.weex.com/" + delimiter),
+                ("allowed_origins", ("https://mcp.example.com" + delimiter,)),
+            ):
+                with self.subTest(field=field, delimiter=delimiter), self.assertRaises(SettingsError):
+                    Settings(**{field: value})
+
     def test_environment_rejects_invalid_values_before_server_start(self):
         from weex_mcp.settings import Settings
 
         invalid_values = {
             "WEEX_TRADE_ENABLED": "sometimes",
-            "WEEX_APPROVAL_TOKEN_TTL_SECONDS": "0",
             "WEEX_MAX_REQUEST_BYTES": "-1",
             "WEEX_MARKET_TIMEOUT_SECONDS": "nan",
             "WEEX_ALLOWED_ORIGINS": "*",
@@ -292,11 +371,6 @@ class CloudRuntimeTests(unittest.TestCase):
 
         invalid_values = (
             ("trade_enabled", "false"),
-            ("approval_token_secret", "too-short"),
-            ("approval_token_secret", 123),
-            ("approval_token_ttl_seconds", True),
-            ("approval_token_ttl_seconds", 0),
-            ("approval_token_ttl_seconds", "120"),
             ("server_name", "   "),
             ("server_version", ""),
             ("protocol_version", ""),
@@ -413,21 +487,12 @@ class CloudRuntimeTests(unittest.TestCase):
 
         self.assertIn("WEEX_AUDIT_LOG_FILE", compose)
         self.assertIn("/var/log/weex-mcp/weex_mcp_audit.log", compose)
-        self.assertIn("source: ./logs", compose)
-        self.assertIn("target: /var/log/weex-mcp", compose)
-        self.assertIn("create_host_path: false", compose)
+        self.assertIn("./logs:/var/log/weex-mcp", compose)
         self.assertIn("WEEX_MCP_CONTAINER_UID", compose)
         self.assertIn("mkdir -p \"$PROJECT_ROOT/logs\"", startup)
         self.assertIn("WEEX_AUDIT_LOG_FILE=/var/log/weex-mcp/weex_mcp_audit.log", startup)
         self.assertIn('WEEX_MCP_CONTAINER_UID="$CONTAINER_UID"', startup)
         self.assertIn('WEEX_MCP_CONTAINER_GID="$CONTAINER_GID"', startup)
-
-    def test_compose_uses_five_minute_default_preview_id_ttl(self):
-        from pathlib import Path
-
-        compose = (Path(__file__).resolve().parents[1] / "compose.yaml").read_text()
-
-        self.assertIn("WEEX_APPROVAL_TOKEN_TTL_SECONDS: ${WEEX_APPROVAL_TOKEN_TTL_SECONDS:-300}", compose)
 
     def test_serve_cli_allows_an_explicit_environment_bind_host(self):
         from weex_mcp.__main__ import main
@@ -447,7 +512,7 @@ class CloudRuntimeTests(unittest.TestCase):
             result = main(["serve"])
 
         self.assertEqual(result, 2)
-        self.assertIn("WEEX_APPROVAL_TOKEN_SECRET", stderr.getvalue())
+        self.assertIn("WEEX_SERVICE_AUTH_TOKEN", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
 

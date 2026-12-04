@@ -10,18 +10,20 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .http_app import handle_mcp_post
-from .protocol import LEGACY_PROTOCOL_VERSIONS, legacy_initialize_version, validate_modern_request_metadata
+from .invocation_context import AuthenticatedInvocationContext
+from .protocol import validate_jsonrpc_envelope, validate_modern_request_metadata
 from .response import error_response, jsonrpc_error, ok_response
-from .service import McpService, build_default_service
+from .service import LEGACY_PROTOCOL_VERSIONS, McpService, build_default_service
 from .settings import Settings
-from .tenant_context import TenantContext
 
 AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
 AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
-ContextFactory = Callable[[dict[str, Any]], TenantContext]
+ContextFactory = Callable[
+    [dict[str, Any]], AuthenticatedInvocationContext | None
+]
 
 
-class TenantContextError(ValueError):
+class InvocationContextError(ValueError):
     pass
 
 
@@ -38,7 +40,7 @@ def build_asgi_app(
 ) -> Callable[[dict[str, Any], AsgiReceive, AsgiSend], Awaitable[None]]:
     active_settings = settings or (service.settings if service is not None else Settings())
     active_service = service or build_default_service(settings=active_settings)
-    active_context_factory = context_factory or tenant_context_from_headers
+    active_context_factory = context_factory or _public_only_context_factory
     active_max_body_bytes = max_body_bytes if max_body_bytes is not None else active_settings.max_request_bytes
 
     async def app(scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
@@ -74,7 +76,9 @@ def build_asgi_app(
             authorization = headers.get("authorization", "")
             scheme, separator, token = authorization.partition(" ")
             if (
-                not authorization.isascii() or not separator or scheme.lower() != "bearer"
+                not authorization.isascii()
+                or not separator
+                or scheme.lower() != "bearer"
                 or not hmac.compare_digest(token, active_settings.service_auth_token)
             ):
                 await _send_json(send, 401, error_response("service_auth_failed", "Service authorization failed."))
@@ -82,8 +86,8 @@ def build_asgi_app(
 
         try:
             context = active_context_factory(scope)
-        except TenantContextError as exc:
-            await _send_json(send, 401, error_response("tenant_context_missing", str(exc)))
+        except InvocationContextError as exc:
+            await _send_json(send, 401, error_response("invocation_context_invalid", str(exc)))
             return
 
         try:
@@ -147,6 +151,11 @@ def _resolve_protocol_version(
     except (UnicodeDecodeError, json.JSONDecodeError):
         pass
 
+    if isinstance(request, dict) and "id" not in request:
+        envelope_error = validate_jsonrpc_envelope(request)
+        if envelope_error is not None:
+            return modern_version, envelope_error
+
     requested_version: str | None = None
     if isinstance(request, dict) and request.get("method") == "initialize":
         params = request.get("params")
@@ -156,9 +165,8 @@ def _resolve_protocol_version(
     if header_version is None:
         if not isinstance(request, dict):
             return modern_version, None
-        negotiated = legacy_initialize_version(request, modern_version=modern_version)
-        if negotiated is not None:
-            return negotiated, None
+        if requested_version in LEGACY_PROTOCOL_VERSIONS:
+            return requested_version, None
         request_id = request.get("id") if isinstance(request, dict) else None
         return modern_version, jsonrpc_error(
             request_id,
@@ -258,20 +266,11 @@ def _origin_is_allowed(origin: str, configured_origins: tuple[str, ...]) -> bool
     return port is None or 1 <= port <= 65535
 
 
-def tenant_context_from_headers(scope: dict[str, Any]) -> TenantContext:
-    headers = _headers(scope)
-    tenant_id = headers.get("x-tenant-id")
-    user_id = headers.get("x-user-id")
-    session_id = headers.get("x-session-id")
-    if tenant_id is None and user_id is None and session_id is None:
-        return TenantContext(tenant_id="mcp", user_id="anonymous", session_id="request")
-    missing = [name for name, value in (("x-tenant-id", tenant_id), ("x-user-id", user_id), ("x-session-id", session_id)) if not value]
-    if missing:
-        raise TenantContextError(f"Missing required context headers: {', '.join(missing)}.")
-    try:
-        return TenantContext(tenant_id=str(tenant_id), user_id=str(user_id), session_id=str(session_id))
-    except ValueError as exc:
-        raise TenantContextError("Tenant context headers are invalid.") from exc
+def _public_only_context_factory(
+    scope: dict[str, Any],
+) -> AuthenticatedInvocationContext | None:
+    del scope
+    return None
 
 
 def _headers(scope: dict[str, Any]) -> dict[str, str]:

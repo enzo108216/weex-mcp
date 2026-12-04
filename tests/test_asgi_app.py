@@ -394,22 +394,6 @@ class AsgiAppTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("credential_in_query", body.decode())
 
-    def test_asgi_legacy_initialize_fallback_requires_a_well_formed_handshake(self):
-        from weex_mcp.asgi_app import build_asgi_app
-
-        app = build_asgi_app()
-        params = {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
-        request = {"jsonrpc": "2.0", "id": "legacy-init", "method": "initialize", "params": params}
-        status, body, _ = asyncio.run(call_asgi(app, body=json.dumps(request).encode(), modern=False))
-        self.assertEqual(status, 200)
-        result = json.loads(body)["result"]
-        self.assertEqual(result["protocolVersion"], "2025-11-25")
-        self.assertNotIn("resultType", result)
-        malformed = {**request, "params": {**params, "clientInfo": {"name": "test"}}}
-        status, body, _ = asyncio.run(call_asgi(app, body=json.dumps(malformed).encode(), modern=False))
-        self.assertEqual(status, 400)
-        self.assertNotIn("result", json.loads(body))
-
     def test_asgi_rejects_protocol_header_body_metadata_mismatch(self):
         from weex_mcp.asgi_app import build_asgi_app
 
@@ -527,7 +511,7 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn('"tools"', body.decode())
 
-    def test_asgi_rejects_invalid_tenant_context_headers(self):
+    def test_asgi_ignores_caller_tenant_context_headers(self):
         from weex_mcp.asgi_app import build_asgi_app
 
         status, body, _sent = asyncio.run(
@@ -542,8 +526,56 @@ class AsgiAppTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(status, 401)
-        self.assertIn("tenant_context_missing", body.decode())
+        self.assertEqual(status, 200)
+        self.assertIn('"tools"', body.decode())
+
+    def test_asgi_tenant_headers_do_not_authorize_private_tools(self):
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.service import build_default_service
+        from weex_mcp.tool_registry import build_default_registry
+
+        calls = []
+
+        class AccountAdapter:
+            def get_balance(self, **kwargs):
+                calls.append(kwargs)
+                return {"market": "spot", "balances": []}
+
+        service = build_default_service(
+            registry=build_default_registry(
+                enabled_modules={"market", "account"},
+            ),
+            account_adapter=AccountAdapter(),
+        )
+        body = self._modern_body(
+            request_id="private-headers",
+            method="tools/call",
+            params={
+                "name": "account_get_balance",
+                "arguments": {
+                    "market": "spot",
+                    "trading_mode": "live",
+                    "credential": {
+                        "type": "credential_ref",
+                        "key_id": "caller-key",
+                        "ref": "caller-ref",
+                    },
+                },
+            },
+        )
+        status, response_body, _sent = asyncio.run(
+            call_asgi(
+                build_asgi_app(service=service),
+                body=body,
+                headers=self._context_headers(),
+                modern=True,
+            )
+        )
+
+        payload = json.loads(response_body)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["error"]["code"], "unauthorized")
+        self.assertEqual(calls, [])
 
     def test_asgi_healthz_does_not_require_context(self):
         from weex_mcp.asgi_app import build_asgi_app
@@ -593,36 +625,6 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 401)
         self.assertIn("service_auth_failed", body.decode())
 
-    def test_asgi_rejects_non_ascii_request_bearer_as_unauthorized(self):
-        from weex_mcp.asgi_app import build_asgi_app
-        from weex_mcp.settings import Settings
-
-        app = build_asgi_app(settings=Settings(service_auth_token="t" * 32))
-        status, body, _sent = asyncio.run(call_asgi(
-            app,
-            body=self._modern_body(request_id="auth", method="tools/list"),
-            headers=self._context_headers() + [(b"authorization", "Bearer invalíd".encode("latin-1"))],
-        ))
-        self.assertEqual(status, 401)
-        self.assertEqual(json.loads(body)["error"]["code"], "service_auth_failed")
-
-    def test_asgi_bearer_scheme_is_case_insensitive_but_token_is_not(self):
-        from weex_mcp.asgi_app import build_asgi_app
-        from weex_mcp.settings import Settings
-
-        token = "FixtureToken" * 3
-        app = build_asgi_app(settings=Settings(service_auth_token=token))
-        for scheme, supplied, expected in (("bearer", token, 200), ("BeArEr", token, 200),
-                                            ("bearer", token.lower(), 401), ("Basic", token, 401)):
-            with self.subTest(scheme=scheme, expected=expected):
-                status, body, _ = asyncio.run(call_asgi(
-                    app, body=self._modern_body(request_id="auth", method="tools/list"),
-                    headers=self._context_headers() + [(b"authorization", f"{scheme} {supplied}".encode())],
-                ))
-                self.assertEqual(status, expected)
-                if expected == 401:
-                    self.assertEqual(json.loads(body)["error"]["code"], "service_auth_failed")
-
     def test_asgi_accepts_mcp_with_required_bearer_token_when_configured(self):
         from weex_mcp.asgi_app import build_asgi_app
         from weex_mcp.settings import Settings
@@ -644,21 +646,48 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("tools", json.loads(body)["result"])
 
-    def test_modern_http_broker_oauth_success_returns_only_approved_sensitive_output(self):
+    def test_asgi_rejects_non_ascii_bearer_without_raising(self):
         from weex_mcp.asgi_app import build_asgi_app
-        from weex_mcp.service import build_default_service
+        from weex_mcp.settings import Settings
 
-        class BrokerAdapter:
-            def generate_authorization_url(self, **kwargs):
-                raise AssertionError("unexpected generate call")
+        app = build_asgi_app(settings=Settings(service_auth_token="t" * 32))
+        status, body, _sent = asyncio.run(call_asgi(
+            app,
+            body=self._modern_body(request_id="auth", method="tools/list"),
+            headers=[(b"authorization", b"Bearer fixture-\xff")],
+        ))
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["error"]["code"], "service_auth_failed")
+        self.assertNotIn(b"fixture-", body)
 
-            def exchange_code_for_api_key(self, **kwargs):
-                return {
-                    "api_key": "AK_MODERN",
-                    "api_secret": "SK_MODERN",
-                    "api_passphrase": "PP_MODERN",
-                }
+    def test_asgi_bearer_scheme_is_case_insensitive_but_token_is_exact(self):
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.settings import Settings
 
+        token = b"FixtureToken" * 3
+        app = build_asgi_app(settings=Settings(service_auth_token=token.decode("ascii")))
+        for value, expected in (
+            (b"bearer " + token, 200),
+            (b"BeArEr " + token, 200),
+            (b"Bearer " + token.lower(), 401),
+            (b"Bearer  " + token, 401),
+            (b"Basic " + token, 401),
+        ):
+            with self.subTest(scheme=value.split()[0], expected=expected):
+                status, body, _sent = asyncio.run(call_asgi(
+                    app,
+                    body=self._modern_body(request_id="auth", method="tools/list"),
+                    headers=[(b"authorization", value)],
+                ))
+                self.assertEqual(status, expected)
+                if expected == 401:
+                    self.assertEqual(json.loads(body)["error"]["code"], "service_auth_failed")
+
+    def test_modern_http_broker_oauth_tool_is_unavailable(self):
+        from weex_mcp.asgi_app import build_asgi_app
+
+        # Contraction negative fixture: the former OAuth tool cannot be
+        # discovered or dispatched by the public HTTP composition.
         name = "broker_oauth_exchange_code_for_api_key"
         body = self._modern_body(
             request_id="broker-modern",
@@ -676,7 +705,7 @@ class AsgiAppTests(unittest.TestCase):
         )
         status, response_body, _sent = asyncio.run(
             call_asgi(
-                build_asgi_app(service=build_default_service(broker_oauth_adapter=BrokerAdapter())),
+                build_asgi_app(),
                 body=body,
                 headers=self._context_headers()
                 + [(b"mcp-method", b"tools/call"), (b"mcp-name", name.encode("ascii"))],
@@ -687,8 +716,7 @@ class AsgiAppTests(unittest.TestCase):
         payload = json.loads(response_body)
         serialized = json.dumps(payload, sort_keys=True)
         self.assertEqual(status, 200)
-        for expected in ("AK_MODERN", "SK_MODERN", "PP_MODERN"):
-            self.assertIn(expected, serialized)
+        self.assertEqual(payload["error"]["code"], -32602)
         for forbidden in ("CLIENT_SECRET_INPUT", "AUTHORIZATION_CODE_INPUT"):
             self.assertNotIn(forbidden, serialized)
 
@@ -740,7 +768,7 @@ class AsgiAppTests(unittest.TestCase):
             method="tools/call",
             params={"name": "market_get_symbol_price", "arguments": {"market": "spot", "symbol": "BTCUSDT"}},
         )
-        cases = (None, b"other_tool", b"=?base64?not-valid!?=")
+        cases = (None, b"other_tool", b"=?base64?not-valid!?=", b"=?base64?\xff?=")
         for mirrored in cases:
             headers = self._context_headers() + [(b"mcp-method", b"tools/call")]
             if mirrored is not None:
@@ -765,21 +793,6 @@ class AsgiAppTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(response_body)["result"]["ok"])
 
-    def test_asgi_invalid_non_ascii_encoded_mcp_name_is_a_clean_header_error(self):
-        from weex_mcp.asgi_app import build_asgi_app
-
-        try:
-            status, response_body, _ = asyncio.run(call_asgi(
-                build_asgi_app(),
-                body=self._modern_body(request_id="encoded-header", method="tools/call", params={"name": "market_ping"}),
-                headers=self._context_headers() + [(b"mcp-method", b"tools/call"), (b"mcp-name", b"=?base64?\xe9?=")],
-                modern=False,
-            ))
-        except ValueError as exc:
-            self.fail(f"invalid mirrored header escaped the ASGI error boundary: {exc}")
-        self.assertEqual(status, 400)
-        self.assertEqual(json.loads(response_body)["error"]["code"], -32020)
-
     def test_asgi_rejects_untrusted_origin(self):
         from weex_mcp.asgi_app import build_asgi_app
 
@@ -794,6 +807,45 @@ class AsgiAppTests(unittest.TestCase):
 
         self.assertEqual(status, 403)
         self.assertIn("origin_forbidden", body.decode())
+
+    def test_asgi_rejects_empty_query_and_fragment_on_loopback_origin(self):
+        from weex_mcp.asgi_app import build_asgi_app
+
+        app = build_asgi_app()
+        for suffix, expected in ((b"", 200), (b"?", 403), (b"#", 403)):
+            with self.subTest(suffix=suffix):
+                status, body, _sent = asyncio.run(call_asgi(
+                    app,
+                    body=self._modern_body(request_id="origin", method="tools/list"),
+                    headers=[(b"origin", b"http://127.0.0.1:3000" + suffix)],
+                ))
+                self.assertEqual(status, expected)
+                if expected == 403:
+                    self.assertEqual(json.loads(body)["error"]["code"], -32021)
+
+    def test_asgi_reports_invalid_no_id_envelope_but_keeps_notification_silent(self):
+        from weex_mcp.asgi_app import build_asgi_app
+
+        app = build_asgi_app()
+        for modern in (True, False):
+            headers = [] if modern else [(b"mcp-protocol-version", b"2025-11-25")]
+            for request in (
+                {"jsonrpc": "1.0", "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "params": {}},
+            ):
+                with self.subTest(modern=modern, request=request):
+                    status, body, _sent = asyncio.run(call_asgi(
+                        app, body=json.dumps(request).encode(), headers=headers, modern=modern,
+                    ))
+                    self.assertEqual(status, 400)
+                    self.assertEqual(json.loads(body)["id"], None)
+                    self.assertEqual(json.loads(body)["error"]["code"], -32600)
+            notification = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+            status, body, _sent = asyncio.run(call_asgi(
+                app, body=json.dumps(notification).encode(), headers=headers, modern=modern,
+            ))
+            self.assertEqual(status, 202)
+            self.assertEqual(body, b"")
 
     def test_asgi_returns_404_jsonrpc_error_for_unknown_method(self):
         from weex_mcp.asgi_app import build_asgi_app

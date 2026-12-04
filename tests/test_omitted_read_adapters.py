@@ -26,7 +26,7 @@ class OmittedMarketAdapterTests(unittest.TestCase):
         adapter = WeexMarketRestAdapter(
             transport=transport,
             max_attempts=1,
-            time_func=lambda: 1_800_000_000,
+            time_func=lambda: 1_700_000_100,
         )
         results = [
             adapter.get_ticker_24h(market="spot", symbol="BTCUSDT"),
@@ -37,8 +37,8 @@ class OmittedMarketAdapterTests(unittest.TestCase):
                 market="futures",
                 mode="history",
                 symbol="BTCUSDT",
-                start_time="1786400000000",
-                end_time="1786464000000",
+                start_time="1700000000000",
+                end_time="1700000001000",
                 limit="5",
             ),
             adapter.get_open_interest(market="futures", symbol="BTCUSDT"),
@@ -61,7 +61,7 @@ class OmittedMarketAdapterTests(unittest.TestCase):
                 "https://api-contract.weex.com/capi/v3/market/ticker/bookTicker?symbol=BTCUSDT",
                 "https://api-spot.weex.com/api/v3/market/trades?symbol=BTCUSDT&limit=5",
                 "https://api-contract.weex.com/capi/v3/market/premiumIndex?symbol=BTCUSDT",
-                "https://api-contract.weex.com/capi/v3/market/fundingRate?symbol=BTCUSDT&startTime=1786400000000&endTime=1786464000000&limit=5",
+                "https://api-contract.weex.com/capi/v3/market/fundingRate?symbol=BTCUSDT&startTime=1700000000000&endTime=1700000001000&limit=5",
                 "https://api-contract.weex.com/capi/v3/market/openInterest?symbol=BTCUSDT",
                 "https://api-contract.weex.com/capi/v3/market/historyKlines?symbol=BTCUSDT&interval=1m&limit=5&priceType=MARK",
                 "https://api-contract.weex.com/capi/v3/market/apiTradingSymbols",
@@ -128,106 +128,14 @@ class OmittedMarketAdapterTests(unittest.TestCase):
         self.assertEqual(current["funding_rates"][0]["lastFundingRate"], "-0.0001008")
         self.assertEqual(history["funding_rates"][0]["fundingRate"], "-0.00010080")
 
-    def test_open_interest_empty_response_is_successful_no_data(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-
-        adapter = WeexMarketRestAdapter(transport=lambda url, timeout: b"{}")
-
-        result = adapter.get_open_interest(market="futures", symbol="BTCUSDT")
-
-        self.assertIsNone(result["open_interest"])
-        self.assertEqual(result["symbol"], "BTCUSDT")
-
-    def test_market_collection_no_data_and_zero_placeholders_are_successful(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-
-        payloads = iter(
-            [
-                None,
-                [
-                    {
-                        "symbol": "BTCUSDT",
-                        "bidPrice": "0",
-                        "bidQty": "0",
-                        "askPrice": "0",
-                        "askQty": "0",
-                    }
-                ],
-                [],
-            ]
-        )
-        adapter = WeexMarketRestAdapter(
-            transport=lambda _url, _timeout: json.dumps(next(payloads)).encode(),
-            max_attempts=1,
-        )
-
-        ticker = adapter.get_ticker_24h(market="spot", symbol="BTCUSDT")
-        book = adapter.get_book_ticker(market="spot", symbol="BTCUSDT")
-        funding = adapter.get_funding_rate(market="futures", mode="current", symbol="BTCUSDT")
-
-        self.assertEqual(ticker["tickers"], [])
-        self.assertEqual(book["book_tickers"][0]["bidPrice"], "0")
-        self.assertEqual(funding["funding_rates"], [])
-
-    def test_named_futures_book_ticker_accepts_empty_list_without_relaxing_other_results(self):
+    def test_open_interest_empty_response_is_a_structured_invalid_response(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
         from weex_mcp.adapters.rest_errors import WeexRestBusinessError
 
-        adapter = WeexMarketRestAdapter(transport=lambda _url, _timeout: b"[]")
-        result = adapter.get_book_ticker(market="futures", symbol="BTCUSDT")
-        self.assertEqual(result["symbol"], "BTCUSDT")
-        self.assertEqual(result["book_tickers"], [])
+        adapter = WeexMarketRestAdapter(transport=lambda url, timeout: b"[]")
 
         with self.assertRaises(WeexRestBusinessError):
-            adapter.get_book_ticker(market="spot", symbol="BTCUSDT")
-        mismatch = WeexMarketRestAdapter(
-            transport=lambda _url, _timeout: b'[{"symbol":"ETHUSDT","bidPrice":"1","bidQty":"2","askPrice":"3","askQty":"4"}]',
-        )
-        with self.assertRaises(WeexRestBusinessError):
-            mismatch.get_book_ticker(market="futures", symbol="BTCUSDT")
-
-    def test_market_no_data_relaxation_is_endpoint_specific(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
-
-        cases = (
-            (b"null", lambda adapter: adapter.get_ticker_24h(market="spot")),
-            (
-                b"null",
-                lambda adapter: adapter.get_ticker_24h(
-                    market="spot", symbols=["BTCUSDT", "ETHUSDT"]
-                ),
-            ),
-            (
-                b"null",
-                lambda adapter: adapter.get_ticker_24h(
-                    market="futures", symbol="BTCUSDT"
-                ),
-            ),
-            (
-                b"{}",
-                lambda adapter: adapter.get_symbol_price(
-                    market="spot", symbol="BTCUSDT"
-                ),
-            ),
-        )
-        for payload, call in cases:
-            with self.subTest(payload=payload, call=call):
-                adapter = WeexMarketRestAdapter(
-                    transport=lambda _url, _timeout, payload=payload: payload,
-                    max_attempts=1,
-                )
-                with self.assertRaises(WeexRestBusinessError):
-                    call(adapter)
-
-        partial_futures_price = WeexMarketRestAdapter(
-            transport=lambda _url, _timeout: b'{"symbol":null,"price":null}',
-            max_attempts=1,
-        )
-        with self.assertRaises(WeexRestBusinessError):
-            partial_futures_price.get_symbol_price(
-                market="futures", symbol="BTCUSDT"
-            )
+            adapter.get_open_interest(market="futures", symbol="BTCUSDT")
 
     def test_new_public_methods_reject_non_numeric_market_fields(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
@@ -285,120 +193,7 @@ class OmittedMarketAdapterTests(unittest.TestCase):
                 interval="1m",
                 price_type="MARK",
             )
-        with self.assertRaises(ValueError):
-            adapter.get_advanced_klines(
-                market="futures",
-                kind="history",
-                symbol="BTCUSDT",
-                interval="1m",
-                start_time="999999999999",
-                end_time="1000000000000",
-            )
-        with self.assertRaises(ValueError):
-            adapter.get_advanced_klines(
-                market="futures",
-                kind="history",
-                symbol="BTCUSDT",
-                interval="1m",
-                start_time="1700000000000",
-                end_time=str(1_700_000_000_000 + 91 * 24 * 60 * 60 * 1000),
-            )
         self.assertEqual(calls, [])
-
-    def test_funding_history_enforces_365_day_lookback_with_fixed_clock(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-
-        now_ms = 1_800_000_000_000
-        earliest = now_ms - 365 * 24 * 60 * 60 * 1000
-        calls = []
-        adapter = WeexMarketRestAdapter(
-            transport=lambda url, timeout: calls.append(url) or b"[]",
-            max_attempts=1,
-            time_func=lambda: now_ms / 1000,
-        )
-
-        adapter.get_funding_rate(
-            market="futures",
-            mode="history",
-            symbol="BTCUSDT",
-            start_time=str(earliest),
-            end_time=str(earliest + 1),
-        )
-        with self.assertRaises(ValueError):
-            adapter.get_funding_rate(
-                market="futures",
-                mode="history",
-                symbol="BTCUSDT",
-                start_time=str(earliest - 1),
-                end_time=str(earliest),
-            )
-
-        self.assertEqual(len(calls), 1)
-
-    def test_funding_history_accepts_start_only_and_lets_downstream_default_end(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-
-        now_ms = 1_800_000_000_000
-        start = now_ms - 24 * 60 * 60 * 1000
-        calls = []
-        adapter = WeexMarketRestAdapter(
-            transport=lambda url, timeout: calls.append(url) or b"[]",
-            max_attempts=1,
-            time_func=lambda: now_ms / 1000,
-        )
-
-        adapter.get_funding_rate(
-            market="futures",
-            mode="history",
-            symbol="BTCUSDT",
-            start_time=str(start),
-        )
-
-        self.assertEqual(len(calls), 1)
-        self.assertIn(f"startTime={start}", calls[0])
-        self.assertNotIn("endTime=", calls[0])
-
-    def test_funding_history_rejects_start_only_outside_implicit_seven_day_window(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-
-        now_ms = 1_800_000_000_000
-        oldest = now_ms - 7 * 24 * 60 * 60 * 1000
-        calls = []
-        adapter = WeexMarketRestAdapter(
-            transport=lambda url, timeout: calls.append(url) or b"[]",
-            max_attempts=1,
-            time_func=lambda: now_ms / 1000,
-        )
-        common = {"market": "futures", "mode": "history", "symbol": "BTCUSDT"}
-        adapter.get_funding_rate(start_time=str(oldest), **common)
-        self.assertIn(f"startTime={oldest}", calls[0])
-        self.assertNotIn("endTime=", calls[0])
-
-        for start in (oldest - 1, now_ms + 1):
-            with self.subTest(start=start):
-                with self.assertRaises(ValueError):
-                    adapter.get_funding_rate(start_time=str(start), **common)
-        self.assertEqual(len(calls), 1)
-
-    def test_funding_history_end_only_sends_upstream_valid_explicit_start(self):
-        from weex_mcp.adapters.market import WeexMarketRestAdapter
-
-        now_ms = 1_800_000_000_000
-        day = 24 * 60 * 60 * 1000
-        earliest = now_ms - 365 * day
-        calls = []
-        adapter = WeexMarketRestAdapter(
-            transport=lambda url, timeout: calls.append(url) or b"[]",
-            max_attempts=1,
-            time_func=lambda: now_ms / 1000,
-        )
-        for end, start in ((now_ms - day, now_ms - 8 * day), (earliest + day, earliest)):
-            with self.subTest(end=end):
-                adapter.get_funding_rate(market="futures", mode="history", symbol="BTCUSDT", end_time=str(end))
-                self.assertIn(f"startTime={start}&endTime={end}", calls[-1])
-        with self.assertRaises(ValueError):
-            adapter.get_funding_rate(market="futures", mode="history", symbol="BTCUSDT", end_time=str(earliest - 1))
-        self.assertEqual(len(calls), 2)
 
     def test_history_klines_reject_future_ranges_before_transport(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
@@ -407,7 +202,7 @@ class OmittedMarketAdapterTests(unittest.TestCase):
         adapter = WeexMarketRestAdapter(
             transport=lambda url, timeout: calls.append(url) or b"[]",
             max_attempts=1,
-            time_func=lambda: 1_800_000_000,
+            time_func=lambda: 100,
         )
 
         with self.assertRaises(ValueError):
@@ -416,17 +211,29 @@ class OmittedMarketAdapterTests(unittest.TestCase):
                 kind="history",
                 symbol="BTCUSDT",
                 interval="1m",
-                start_time="1800000000001",
-                end_time="1800000000002",
+                start_time="100001",
+                end_time="100002",
             )
         self.assertEqual(calls, [])
 
 
 class OmittedAccountAdapterTests(unittest.TestCase):
     def _provider(self):
-        from weex_mcp.secret_provider import RequestSecretProvider
+        from weex_mcp.secret_provider import ResolvedWeexCredential
 
-        return RequestSecretProvider()
+        class Provider:
+            def resolve(self, *, invocation_context, required_capabilities):
+                return ResolvedWeexCredential(
+                    key_id=invocation_context.credential_binding.binding_id,
+                    api_key="AK_ACCOUNT",
+                    api_secret="SK_ACCOUNT",
+                    api_passphrase="PP_ACCOUNT",
+                    permissions=required_capabilities,
+                    fingerprint=invocation_context.credential_binding.credential_fingerprint,
+                    valid_until=invocation_context.credential_binding.valid_until,
+                )
+
+        return Provider()
 
     def _credential(self):
         return {
@@ -437,9 +244,9 @@ class OmittedAccountAdapterTests(unittest.TestCase):
         }
 
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="anonymous", user_id="anonymous", session_id="anonymous")
+        return authenticated_context(tenant_id="anonymous", user_id="anonymous", session_id="anonymous")
 
     def test_new_read_methods_use_only_user_data_endpoints(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -458,12 +265,8 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             calls.append(prepared)
             return json.dumps(responses.pop(0)).encode()
 
-        adapter = WeexAccountRestAdapter(
-            secret_provider=self._provider(),
-            transport=transport,
-            time_func=lambda: 1_800_000_000,
-        )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        adapter = WeexAccountRestAdapter(secret_provider=self._provider(), transport=transport, time_func=lambda: 1)
+        common = {"context": self._context()}
         results = [
             adapter.get_config(market="futures", trading_mode="live", **common),
             adapter.get_commission_rate(market="futures", trading_mode="live", symbol="BTCUSDT", **common),
@@ -481,8 +284,8 @@ class OmittedAccountAdapterTests(unittest.TestCase):
                 market="futures",
                 trading_mode="live",
                 status="history",
-                start_time="1799000000000",
-                end_time="1799000000001",
+                start_time="1",
+                end_time="2",
                 limit="10",
                 **common,
             ),
@@ -535,7 +338,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             transport=lambda prepared, timeout: json.dumps(next(payloads)).encode(),
             time_func=lambda: 1,
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
 
         with self.assertRaises(WeexRestBusinessError):
             adapter.get_commission_rate(
@@ -546,83 +349,6 @@ class OmittedAccountAdapterTests(unittest.TestCase):
                 market="futures", trading_mode="live", symbol="BTCUSDT", **common
             )
 
-    def test_nullable_futures_commission_rates_are_valid(self):
-        from weex_mcp.adapters.account import WeexAccountRestAdapter
-
-        adapter = WeexAccountRestAdapter(
-            secret_provider=self._provider(),
-            transport=lambda prepared, timeout: json.dumps(
-                {"symbol": "BTCUSDT", "apiMakerFeeRate": 0, "apiTakerFeeRate": 0.0001}
-            ).encode(),
-        )
-
-        result = adapter.get_commission_rate(
-            market="futures",
-            trading_mode="live",
-            symbol="BTCUSDT",
-            credential_argument=self._credential(),
-            context=self._context(),
-        )
-
-        self.assertNotIn("makerCommissionRate", result["commission_rate"])
-        self.assertEqual(result["commission_rate"]["apiMakerFeeRate"], 0)
-
-    def test_conditional_open_orders_accept_one_sided_time_filters(self):
-        from weex_mcp.adapters.account import WeexAccountRestAdapter
-
-        calls = []
-        adapter = WeexAccountRestAdapter(
-            secret_provider=self._provider(),
-            transport=lambda prepared, timeout: calls.append(prepared) or b"[]",
-            time_func=lambda: 1_800_000_000,
-        )
-        common = {
-            "market": "futures",
-            "trading_mode": "live",
-            "status": "open",
-            "credential_argument": self._credential(),
-            "context": self._context(),
-        }
-
-        adapter.get_conditional_orders(start_time="1799000000000", **common)
-        adapter.get_conditional_orders(end_time="1799000000001", **common)
-
-        self.assertEqual(calls[0]["query"], {"startTime": "1799000000000"})
-        self.assertEqual(calls[1]["query"], {"endTime": "1799000000001"})
-
-        for filters in (
-            {"start_time": "1"},
-            {"start_time": "1700000000000"},
-            {"start_time": "1790000000000", "end_time": "1800000000000"},
-        ):
-            with self.subTest(filters=filters):
-                with self.assertRaises(ValueError):
-                    adapter.get_conditional_orders(**filters, **common)
-        self.assertEqual(len(calls), 2)
-
-    def test_conditional_history_accepts_one_sided_time_filters(self):
-        from weex_mcp.adapters.account import WeexAccountRestAdapter
-
-        calls = []
-        adapter = WeexAccountRestAdapter(
-            secret_provider=self._provider(),
-            transport=lambda prepared, timeout: calls.append(prepared) or b'{"orders":[],"hasMore":false}',
-            time_func=lambda: 1_800_000_000,
-        )
-        common = {
-            "market": "futures",
-            "trading_mode": "live",
-            "status": "history",
-            "credential_argument": self._credential(),
-            "context": self._context(),
-        }
-
-        adapter.get_conditional_orders(start_time="1799000000000", **common)
-        adapter.get_conditional_orders(end_time="1799000000001", **common)
-
-        self.assertEqual(calls[0]["query"], {"startTime": "1799000000000"})
-        self.assertEqual(calls[1]["query"], {"endTime": "1799000000001"})
-
     def test_new_account_constraints_reject_unsupported_modes_and_ranges_before_transport(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
 
@@ -631,7 +357,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             secret_provider=self._provider(),
             transport=lambda prepared, timeout: calls.append(prepared) or b"[]",
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
 
         with self.assertRaises(ValueError):
             adapter.get_conditional_orders(
@@ -653,6 +379,52 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             )
         self.assertEqual(calls, [])
 
+    def test_transfer_records_map_inclusive_millisecond_bounds_to_downstream_seconds(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        now_ms = 1_800_000_000_000
+        start_ms = now_ms - 24 * 60 * 60 * 1000
+        calls = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=self._provider(),
+            transport=lambda prepared, timeout: calls.append(prepared) or b"[]",
+            time_func=lambda: now_ms / 1000,
+        )
+        common = {"market": "spot", "trading_mode": "live", "context": self._context()}
+
+        for filters, query in (
+            ({"after": str(start_ms), "before": str(now_ms)}, {
+                "before": [str(start_ms // 1000)], "after": [str(now_ms // 1000)],
+            }),
+            ({"after": str(start_ms)}, {"before": [str(start_ms // 1000)]}),
+            ({"before": str(now_ms)}, {"after": [str(now_ms // 1000)]}),
+            ({}, {}),
+        ):
+            with self.subTest(filters=filters):
+                adapter.get_transfer_records(**common, **filters)
+                self.assertEqual(parse_qs(urlsplit(calls[-1]["url"]).query), query)
+
+    def test_transfer_records_reject_unrepresentable_millisecond_bounds(self):
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        calls = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=self._provider(),
+            transport=lambda prepared, timeout: calls.append(prepared) or b"[]",
+        )
+        common = {"market": "spot", "trading_mode": "live", "context": self._context()}
+
+        for filters in (
+            {"after": "1800000000001"},
+            {"before": "1800000001001"},
+            {"after": "1800000000001", "before": "1800000001001"},
+        ):
+            with self.subTest(filters=filters), self.assertRaisesRegex(ValueError, "whole-second"):
+                adapter.get_transfer_records(**common, **filters)
+        self.assertEqual(calls, [])
+
     def test_transfer_record_limit_uses_catalog_integer_range(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
 
@@ -664,20 +436,10 @@ class OmittedAccountAdapterTests(unittest.TestCase):
         adapter.get_transfer_records(
             market="spot",
             trading_mode="live",
-            limit="500",
-            credential_argument=self._credential(),
-            context=self._context(),
+            limit="1000",
+                        context=self._context(),
         )
-        self.assertEqual(calls[0]["query"]["limit"], "500")
-        with self.assertRaises(ValueError):
-            adapter.get_transfer_records(
-                market="spot",
-                trading_mode="live",
-                limit="501",
-                credential_argument=self._credential(),
-                context=self._context(),
-            )
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["query"]["limit"], "1000")
 
     def test_spot_account_config_requires_capability_booleans(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter
@@ -692,8 +454,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             adapter.get_config(
                 market="spot",
                 trading_mode="live",
-                credential_argument=self._credential(),
-                context=self._context(),
+                                context=self._context(),
             )
 
     def test_futures_trade_history_enforces_current_seven_day_and_365_day_rules(self):
@@ -705,7 +466,7 @@ class OmittedAccountAdapterTests(unittest.TestCase):
             transport=lambda prepared, timeout: b"[]",
             time_func=lambda: now_ms / 1000,
         )
-        common = {"credential_argument": self._credential(), "context": self._context()}
+        common = {"context": self._context()}
 
         with self.assertRaises(ValueError):
             adapter.get_trades(

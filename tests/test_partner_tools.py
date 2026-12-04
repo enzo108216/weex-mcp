@@ -56,15 +56,12 @@ class RecordingPartnerAdapter:
 
 
 class PartnerToolTests(unittest.TestCase):
-    def _credential(self):
-        return {"type": "credential_ref", "key_id": "partner-key", "ref": "partner-ref"}
-
     def _context(self):
-        from weex_mcp.tenant_context import TenantContext
+        from tests.context_helpers import authenticated_context
 
-        return TenantContext(tenant_id="tenant", user_id="user", session_id="session")
+        return authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
 
-    def test_seven_partner_tools_dispatch_with_standard_envelope_and_audit(self):
+    def test_seven_partner_tools_dispatch_with_standard_envelope_and_private_audit(self):
         from weex_mcp.audit import MemoryAuditSink
         from weex_mcp.service import build_default_service
         from weex_mcp.tool_registry import build_default_registry
@@ -73,46 +70,36 @@ class PartnerToolTests(unittest.TestCase):
         sink = MemoryAuditSink()
         registry = build_default_registry(
             enabled_modules={"partner"},
-            credential_modes={"credential_ref"},
         )
         service = build_default_service(
             registry=registry,
             partner_adapter=adapter,
             audit_sink=sink,
         )
-        credential = self._credential()
         calls = {
-            "partner_get_affiliate_uids": {"credential": credential},
-            "partner_get_channel_user_trade_and_asset": {"credential": credential},
+            "partner_get_affiliate_uids": {},
+            "partner_get_channel_user_trade_and_asset": {},
             "partner_get_affiliate_commission": {
-                "credential": credential,
                 "coin": "USDT",
                 "product_type": "SPOT",
             },
             "partner_query_sub_channel_transactions": {
-                "credential": credential,
                 "product_type": "FUTURES",
                 "start_time": "2026-01-01",
-                "end_time": "2026-01-31",
+                "end_time": "2026-01-02",
             },
             "partner_verify_referrals": {
-                "credential": credential,
                 "user_ids": ["1", "2"],
-                "expected_environment": "partner_test",
             },
             "partner_get_referral_assets": {
-                "credential": credential,
                 "user_id": "1",
                 "start_time": "2026-01-01",
                 "end_time": "2026-01-31",
-                "expected_environment": "partner_test",
             },
             "partner_get_referral_deal_data": {
-                "credential": credential,
                 "start_time": "2026-02-01",
                 "end_time": "2026-02-28",
                 "user_ids": ["1", "2"],
-                "expected_environment": "partner_test",
             },
         }
         for index, (name, arguments) in enumerate(calls.items()):
@@ -129,20 +116,20 @@ class PartnerToolTests(unittest.TestCase):
                 payload = response["result"]["structuredContent"]
                 self.assertTrue(payload["ok"])
                 self.assertEqual(payload["data"]["environment"], "partner_test")
-                self.assertEqual(payload["audit"]["tenant_id"], "tenant")
+                self.assertNotIn("audit", payload)
                 self.assertFalse(response["result"]["isError"])
 
         self.assertEqual(len(adapter.calls), 7)
         self.assertTrue(
-            all(
-                kwargs.get("expected_environment") == "partner_test"
-                for name, kwargs in adapter.calls[-3:]
-            )
+            all("expected_environment" not in kwargs for _name, kwargs in adapter.calls)
         )
         self.assertEqual(len(sink.events), 7)
         self.assertTrue(all(event["module"] == "partner" for event in sink.events))
         self.assertTrue(all(event["permission"] == "USER_DATA" for event in sink.events))
-        self.assertTrue(all(event["credential_type"] == "credential_ref" for event in sink.events))
+        self.assertTrue(all(event["tenant_id"] == "tenant" for event in sink.events))
+        self.assertTrue(
+            all(event["credential_binding_id"] == "credref_a" for event in sink.events)
+        )
         serialized = json.dumps(sink.events, sort_keys=True)
         self.assertNotIn("partner-ref", serialized)
 
@@ -162,7 +149,7 @@ class PartnerToolTests(unittest.TestCase):
 
         service = build_default_service(
             registry=build_default_registry(
-                enabled_modules={"partner"}, credential_modes={"credential_ref"}
+                enabled_modules={"partner"}
             ),
             partner_adapter=ErrorAdapter(),
         )
@@ -173,7 +160,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -202,7 +189,7 @@ class PartnerToolTests(unittest.TestCase):
 
         service = build_default_service(
             registry=build_default_registry(
-                enabled_modules={"partner"}, credential_modes={"credential_ref"}
+                enabled_modules={"partner"}
             ),
             partner_adapter=UnsafeErrorAdapter(),
         )
@@ -213,7 +200,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -244,7 +231,7 @@ class PartnerToolTests(unittest.TestCase):
 
         unhashable_service = build_default_service(
             registry=build_default_registry(
-                enabled_modules={"partner"}, credential_modes={"credential_ref"}
+                enabled_modules={"partner"}
             ),
             partner_adapter=UnhashableErrorAdapter(),
         )
@@ -255,7 +242,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -285,7 +272,7 @@ class PartnerToolTests(unittest.TestCase):
             with self.subTest(index=index):
                 service = build_default_service(
                     registry=build_default_registry(
-                        enabled_modules={"partner"}, credential_modes={"credential_ref"}
+                        enabled_modules={"partner"}
                     ),
                     partner_adapter=adapter,
                 )
@@ -296,7 +283,7 @@ class PartnerToolTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "partner_verify_referrals",
-                            "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                            "arguments": {"user_ids": ["1"]},
                         },
                     },
                     context=self._context(),
@@ -335,7 +322,7 @@ class PartnerToolTests(unittest.TestCase):
 
                 service = build_default_service(
                     registry=build_default_registry(
-                        enabled_modules={"partner"}, credential_modes={"credential_ref"}
+                        enabled_modules={"partner"}
                     ),
                     partner_adapter=WeexPartnerRestAdapter(
                         secret_provider=UnknownCodeProvider(unsafe_code)
@@ -348,7 +335,7 @@ class PartnerToolTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "partner_verify_referrals",
-                            "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                            "arguments": {"user_ids": ["1"]},
                         },
                     },
                     context=self._context(),
@@ -385,7 +372,7 @@ class PartnerToolTests(unittest.TestCase):
 
         service = build_default_service(
             registry=build_default_registry(
-                enabled_modules={"partner"}, credential_modes={"credential_ref"}
+                enabled_modules={"partner"}
             ),
             partner_adapter=DynamicErrorAdapter(),
         )
@@ -396,7 +383,7 @@ class PartnerToolTests(unittest.TestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "partner_verify_referrals",
-                    "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                    "arguments": {"user_ids": ["1"]},
                 },
             },
             context=self._context(),
@@ -415,16 +402,13 @@ class PartnerToolTests(unittest.TestCase):
         ):
             self.assertNotIn(secret, serialized)
 
-    def test_default_and_broker_registries_hide_partner_and_direct_call_never_reaches_adapter(self):
+    def test_non_partner_registries_hide_partner_and_direct_call_never_reaches_adapter(self):
         from weex_mcp.service import build_default_service
         from weex_mcp.tool_registry import build_default_registry
 
         for registry in (
             build_default_registry(),
-            build_default_registry(
-                enabled_modules={"broker", "market", "account", "trade"},
-                credential_modes={"plaintext"},
-            ),
+            build_default_registry(enabled_modules={"market"}),
         ):
             with self.subTest(tool_count=len(registry.list_tools())):
                 adapter = RecordingPartnerAdapter()
@@ -441,7 +425,7 @@ class PartnerToolTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "partner_verify_referrals",
-                            "arguments": {"credential": self._credential(), "user_ids": ["1"]},
+                            "arguments": {"user_ids": ["1"]},
                         },
                     },
                     context=self._context(),
@@ -469,7 +453,6 @@ class PartnerToolTests(unittest.TestCase):
                 settings=Settings(spot_base_url="https://partner-fixture.weex.tech"),
                 registry=build_default_registry(
                     enabled_modules={"partner"},
-                    credential_modes={"credential_ref"},
                 ),
                 secret_provider=provider,
             )

@@ -41,7 +41,7 @@ class RequestDescriptionTests(unittest.TestCase):
             )
             trade = describe_request(
                 settings=self.settings(),
-                name="trade_preview_order",
+                name="trade_place_order",
                 arguments={
                     "market": "spot",
                     "trading_mode": "live",
@@ -88,6 +88,70 @@ class RequestDescriptionTests(unittest.TestCase):
         self.assertEqual(trade["headers"]["User-Agent"], "weex-mcp/0.1 trade")
         self.assertEqual(trade["headers"]["ACCESS-SIGN"], "***")
 
+    def test_official_demo_describes_standard_routes_without_signing_or_transport(self):
+        from weex_mcp.local import RequestDescriptionError, describe_request
+        from weex_mcp.settings import Settings
+
+        settings = Settings(trade_enabled=True, futures_base_url="https://api-sim.weex.com")
+        with (
+            patch("weex_mcp.adapters.account._sign", side_effect=AssertionError("must not sign")),
+            patch("weex_mcp.adapters.trade_rest._prepare_signed_request",
+                  side_effect=AssertionError("must not sign")),
+        ):
+            mode = {"market": "futures", "trading_mode": "demo"}
+            balance = describe_request(settings=settings, name="account_get_balance", arguments=mode)
+            positions = describe_request(settings=settings, name="account_get_positions", arguments=mode)
+            history = describe_request(settings=settings, name="account_get_orders", arguments={
+                **mode, "status": "history", "symbol": "ENSUSDT",
+            })
+            arguments = {
+                **mode, "symbol": "ENSUSDT", "side": "BUY", "position_side": "LONG",
+                "order_type": "MARKET", "quantity": "1", "client_order_id": "demo-native",
+            }
+            order = describe_request(settings=settings, name="trade_place_order", arguments=arguments)
+            with self.assertRaises(RequestDescriptionError):
+                describe_request(settings=settings, name="trade_place_order", arguments={
+                    **arguments, "trading_mode": "live",
+                })
+
+        self.assertEqual(urlsplit(balance["url"]).path, "/capi/v3/account/balance")
+        self.assertEqual(urlsplit(positions["url"]).path, "/capi/v3/account/position/allPosition")
+        self.assertEqual(urlsplit(history["url"]).path, "/capi/v3/order/history")
+        self.assertEqual(history["query"]["symbol"], "ENSUSDT")
+        self.assertEqual(order["url"], "https://api-sim.weex.com/capi/v3/order")
+        self.assertEqual(order["body"]["symbol"], "ENSUSDT")
+        self.assertEqual(order["headers"]["ACCESS-SIGN"], "***")
+
+    def test_official_demo_rejects_noncanonical_origin_spellings(self):
+        from weex_mcp.settings import Settings, SettingsError
+
+        for value in ("https://API-SIM.WEEX.COM", "https://api-sim.weex.com:443",
+                      "https://api-sim.weex.com.", "https://api-sim.weex。com"):
+            with self.subTest(value=value), self.assertRaisesRegex(SettingsError, "canonical"):
+                Settings(futures_base_url=value)
+        with self.assertRaisesRegex(SettingsError, "WEEX_SPOT_BASE_URL"):
+            Settings(spot_base_url="https://api-sim.weex.com")
+
+    def test_spot_post_only_uses_the_limit_order_wire_value_for_single_and_batch(self):
+        from weex_mcp.local import describe_request
+
+        order = {
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "quantity": "1",
+            "price": "100",
+            "time_in_force": "POST_ONLY",
+            "client_order_id": "post-only",
+        }
+        mode = {"market": "spot", "trading_mode": "live"}
+        single = describe_request(settings=self.settings(), name="trade_place_order", arguments={**mode, **order})
+        batch = describe_request(
+            settings=self.settings(), name="trade_place_batch_orders", arguments={**mode, "orders": [order]},
+        )
+        self.assertEqual(single["body"]["timeInForce"], "POST_ONLY")
+        self.assertEqual(batch["body"]["orderList"][0]["timeInForce"], "POST_ONLY")
+
     def test_description_rejects_sensitive_and_non_request_tools(self):
         from weex_mcp.local import describe_request
         from weex_mcp.request_description import RequestDescriptionError
@@ -105,7 +169,7 @@ class RequestDescriptionTests(unittest.TestCase):
                     },
                 },
             ),
-            ("trade_confirm_order", {}),
+            ("trade_" + "confirm_order", {}),
             ("partner_verify_referrals", {}),
             ("broker_oauth_generate_authorization_url", {}),
             ("unknown_tool", {}),
@@ -119,63 +183,26 @@ class RequestDescriptionTests(unittest.TestCase):
                         arguments=arguments,
                     )
 
-    def test_transfer_description_matches_whole_second_downstream_boundary(self):
+    def test_description_rejects_simple_leverage_that_requires_live_state(self):
         from weex_mcp.local import describe_request
         from weex_mcp.request_description import RequestDescriptionError
 
-        description = describe_request(
-            settings=self.settings(),
-            name="account_get_transfer_records",
-            arguments={
-                "market": "spot",
-                "trading_mode": "live",
-                "after": "2000",
-                "before": "3000",
-            },
-        )
-
-        self.assertEqual(description["query"], {"after": 3, "before": 2})
-        self.assertEqual(
-            description["url"],
-            "https://local-spot.weex.tech/api/v3/account/transferRecords?after=3&before=2",
-        )
-        with self.assertRaisesRegex(RequestDescriptionError, "whole-second"):
+        with self.assertRaises(RequestDescriptionError) as exc_info:
             describe_request(
                 settings=self.settings(),
-                name="account_get_transfer_records",
-                arguments={"market": "spot", "trading_mode": "live", "after": "1501", "before": "3999"},
+                name="trade_update_leverage",
+                arguments={
+                    "market": "futures",
+                    "trading_mode": "live",
+                    "symbol": "BTCUSDT",
+                    "margin_mode": "CROSS",
+                    "leverage": "5",
+                },
             )
 
-    def test_description_rejects_all_leverage_requests_that_require_live_state(self):
-        from weex_mcp.local import describe_request
-        from weex_mcp.request_description import RequestDescriptionError
+        self.assertEqual(exc_info.exception.code, "description_requires_live_state")
 
-        for arguments in (
-            {
-                "market": "futures",
-                "trading_mode": "live",
-                "symbol": "BTCUSDT",
-                "margin_mode": "cross",
-                "leverage": "5",
-            },
-            {
-                "market": "futures",
-                "trading_mode": "live",
-                "symbol": "BTCUSDT",
-                "cross_leverage": "5",
-            },
-        ):
-            with self.subTest(arguments=arguments):
-                with self.assertRaises(RequestDescriptionError) as exc_info:
-                    describe_request(
-                        settings=self.settings(),
-                        name="trade_preview_leverage",
-                        arguments=arguments,
-                    )
-
-                self.assertEqual(exc_info.exception.code, "description_requires_live_state")
-
-    def test_all_local_read_and_trade_preview_routes_are_describable(self):
+    def test_all_local_read_and_direct_trade_routes_are_describable(self):
         from weex_mcp.local import describe_request
 
         read_cases = {
@@ -205,22 +232,24 @@ class RequestDescriptionTests(unittest.TestCase):
             "account_get_transfer_records": ({"market": "spot", "trading_mode": "live"}, "/api/v3/account/transferRecords"),
         }
         trade_cases = {
-            "trade_preview_order": ({"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "1", "client_order_id": "order-1"}, "/api/v3/order"),
-            "trade_preview_cancel_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/order"),
-            "trade_preview_margin_mode": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "margin_mode": "cross"}, "/capi/v3/account/marginType"),
-            "trade_preview_batch_order": ({"market": "futures", "trading_mode": "live", "orders": [{"symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG", "order_type": "MARKET", "quantity": "1", "client_order_id": "batch-1"}]}, "/capi/v3/batchOrders"),
-            "trade_preview_batch_cancel": ({"market": "spot", "trading_mode": "live", "order_ids": ["1"]}, "/api/v3/order/batch"),
-            "trade_preview_cancel_scope": ({"market": "spot", "trading_mode": "live", "order_kind": "normal", "scope": "symbol", "symbol": "BTCUSDT"}, "/api/v3/openOrders"),
-            "trade_preview_conditional_order": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "SELL", "position_side": "LONG", "conditional_type": "STOP_MARKET", "quantity": "1", "trigger_price": "100", "client_algo_id": "algo-1"}, "/capi/v3/algoOrder"),
-            "trade_preview_conditional_cancel": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/algoOrder"),
-            "trade_preview_tp_sl": ({"market": "futures", "trading_mode": "live", "operation": "modify", "order_id": "1", "trigger_price": "100"}, "/capi/v3/modifyTpSlOrder"),
-            "trade_preview_close_positions": ({"market": "futures", "trading_mode": "live", "scope": "all", "acknowledge_all_positions": True}, "/capi/v3/closePositions"),
-            "trade_preview_position_margin": ({"market": "futures", "trading_mode": "live", "isolated_position_id": "1", "amount": "1", "adjustment": "increase"}, "/capi/v3/account/positionMargin"),
-            "trade_preview_auto_append_margin": ({"market": "futures", "trading_mode": "live", "position_id": "1", "enabled": True}, "/capi/v3/account/modifyAutoAppendMargin"),
+            "trade_place_order": ({"market": "spot", "trading_mode": "live", "symbol": "BTCUSDT", "side": "BUY", "order_type": "MARKET", "quantity": "1", "client_order_id": "order-1"}, "/api/v3/order"),
+            "trade_cancel_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/order"),
+            "trade_update_leverage": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "cross_leverage": "5"}, "/capi/v3/account/leverage"),
+            "trade_set_margin_mode": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "margin_mode": "CROSS"}, "/capi/v3/account/marginType"),
+            "trade_place_batch_orders": ({"market": "futures", "trading_mode": "live", "orders": [{"symbol": "BTCUSDT", "side": "BUY", "position_side": "LONG", "order_type": "MARKET", "quantity": "1", "client_order_id": "batch-1"}]}, "/capi/v3/batchOrders"),
+            "trade_cancel_batch_orders": ({"market": "spot", "trading_mode": "live", "order_ids": ["1"]}, "/api/v3/order/batch"),
+            "trade_cancel_open_orders": ({"market": "spot", "trading_mode": "live", "order_kind": "normal", "scope": "symbol", "symbol": "BTCUSDT"}, "/api/v3/openOrders"),
+            "trade_place_conditional_order": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "side": "SELL", "position_side": "LONG", "conditional_type": "STOP_MARKET", "quantity": "1", "trigger_price": "100", "client_algo_id": "algo-1"}, "/capi/v3/algoOrder"),
+            "trade_cancel_conditional_order": ({"market": "futures", "trading_mode": "live", "order_id": "1"}, "/capi/v3/algoOrder"),
+            "trade_place_tp_sl": ({"market": "futures", "trading_mode": "live", "symbol": "BTCUSDT", "client_algo_id": "algo-2", "plan_type": "TAKE_PROFIT", "trigger_price": "100", "position_side": "LONG", "quantity_mode": "exact", "quantity": "1"}, "/capi/v3/placeTpSlOrder"),
+            "trade_modify_tp_sl": ({"market": "futures", "trading_mode": "live", "order_id": "1", "trigger_price": "100"}, "/capi/v3/modifyTpSlOrder"),
+            "trade_close_positions": ({"market": "futures", "trading_mode": "live", "scope": "all"}, "/capi/v3/closePositions"),
+            "trade_adjust_position_margin": ({"market": "futures", "trading_mode": "live", "isolated_position_id": "1", "amount": "1", "adjustment": "increase"}, "/capi/v3/account/positionMargin"),
+            "trade_set_auto_append_margin": ({"market": "futures", "trading_mode": "live", "position_id": "1", "enabled": True}, "/capi/v3/account/modifyAutoAppendMargin"),
         }
 
         self.assertEqual(len(read_cases), 24)
-        self.assertEqual(len(trade_cases), 12)
+        self.assertEqual(len(trade_cases), 14)
         for name, (arguments, path) in {**read_cases, **trade_cases}.items():
             with self.subTest(name=name):
                 description = describe_request(

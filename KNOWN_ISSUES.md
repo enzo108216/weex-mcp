@@ -27,7 +27,7 @@ limit price, missing reduce-only behavior, and visible liquidity as the primary
 causes supported by current evidence.
 
 This issue blocks a clean staging write-path acceptance run. It does not affect
-the local 47-tool contract, package build, protocol compatibility, or container
+the local 45-tool contract, package build, protocol compatibility, or container
 runtime verification. Staging trade execution must not be reported as passed.
 
 On 2026-08-12, the typed `close_positions` path succeeded against a separate,
@@ -35,11 +35,11 @@ clean STG account after opening one minimum `0.0001 BTC` position. That result
 confirms the MCP path and response validator, but it does not repair or clear
 the affected historical position described here.
 
-The current MCP now exposes the typed `trade_preview_close_positions` and
-`trade_confirm_close_positions` pair. That capability does not resolve this
-external defect: the earlier direct call to the official endpoint produced the
-same canceled, zero-fill result. The typed tool must not be used for a fourth
-write attempt against the affected position.
+The current MCP source exposes the typed Direct tool
+`trade_close_positions`. That capability does not resolve this external
+defect: the earlier direct call to the official endpoint produced the same
+canceled, zero-fill result. The tool must not be used for a fourth write
+attempt against the affected position.
 
 ### Temporary handling
 
@@ -78,7 +78,7 @@ ID shape succeeded through `POST /capi/v3/order`. No batch order was created,
 and read-back showed zero open orders and zero positions.
 
 The local endpoint mapping, five-item maximum, per-item schema, response
-validation, and stateless preview/confirm flow remain covered by automated
+validation, and current Direct batch/grant path remain covered by automated
 tests. A third write attempt was not made. Retest after the STG owner documents
 `-3236`, confirms the account/endpoint entitlement, or supplies a known-good
 batch example that remains within the approved aggregate risk boundary.

@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any, Protocol
 
+from ..invocation_context import AuthenticatedInvocationContext
+
 
 class TradeAdapterError(ValueError):
     def __init__(self, code: str, message: str):
@@ -15,7 +17,6 @@ _OUTCOME_CLASSES = frozenset({"not_sent", "definitive_rejection", "accepted", "u
 _ITEM_OUTCOME_CLASSES = frozenset({"not_sent", "definitive_rejection", "accepted", "unknown"})
 _MACHINE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _IDENTITY_PATTERN = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
-_ORDER_ID_PATTERN = re.compile(r"^[0-9]+$")
 _SAFE_DETAIL_FIELDS = frozenset(
     {
         "upstream_code",
@@ -63,7 +64,7 @@ def mutation_outcome(
         safe_items = _safe_outcome_items(items, action=action)
         if safe_items is None:
             return {"class": "unknown", "write_attempted": True, "action": action}
-        aggregate = _aggregate_item_class(safe_items)
+        aggregate = _aggregate_item_class(safe_items, action=action)
         if aggregate is None or aggregate != outcome_class:
             return {"class": "unknown", "write_attempted": True, "action": action}
         outcome["items"] = safe_items
@@ -107,6 +108,20 @@ class TradeMutationError(RuntimeError):
             reconcile_identity=self.details.get("reconcile_identity"),
             items=self.details.get("items"),
         )
+
+
+class _ProvenPrewriteRejection(TradeMutationError):
+    """Internal marker for a verified upstream denial before order handling."""
+
+    def __init__(self, *, upstream_code: str, details: dict[str, Any]) -> None:
+        super().__init__(
+            code="upstream_error",
+            message="WEEX explicitly rejected the mutation.",
+            outcome_class="definitive_rejection",
+            write_attempted=True,
+            details=details,
+        )
+        self.upstream_code = upstream_code
 
 
 def _safe_mutation_details(details: dict[str, Any] | None) -> dict[str, Any]:
@@ -189,9 +204,12 @@ def _outcome_attempt_is_valid(outcome_class: str, write_attempted: bool) -> bool
     )
 
 
-def _aggregate_item_class(items: list[dict[str, Any]]) -> str | None:
+def _aggregate_item_class(items: list[dict[str, Any]], *, action: str) -> str | None:
     classes = {str(item["class"]) for item in items}
     if "unknown" in classes:
+        verified = {"accepted", "definitive_rejection"}
+        if action == "batch_order" and classes & verified and classes <= verified | {"unknown"}:
+            return "partial"
         return "unknown"
     if classes == {"accepted"}:
         return "accepted"
@@ -216,18 +234,13 @@ def safe_outcome_identity(value: Any) -> str | None:
     return normalized if _IDENTITY_PATTERN.fullmatch(normalized) else None
 
 
-def _normalize_order_id(value: Any) -> str:
-    normalized = str(value or "").strip()
-    if not _ORDER_ID_PATTERN.fullmatch(normalized):
-        raise ValueError("order_id must be a numeric WEEX order ID.")
-    order_id = int(normalized)
-    if not 0 < order_id <= 9223372036854775807:
-        raise ValueError("order_id is outside the WEEX positive Long range.")
-    return str(order_id)
-
-
 class TradeGuardAdapter(Protocol):
-    def resolve_credential(self, *, credential_argument: dict[str, Any], context: Any) -> Any:
+    def resolve_credential(
+        self,
+        *,
+        context: AuthenticatedInvocationContext,
+        required_capabilities: frozenset[str],
+    ) -> Any:
         ...
 
     def preview_order(
@@ -235,8 +248,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -245,8 +257,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -255,8 +266,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -265,8 +275,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -275,8 +284,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -285,8 +293,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -295,8 +302,7 @@ class TradeGuardAdapter(Protocol):
         *,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -305,8 +311,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -316,8 +321,7 @@ class TradeGuardAdapter(Protocol):
         action: str,
         arguments: dict[str, Any],
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -326,8 +330,7 @@ class TradeGuardAdapter(Protocol):
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         ...
 
@@ -346,8 +349,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("live_trade_adapter_not_configured")
 
@@ -359,8 +361,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("cancel_order_adapter_not_configured")
 
@@ -372,8 +373,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("leverage_adapter_not_configured")
 
@@ -385,8 +385,7 @@ class FailClosedTradeAdapter:
         *,
         execution: Any,
         credential: Any,
-        credential_argument: dict[str, Any],
-        context: Any,
+        context: AuthenticatedInvocationContext,
     ) -> dict[str, Any]:
         raise RuntimeError("margin_mode_adapter_not_configured")
 
