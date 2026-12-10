@@ -718,8 +718,8 @@ class WeexAccountRestAdapter:
         for source, target in (("coin_id", "coinId"), ("from_type", "fromType"), ("limit", "limit")):
             _put_if_present(query, target, filters.get(source))
         # The transfer endpoint names its lower bound before and takes seconds.
-        _put_if_present(query, "after", before // 1000 if before is not None else None)
-        _put_if_present(query, "before", after // 1000 if after is not None else None)
+        _put_if_present(query, "after", str(before // 1000) if before is not None else None)
+        _put_if_present(query, "before", str(after // 1000) if after is not None else None)
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,

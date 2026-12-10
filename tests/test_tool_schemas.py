@@ -112,7 +112,11 @@ class ToolSchemaTests(unittest.TestCase):
         self.assertEqual(bills["after"]["description"], "Inclusive start of Spot account-bill creation time in Unix milliseconds.")
         self.assertEqual(
             transfer["after"]["description"],
-            "Inclusive lower bound in Unix milliseconds.",
+            "Inclusive lower bound in Unix milliseconds. Use whole-second boundaries (multiples of 1000).",
+        )
+        self.assertEqual(
+            transfer["before"]["description"],
+            "Inclusive upper bound in Unix milliseconds. Use whole-second boundaries (multiples of 1000).",
         )
 
     def test_kline_schema_excludes_unsupported_time_range_and_declares_market_variants(self):

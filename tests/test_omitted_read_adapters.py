@@ -396,15 +396,16 @@ class OmittedAccountAdapterTests(unittest.TestCase):
 
         for filters, query in (
             ({"after": str(start_ms), "before": str(now_ms)}, {
-                "before": [str(start_ms // 1000)], "after": [str(now_ms // 1000)],
+                "before": str(start_ms // 1000), "after": str(now_ms // 1000),
             }),
-            ({"after": str(start_ms)}, {"before": [str(start_ms // 1000)]}),
-            ({"before": str(now_ms)}, {"after": [str(now_ms // 1000)]}),
+            ({"after": str(start_ms)}, {"before": str(start_ms // 1000)}),
+            ({"before": str(now_ms)}, {"after": str(now_ms // 1000)}),
             ({}, {}),
         ):
             with self.subTest(filters=filters):
                 adapter.get_transfer_records(**common, **filters)
-                self.assertEqual(parse_qs(urlsplit(calls[-1]["url"]).query), query)
+                self.assertEqual(calls[-1]["query"], query)
+                self.assertEqual(parse_qs(urlsplit(calls[-1]["url"]).query), {key: [value] for key, value in query.items()})
 
     def test_transfer_records_reject_unrepresentable_millisecond_bounds(self):
         from weex_mcp.adapters.account import WeexAccountRestAdapter

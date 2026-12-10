@@ -88,6 +88,54 @@ class RequestDescriptionTests(unittest.TestCase):
         self.assertEqual(trade["headers"]["User-Agent"], "weex-mcp/0.1 trade")
         self.assertEqual(trade["headers"]["ACCESS-SIGN"], "***")
 
+    def test_spot_transfer_description_preserves_string_query_values_in_seconds(self):
+        from weex_mcp.local import describe_request
+
+        with patch("weex_mcp.adapters.account._sign", side_effect=AssertionError("must not sign")):
+            result = describe_request(
+                settings=self.settings(),
+                name="account_get_transfer_records",
+                arguments={
+                    "market": "spot", "trading_mode": "live", "limit": "1000",
+                    "after": "1799913600000", "before": "1800000000000",
+                },
+            )
+
+        self.assertEqual(result["query"], {"limit": "1000", "after": "1800000000", "before": "1799913600"})
+        self.assertEqual(
+            result["url"],
+            "https://local-spot.weex.tech/api/v3/account/transferRecords?limit=1000&after=1800000000&before=1799913600",
+        )
+        self.assertEqual(result["headers"]["ACCESS-SIGN"], "***")
+
+    def test_spot_transfer_description_rejects_non_whole_second_bounds(self):
+        from weex_mcp.local import RequestDescriptionError, describe_request
+
+        for field in ("after", "before"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(RequestDescriptionError, "whole-second") as rejected:
+                    describe_request(
+                        settings=self.settings(),
+                        name="account_get_transfer_records",
+                        arguments={"market": "spot", "trading_mode": "live", field: "1800000000001"},
+                    )
+                self.assertEqual(rejected.exception.code, "invalid_arguments")
+
+    def test_only_spot_transfer_schema_documents_whole_second_bounds(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        schemas = {
+            tool["name"]: tool["inputSchema"]["properties"]
+            for tool in build_default_registry(enabled_modules={"account"}).list_tools()
+        }
+        transfer = schemas["account_get_transfer_records"]
+        bills = schemas["account_get_bills"]
+        for field, role in (("after", "lower"), ("before", "upper")):
+            with self.subTest(field=field):
+                self.assertIn(f"Inclusive {role} bound in Unix milliseconds", transfer[field]["description"])
+                self.assertIn("multiples of 1000", transfer[field]["description"])
+                self.assertNotIn("multiples of 1000", bills[field]["description"])
+
     def test_official_demo_describes_standard_routes_without_signing_or_transport(self):
         from weex_mcp.local import RequestDescriptionError, describe_request
         from weex_mcp.settings import Settings

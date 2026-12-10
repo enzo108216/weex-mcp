@@ -1176,11 +1176,11 @@ def build_default_registry(
             "from_type": {"type": "string", "minLength": 1},
             "after": {
                 **_integer_string(minimum=0, maximum=_LONG_MAX),
-                "description": "Inclusive lower bound in Unix milliseconds.",
+                "description": "Inclusive lower bound in Unix milliseconds. Use whole-second boundaries (multiples of 1000).",
             },
             "before": {
                 **_integer_string(minimum=0, maximum=_LONG_MAX),
-                "description": "Inclusive upper bound in Unix milliseconds.",
+                "description": "Inclusive upper bound in Unix milliseconds. Use whole-second boundaries (multiples of 1000).",
             },
             "limit": _integer_string(minimum=1, maximum=_INTEGER_MAX),
         },
