@@ -112,3 +112,59 @@ class BrokerRuntimeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Broker OAuth"):
             build_default_service(runtime_profile="broker_server")
+
+    def test_broker_catalog_always_lists_partner_and_configures_account_and_trade(self) -> None:
+        from weex_mcp.broker import build_broker_service
+        from weex_mcp.settings import Settings
+
+        for provider, enabled, count in ((None, True, 22), (Mock(), False, 33), (Mock(), True, 47)):
+            with self.subTest(credentials_configured=provider is not None, trade_enabled=enabled):
+                service = build_broker_service(settings=Settings(trade_enabled=enabled), secret_provider=provider)
+                listed = rpc(service, "tools/list")["result"]["tools"]
+                names = {tool["name"] for tool in listed}
+                self.assertEqual(len(names), count)
+                self.assertEqual(sum(name.startswith("partner_") for name in names), 7)
+                self.assertTrue({START, EXCHANGE}.issubset(names))
+                self.assertEqual("account_get_balance" in names, provider is not None)
+                self.assertEqual("trade_place_order" in names, provider is not None and enabled)
+
+    def test_standalone_and_broker_reject_the_embedded_trade_workflow(self) -> None:
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.broker import build_broker_oauth_service, build_broker_service
+        from weex_mcp.service import build_default_service
+        from weex_mcp.settings import Settings
+        from weex_mcp.standalone import build_standalone_service
+
+        settings = Settings(trade_enabled=True)
+        context = authenticated_context()
+        write = Mock()
+        standalone, _ = build_standalone_service(
+            settings=settings,
+            environ={
+                "WEEX_MCP_STANDALONE_API_KEY": "fixture-key",
+                "WEEX_MCP_STANDALONE_API_SECRET": "fixture-secret",
+                "WEEX_MCP_STANDALONE_API_PASSPHRASE": "fixture-passphrase",
+            },
+            local_process=True,
+        )
+        services = (
+            (build_default_service(settings=settings, runtime_profile="standalone"), False),
+            (build_broker_oauth_service(settings=settings), False),
+            (standalone, True),
+            (build_broker_service(settings=settings, secret_provider=Mock()), True),
+        )
+        calls = {
+            "prepare_mutation": {"tool_name": "trade_place_order", "arguments": {}},
+            "execute_mutation": {"tool_name": "trade_place_order", "arguments": {}, "write": write},
+            "recover_mutation": {"tool_name": "trade_place_order"},
+            "reconcile_mutation": {"prepared_mutation": {}},
+        }
+        for service, direct_trade_enabled in services:
+            for name, arguments in calls.items():
+                with self.subTest(profile=service.runtime_profile, enabled=direct_trade_enabled, method=name):
+                    with self.assertRaisesRegex(ValueError, "Trade workflow requires an embedded host"):
+                        getattr(service, name)(invocation_context=context, **arguments)
+            with self.subTest(profile=service.runtime_profile, enabled=direct_trade_enabled):
+                self.assertIs(service.settings.trade_enabled, direct_trade_enabled)
+        write.assert_not_called()

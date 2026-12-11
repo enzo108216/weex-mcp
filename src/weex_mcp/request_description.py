@@ -186,13 +186,19 @@ def describe_request(
     settings: Settings,
     name: str,
     arguments: dict[str, Any],
+    runtime_profile: str = "local_user",
 ) -> dict[str, Any]:
-    """Describe one typed Local request without credentials, signing, or transport."""
+    """Describe one typed host request without credentials, signing, or transport."""
 
     if not isinstance(settings, Settings):
         raise RequestDescriptionError(
             "invalid_settings",
             "Request description requires WEEX MCP Settings.",
+        )
+    if runtime_profile not in ("local_user", "embedded"):
+        raise RequestDescriptionError(
+            "invalid_runtime_profile",
+            "Request description supports only local_user and embedded runtime profiles.",
         )
     if not isinstance(name, str) or not name:
         raise RequestDescriptionError(
@@ -210,7 +216,10 @@ def describe_request(
             "Request description does not accept credential arguments.",
         )
 
-    registry = _local_registry(trade_enabled=settings.trade_enabled)
+    registry = _local_registry(
+        trade_enabled=settings.trade_enabled,
+        allow_dual_order_ids=runtime_profile == "embedded",
+    )
     tool = registry.get_tool(name)
     if tool is None or name not in {*_MARKET_HANDLERS, *_ACCOUNT_HANDLERS, *_TRADE_ACTIONS}:
         raise RequestDescriptionError(
@@ -260,7 +269,7 @@ def describe_request(
         "com.weex/mcp": {
             "compatibility": build_compatibility_manifest(
                 package_version=__version__,
-                runtime_profile="local_user",
+                runtime_profile=runtime_profile,
                 tools=registry.list_tools(),
             )
         }
@@ -268,11 +277,14 @@ def describe_request(
     return description
 
 
-def _local_registry(*, trade_enabled: bool) -> ToolRegistry:
+def _local_registry(*, trade_enabled: bool, allow_dual_order_ids: bool) -> ToolRegistry:
     modules = {"market", "account", "partner"}
     if trade_enabled:
         modules.add("trade")
-    return build_default_registry(enabled_modules=modules)
+    return build_default_registry(
+        enabled_modules=modules,
+        allow_dual_order_ids=allow_dual_order_ids,
+    )
 
 
 def _describe_market(

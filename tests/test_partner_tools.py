@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PARTNER_TOOL_NAMES = {
     "partner_get_affiliate_uids",
@@ -12,6 +12,17 @@ PARTNER_TOOL_NAMES = {
     "partner_verify_referrals",
     "partner_get_referral_assets",
     "partner_get_referral_deal_data",
+}
+PARTNER_ARGUMENTS = {
+    "partner_get_affiliate_uids": {},
+    "partner_get_channel_user_trade_and_asset": {},
+    "partner_get_affiliate_commission": {"coin": "USDT", "product_type": "SPOT"},
+    "partner_query_sub_channel_transactions": {
+        "product_type": "FUTURES", "start_time": "2026-01-01", "end_time": "2026-01-02",
+    },
+    "partner_verify_referrals": {"user_ids": ["1", "2"]},
+    "partner_get_referral_assets": {"user_id": "1", "start_time": "2026-01-01", "end_time": "2026-01-31"},
+    "partner_get_referral_deal_data": {"start_time": "2026-02-01", "end_time": "2026-02-28", "user_ids": ["1", "2"]},
 }
 
 
@@ -60,6 +71,107 @@ class PartnerToolTests(unittest.TestCase):
         from tests.context_helpers import authenticated_context
 
         return authenticated_context(tenant_id="tenant", user_id="user", session_id="session")
+
+    def test_direct_modes_list_partner_without_credentials_but_cannot_call_it_unbound(self):
+        from weex_mcp.broker import build_broker_service
+        from weex_mcp.settings import Settings
+        from weex_mcp.standalone import build_standalone_service
+
+        standalone, _ = build_standalone_service(settings=Settings(), environ={}, local_process=True)
+        with patch("weex_mcp.adapters.partner._default_transport") as transport:
+            for service in (standalone, build_broker_service(settings=Settings())):
+                with self.subTest(mode=service.runtime_profile):
+                    listed = service.handle_jsonrpc({"jsonrpc": "2.0", "id": "list", "method": "tools/list"})
+                    tools = {tool["name"] for tool in listed["result"]["tools"] if tool["name"].startswith("partner_")}
+                    self.assertEqual(tools, PARTNER_TOOL_NAMES)
+                    request = {"jsonrpc": "2.0", "id": "call", "method": "tools/call", "params": {
+                        "name": "partner_get_affiliate_uids", "arguments": {},
+                    }}
+                    response = service.handle_jsonrpc(request)["result"]["structuredContent"]
+                    self.assertEqual(response["error"]["code"], "unauthorized")
+            transport.assert_not_called()
+
+    def test_direct_modes_sign_each_partner_query_without_a_local_capability_probe(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.broker import build_broker_service
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.settings import Settings
+        from weex_mcp.standalone import build_standalone_service
+
+        broker_context = authenticated_context(
+            tenant_id="verified-broker-tenant", host_policy_capabilities=frozenset(),
+            upstream_permission_evidence={"accountDetails": "denied"},
+        )
+        provider = Mock()
+        provider.resolve.return_value = ResolvedWeexCredential(
+            key_id="broker-fixture", api_key="broker-key", api_secret="broker-secret", api_passphrase="broker-phrase",
+            permissions=frozenset(), fingerprint=broker_context.credential_binding.credential_fingerprint,
+            valid_until=broker_context.credential_binding.valid_until,
+        )
+        variables = {f"WEEX_MCP_STANDALONE_API_{k}": f"standalone-{k.lower()}" for k in ("KEY", "SECRET", "PASSPHRASE")}
+        with patch("weex_mcp.adapters.partner._default_transport", return_value=(
+            200, {}, b'{"code":"00000","data":{"records":[]}}',
+        )) as transport:
+            standalone, standalone_context = build_standalone_service(
+                settings=Settings(), environ=variables, local_process=True,
+            )
+            broker = build_broker_service(settings=Settings(), secret_provider=provider)
+            for service, context, key in ((standalone, standalone_context(), "standalone-key"),
+                                          (broker, broker_context, "broker-key")):
+                for name, arguments in PARTNER_ARGUMENTS.items():
+                    with self.subTest(mode=service.runtime_profile, tool=name):
+                        request = {"jsonrpc": "2.0", "id": name, "method": "tools/call", "params": {
+                            "name": name, "arguments": arguments,
+                        }}
+                        transport.reset_mock()
+                        response = service.handle_jsonrpc(request, context=context)["result"]["structuredContent"]
+                        self.assertTrue(response["ok"], response)
+                        transport.assert_called_once()
+                        prepared = transport.call_args.args[0]
+                        self.assertEqual(prepared["headers"]["ACCESS-KEY"], key)
+                        self.assertTrue(prepared["headers"]["ACCESS-SIGN"])
+                        expected_method = "POST" if name == "partner_query_sub_channel_transactions" else "GET"
+                        self.assertEqual(prepared["method"], expected_method)
+            self.assertEqual(provider.resolve.call_count, len(PARTNER_TOOL_NAMES))
+            for resolved in provider.resolve.call_args_list:
+                self.assertEqual(resolved.kwargs, {
+                    "invocation_context": broker_context, "required_capabilities": frozenset(),
+                })
+            transport.reset_mock()
+            other = authenticated_context(tenant_id="other-broker-tenant", credential_fingerprint="other-binding")
+            request = {"jsonrpc": "2.0", "id": "unmatched-binding", "method": "tools/call", "params": {
+                "name": "partner_get_affiliate_uids", "arguments": {},
+            }}
+            rejected = broker.handle_jsonrpc(request, context=other)["result"]["structuredContent"]
+            self.assertEqual(rejected["error"]["code"], "credential_invalid")
+            transport.assert_not_called()
+
+    def test_partner_origin_policy_blocks_partner_without_breaking_standalone_account(self):
+        from weex_mcp.settings import Settings
+        from weex_mcp.standalone import build_standalone_service
+
+        variables = {f"WEEX_MCP_STANDALONE_API_{k}": f"standalone-{k.lower()}" for k in ("KEY", "SECRET", "PASSPHRASE")}
+        with (
+            patch("weex_mcp.adapters.partner._default_transport") as partner,
+            patch("weex_mcp.adapters.account._default_transport", return_value=b'{"balances":[]}') as account,
+        ):
+            service, context = build_standalone_service(
+                settings=Settings(spot_base_url="https://custom-spot.weex.com"), environ=variables, local_process=True,
+            )
+            for name, arguments in (
+                ("partner_get_affiliate_uids", {}),
+                ("account_get_balance", {"market": "spot", "trading_mode": "live"}),
+            ):
+                response = service.handle_jsonrpc({"jsonrpc": "2.0", "id": name, "method": "tools/call", "params": {
+                    "name": name, "arguments": arguments,
+                }}, context=context())["result"]["structuredContent"]
+                if name.startswith("partner_"):
+                    self.assertEqual(response["error"]["code"], "adapter_not_configured")
+                else:
+                    self.assertTrue(response["ok"])
+            partner.assert_not_called()
+            account.assert_called_once()
 
     def test_seven_partner_tools_dispatch_with_standard_envelope_and_private_audit(self):
         from weex_mcp.audit import MemoryAuditSink
@@ -461,6 +573,7 @@ class PartnerToolTests(unittest.TestCase):
             base_url="https://partner-fixture.weex.tech",
             timeout_seconds=30.0,
             locale="en-US",
+            enforce_partner_capabilities=True,
         )
         self.assertIs(partner_service.partner_adapter, configured_adapter)
 

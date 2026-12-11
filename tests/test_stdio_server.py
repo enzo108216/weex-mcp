@@ -107,7 +107,7 @@ class StdioServerTests(unittest.TestCase):
         )
 
         self.assertEqual(len(responses), 1)
-        self.assertEqual(len(responses[0]["result"]["tools"]), 13)
+        self.assertEqual(len(responses[0]["result"]["tools"]), 20)
 
     def test_stdio_ignores_cloud_broker_profile_and_factory(self):
         with patch.dict(os.environ, {
@@ -128,8 +128,53 @@ class StdioServerTests(unittest.TestCase):
                 }
             )
         tools = responses[0]["result"]["tools"]
-        self.assertEqual(len(tools), 13)
-        self.assertTrue(all(tool["name"].startswith("market_") for tool in tools))
+        self.assertEqual(len(tools), 20)
+        self.assertEqual(sum(tool["name"].startswith("partner_") for tool in tools), 7)
+        self.assertTrue(all(tool["name"].startswith(("market_", "partner_")) for tool in tools))
+
+    def test_stdio_discovery_identifies_standalone_mode(self):
+        responses = self._run({
+            "jsonrpc": "2.0", "id": "stdio-discover", "method": "server/discover",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }},
+        })
+        manifest = responses[0]["result"]["_meta"]["com.weex/mcp"]["compatibility"]
+        self.assertEqual(manifest["runtime_profile"], "standalone")
+
+    def test_stdio_binds_one_account_but_only_exposes_trade_when_enabled(self):
+        environment = {
+            "WEEX_MCP_STANDALONE_API_KEY": "fixture-stdio-key",
+            "WEEX_MCP_STANDALONE_API_SECRET": "fixture-stdio-secret",
+            "WEEX_MCP_STANDALONE_API_PASSPHRASE": "fixture-stdio-passphrase",
+        }
+        metadata = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}}
+        results = []
+        for enabled in ("false", "true"):
+            with (
+                patch.dict(os.environ, environment | {"WEEX_TRADE_ENABLED": enabled}, clear=True),
+                patch("weex_mcp.adapters.account._default_transport", return_value=b'{"balances":[]}') as transport,
+            ):
+                listed, called = self._run(
+                    {"jsonrpc": "2.0", "id": "list", "method": "tools/list", "params": {"_meta": metadata}},
+                    {"jsonrpc": "2.0", "id": "read", "method": "tools/call",
+                     "params": {"_meta": metadata, "name": "account_get_balance",
+                                "arguments": {"market": "spot", "trading_mode": "live"}}},
+                )
+                names = {row["name"] for row in listed["result"]["tools"]}
+                results.append((len(names), "trade_place_order" in names))
+                self.assertTrue(called["result"]["structuredContent"]["ok"])
+                self.assertNotIn("fixture-stdio", json.dumps(called))
+                transport.assert_called_once()
+                self.assertEqual(transport.call_args.args[0]["headers"]["ACCESS-KEY"], "fixture-stdio-key")
+        self.assertEqual(results, [(31, False), (45, True)])
+
+    def test_stdio_rejects_an_incomplete_startup_credential(self):
+        with patch.dict(os.environ, {"WEEX_MCP_STANDALONE_API_KEY": "incomplete-fixture"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "WEEX_MCP_STANDALONE_API_SECRET"):
+                self._run()
 
     def test_legacy_initialize_still_negotiates_the_stdio_session(self):
         for version in ("2025-06-18", "2025-11-25"):
@@ -150,7 +195,7 @@ class StdioServerTests(unittest.TestCase):
                 )
 
                 self.assertEqual(responses[0]["result"]["protocolVersion"], version)
-                self.assertEqual(len(responses[1]["result"]["tools"]), 13)
+                self.assertEqual(len(responses[1]["result"]["tools"]), 20)
                 self.assertNotIn("resultType", responses[1]["result"])
 
 

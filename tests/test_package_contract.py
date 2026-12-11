@@ -351,10 +351,10 @@ class PackageContractTests(unittest.TestCase):
         responses = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual(len(responses), 2)
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(responses[1]["result"]["tools"]), 13)
-        self.assertTrue(
-            all(tool["name"].startswith("market_") for tool in responses[1]["result"]["tools"])
-        )
+        listed = responses[1]["result"]["tools"]
+        self.assertEqual(len(listed), 20)
+        self.assertEqual(sum(tool["name"].startswith("partner_") for tool in listed), 7)
+        self.assertEqual(sum(tool["name"].startswith("market_") for tool in listed), 13)
         self.assertNotIn("resultType", responses[1]["result"])
 
     def test_stdio_cli_remains_public_only_when_trade_flag_is_set(self):

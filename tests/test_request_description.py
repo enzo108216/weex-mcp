@@ -88,6 +88,102 @@ class RequestDescriptionTests(unittest.TestCase):
         self.assertEqual(trade["headers"]["User-Agent"], "weex-mcp/0.1 trade")
         self.assertEqual(trade["headers"]["ACCESS-SIGN"], "***")
 
+    def test_embedded_spot_order_description_matches_the_live_catalog(self):
+        from weex_mcp.local import RequestDescriptionError, build_embedded_service, describe_request
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
+
+        settings = self.settings()
+        service = build_embedded_service(settings=settings, secret_provider=UnconfiguredSecretProvider())
+        discovery = service.handle_jsonrpc({"jsonrpc": "2.0", "id": "discover", "method": "server/discover", "params": {}})
+        manifest = discovery["result"]["_meta"]["com.weex/mcp"]["compatibility"]
+        selectors = {
+            "market": "spot",
+            "trading_mode": "live",
+            "order_id": "123",
+            "client_order_id": "fixture-1",
+        }
+        cases = (
+            ("account_get_orders", {**selectors, "status": "single"}, "GET", {"orderId": "123"}),
+            ("trade_cancel_order", selectors, "DELETE", {"orderId": "123", "origClientOrderId": "fixture-1"}),
+        )
+        with (
+            patch("weex_mcp.adapters.account._sign", side_effect=AssertionError("must not sign")),
+            patch("weex_mcp.adapters.trade_rest._prepare_signed_request", side_effect=AssertionError("must not sign")),
+        ):
+            for name, arguments, method, query in cases:
+                with self.subTest(name=name):
+                    description = describe_request(
+                        settings=settings, name=name, arguments=arguments, runtime_profile="embedded",
+                    )
+                    self.assertEqual(description["method"], method)
+                    self.assertEqual(urlsplit(description["url"]).path, "/api/v3/order")
+                    self.assertEqual(description["query"], query)
+                    self.assertEqual(description["headers"]["ACCESS-SIGN"], "***")
+                    self.assertEqual(description["_meta"]["com.weex/mcp"]["compatibility"], manifest)
+                    with self.assertRaises(RequestDescriptionError) as rejected:
+                        describe_request(settings=settings, name=name, arguments=arguments)
+                    self.assertEqual(rejected.exception.code, "invalid_arguments")
+
+    def test_description_rejects_a_server_runtime_profile(self):
+        from weex_mcp.local import RequestDescriptionError, describe_request
+
+        with self.assertRaises(RequestDescriptionError) as rejected:
+            describe_request(
+                settings=self.settings(),
+                name="market_get_symbol_price",
+                arguments={"market": "spot", "symbol": "BTCUSDT"},
+                runtime_profile="standalone",
+            )
+        self.assertEqual(rejected.exception.code, "invalid_runtime_profile")
+
+    def test_spot_transfer_description_preserves_string_query_values_in_seconds(self):
+        from weex_mcp.local import describe_request
+
+        with patch("weex_mcp.adapters.account._sign", side_effect=AssertionError("must not sign")):
+            result = describe_request(
+                settings=self.settings(),
+                name="account_get_transfer_records",
+                arguments={
+                    "market": "spot", "trading_mode": "live", "limit": "1000",
+                    "after": "1799913600000", "before": "1800000000000",
+                },
+            )
+
+        self.assertEqual(result["query"], {"limit": "1000", "after": "1800000000", "before": "1799913600"})
+        self.assertEqual(
+            result["url"],
+            "https://local-spot.weex.tech/api/v3/account/transferRecords?limit=1000&after=1800000000&before=1799913600",
+        )
+        self.assertEqual(result["headers"]["ACCESS-SIGN"], "***")
+
+    def test_spot_transfer_description_rejects_non_whole_second_bounds(self):
+        from weex_mcp.local import RequestDescriptionError, describe_request
+
+        for field in ("after", "before"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(RequestDescriptionError, "whole-second") as rejected:
+                    describe_request(
+                        settings=self.settings(),
+                        name="account_get_transfer_records",
+                        arguments={"market": "spot", "trading_mode": "live", field: "1800000000001"},
+                    )
+                self.assertEqual(rejected.exception.code, "invalid_arguments")
+
+    def test_only_spot_transfer_schema_documents_whole_second_bounds(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        schemas = {
+            tool["name"]: tool["inputSchema"]["properties"]
+            for tool in build_default_registry(enabled_modules={"account"}).list_tools()
+        }
+        transfer = schemas["account_get_transfer_records"]
+        bills = schemas["account_get_bills"]
+        for field, role in (("after", "lower"), ("before", "upper")):
+            with self.subTest(field=field):
+                self.assertIn(f"Inclusive {role} bound in Unix milliseconds", transfer[field]["description"])
+                self.assertIn("multiples of 1000", transfer[field]["description"])
+                self.assertNotIn("multiples of 1000", bills[field]["description"])
+
     def test_official_demo_describes_standard_routes_without_signing_or_transport(self):
         from weex_mcp.local import RequestDescriptionError, describe_request
         from weex_mcp.settings import Settings

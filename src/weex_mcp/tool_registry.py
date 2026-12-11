@@ -626,7 +626,25 @@ def _resolve_direct_schema(value: Any) -> Any:
     }
 
 
-def _direct_tool_definitions() -> list[ToolDefinition]:
+def _pure_trade_output_schema() -> dict[str, Any]:
+    return {
+        "oneOf": [
+            _direct_object_schema({"ok": {"const": True}, "data": {}}, required=["ok", "data"]),
+            _direct_object_schema(
+                {
+                    "ok": {"const": False},
+                    "error": _direct_object_schema(
+                        {"code": {"type": "string"}, "message": {"type": "string"}, "details": {"type": "object"}},
+                        required=["code", "message"],
+                    ),
+                },
+                required=["ok", "error"],
+            ),
+        ]
+    }
+
+
+def _direct_tool_definitions(*, pure_trade: bool = False, allow_dual_cancel: bool = False) -> list[ToolDefinition]:
     definitions: list[ToolDefinition] = []
     annotations = {
         "readOnlyHint": False,
@@ -636,7 +654,23 @@ def _direct_tool_definitions() -> list[ToolDefinition]:
     }
     for name in _DIRECT_TOOL_NAMES:
         input_schema = _direct_input_schema(name)
-        output_schema = _resolve_direct_schema(_direct_output_schema(name))
+        if name == "trade_cancel_order" and (pure_trade or allow_dual_cancel):
+            del input_schema["oneOf"]
+            input_schema["anyOf"] = [{"required": ["order_id"]}, {"required": ["client_order_id"]}]
+        if pure_trade and name == "trade_update_leverage":
+            for field in ("leverage", "position_side"):
+                del input_schema["properties"][field]
+            input_schema["oneOf"] = [
+                {"required": ["cross_leverage"], "properties": {"margin_mode": {"const": "CROSS"}},
+                 **_direct_forbidden_properties("isolated_long_leverage", "isolated_short_leverage")},
+                {"required": ["isolated_long_leverage", "isolated_short_leverage"],
+                 "properties": {"margin_mode": {"const": "ISOLATED"}}, **_direct_forbidden_properties("cross_leverage")},
+                {"required": ["cross_leverage", "isolated_long_leverage", "isolated_short_leverage"],
+                 **_direct_forbidden_properties("margin_mode")},
+            ]
+        output_schema = (
+            _pure_trade_output_schema() if pure_trade else _resolve_direct_schema(_direct_output_schema(name))
+        )
         _add_field_descriptions(input_schema)
         _add_field_descriptions(output_schema)
         _set_schema_field_description(
@@ -655,9 +689,12 @@ def _direct_tool_definitions() -> list[ToolDefinition]:
                 name=name,
                 module="trade",
                 permission="TRADE",
-                description=(
-                    f"{_DIRECT_TOOL_DESCRIPTIONS[name]} "
-                    "Requires host-provided execution authorization."
+                description=f"{_DIRECT_TOOL_DESCRIPTIONS[name]} " + (
+                    "Submits once using the authenticated account; the result is the upstream receipt."
+                    if pure_trade else "Requires host-provided execution authorization."
+                ) + (
+                    " If both IDs are supplied, the exchange order_id takes precedence."
+                    if name == "trade_cancel_order" and (pure_trade or allow_dual_cancel) else ""
                 ),
                 input_schema=input_schema,
                 output_schema=output_schema,
@@ -684,6 +721,8 @@ def _set_schema_field_description(value: Any, field: str, description: str) -> N
 def build_default_registry(
     *,
     enabled_modules: Iterable[str] | None = None,
+    pure_trade: bool = False,
+    allow_dual_order_ids: bool = False,
 ) -> ToolRegistry:
     active_modules = (
         _DEFAULT_MODULE_NAMES
@@ -1176,11 +1215,11 @@ def build_default_registry(
             "from_type": {"type": "string", "minLength": 1},
             "after": {
                 **_integer_string(minimum=0, maximum=_LONG_MAX),
-                "description": "Inclusive lower bound in Unix milliseconds.",
+                "description": "Inclusive lower bound in Unix milliseconds. Use whole-second boundaries (multiples of 1000).",
             },
             "before": {
                 **_integer_string(minimum=0, maximum=_LONG_MAX),
-                "description": "Inclusive upper bound in Unix milliseconds.",
+                "description": "Inclusive upper bound in Unix milliseconds. Use whole-second boundaries (multiples of 1000).",
             },
             "limit": _integer_string(minimum=1, maximum=_INTEGER_MAX),
         },
@@ -1241,20 +1280,21 @@ def build_default_registry(
             },
         ),
     ]
-    account_orders_schema["oneOf"][2].setdefault("allOf", []).append(
-        {
-            "oneOf": [
-                {
-                    "required": ["order_id"],
-                    "not": {"required": ["client_order_id"]},
-                },
-                {
-                    "required": ["client_order_id"],
-                    "not": {"required": ["order_id"]},
-                },
-            ]
-        }
-    )
+    if not (pure_trade or allow_dual_order_ids):
+        account_orders_schema["oneOf"][2].setdefault("allOf", []).append(
+            {
+                "oneOf": [
+                    {
+                        "required": ["order_id"],
+                        "not": {"required": ["client_order_id"]},
+                    },
+                    {
+                        "required": ["client_order_id"],
+                        "not": {"required": ["order_id"]},
+                    },
+                ]
+            }
+        )
     account_trades_schema["oneOf"] = [
         _account_endpoint_variant(
             market="spot", trading_mode="live",
@@ -1518,7 +1558,7 @@ def build_default_registry(
             ToolDefinition(name="account_get_symbol_config", module="account", permission="USER_DATA", description="Get futures account symbol configuration.", input_schema=account_symbol_config_schema),
             ToolDefinition(name="account_get_conditional_orders", module="account", permission="USER_DATA", description="Get open or historical futures conditional orders.", input_schema=account_conditional_orders_schema),
             ToolDefinition(name="account_get_transfer_records", module="account", permission="USER_DATA", description="Get read-only Spot account transfer history.", input_schema=account_transfer_records_schema),
-            *_direct_tool_definitions(),
+            *_direct_tool_definitions(pure_trade=pure_trade, allow_dual_cancel=allow_dual_order_ids),
         ]
     return ToolRegistry([tool for tool in tool_definitions if tool.module in active_modules])
 

@@ -656,6 +656,29 @@ class AccountAdapterTests(unittest.TestCase):
         self.assertEqual(captured["url"], "https://api-spot.weex.com/api/v3/order?origClientOrderId=client-1")
         self.assertEqual(captured["query"], {"origClientOrderId": "client-1"})
 
+    def test_spot_single_order_prefers_exchange_id_when_both_ids_are_given(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+
+        response = {"orderId": 7, "clientOrderId": "client-8", "status": "FILLED"}
+        requests = []
+        adapter = WeexAccountRestAdapter(
+            secret_provider=FakeSecretProvider(),
+            transport=lambda prepared, _timeout: requests.append(prepared) or json.dumps(response).encode(),
+        )
+        result = adapter.get_orders(
+            market="spot",
+            trading_mode="live",
+            status="single",
+            order_id="7",
+            client_order_id="client-7",
+            context=authenticated_context(),
+        )
+        self.assertEqual(result["orders"], response)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["query"], {"orderId": "7"})
+
     def test_single_order_requires_exact_response_identity(self):
         from tests.context_helpers import authenticated_context
 
@@ -681,7 +704,17 @@ class AccountAdapterTests(unittest.TestCase):
             (
                 "spot",
                 {"order_id": "7"},
-                {"clientOrderId": "client-7", "status": "FILLED"},
+                {"clientOrderId": "7", "status": "FILLED"},
+            ),
+            (
+                "spot",
+                {"client_order_id": "7"},
+                {"orderId": "7", "clientOrderId": 7, "status": "FILLED"},
+            ),
+            (
+                "spot",
+                {"order_id": "7", "client_order_id": "client-7"},
+                {"orderId": "8", "clientOrderId": "client-7", "status": "FILLED"},
             ),
         )
         for market, filters, response in cases:
@@ -866,7 +899,7 @@ class AccountAdapterTests(unittest.TestCase):
         calls = (
             lambda: adapter.get_orders(market="spot", status="single", **common),
             lambda: adapter.get_orders(
-                market="spot",
+                market="futures",
                 status="single",
                 order_id="1",
                 client_order_id="client-1",

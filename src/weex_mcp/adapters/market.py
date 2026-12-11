@@ -614,7 +614,11 @@ class WeexMarketRestAdapter:
         raw = self._public_get(market=normalized_market, path=path, query=query)
         items = _mapping_items(_extract_payload(raw), resource="ticker", payload=raw)
         _require_mapping_fields(items, fields=("symbol", "lastPrice"), resource="ticker", payload=raw)
-        _require_numeric_fields(items, fields=("lastPrice",), resource="ticker", payload=raw, allow_zero=False)
+        priced_items = (
+            [item for item in items if not _is_zero_trade_spot_ticker(item)]
+            if normalized_market == "spot" else items
+        )
+        _require_numeric_fields(priced_items, fields=("lastPrice",), resource="ticker", payload=raw, allow_zero=False)
         _require_requested_symbol(items, normalized_symbol, payload=raw)
         if normalized_symbols is not None:
             _require_exact_symbol_coverage(items, normalized_symbols, payload=raw)
@@ -1090,6 +1094,14 @@ def _valid_number(value: Any, *, allow_zero: bool, allow_negative: bool = False)
     if allow_negative:
         return number != 0 if not allow_zero else True
     return number >= 0 if allow_zero else number > 0
+
+
+def _is_zero_trade_spot_ticker(item: dict[str, Any]) -> bool:
+    count = item.get("count")
+    return (count == "0" or (type(count) is int and count == 0)) and all(
+        _valid_number(value, allow_zero=True) and Decimal(str(value)).is_zero()
+        for value in (item.get("lastPrice"), item.get("volume"), item.get("quoteVolume"))
+    )
 
 
 def _normalize_time_range(

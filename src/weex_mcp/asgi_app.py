@@ -14,7 +14,7 @@ from .invocation_context import AuthenticatedInvocationContext
 from .protocol import validate_jsonrpc_envelope, validate_modern_request_metadata
 from .response import error_response, jsonrpc_error, ok_response
 from .service import LEGACY_PROTOCOL_VERSIONS, McpService, build_default_service
-from .settings import Settings
+from .settings import Settings, SettingsError
 
 AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
 AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
@@ -39,6 +39,13 @@ def build_asgi_app(
     max_body_bytes: int | None = None,
 ) -> Callable[[dict[str, Any], AsgiReceive, AsgiSend], Awaitable[None]]:
     active_settings = settings or (service.settings if service is not None else Settings())
+    if (
+        service is not None
+        and service.runtime_profile == "standalone"
+        and {"account", "partner"}.intersection(service.compatibility_manifest["modules"])
+        and not active_settings.service_auth_token
+    ):
+        raise SettingsError("Standalone HTTP with private tools requires WEEX_SERVICE_AUTH_TOKEN.")
     active_service = service or build_default_service(settings=active_settings)
     active_context_factory = context_factory or _public_only_context_factory
     active_max_body_bytes = max_body_bytes if max_body_bytes is not None else active_settings.max_request_bytes

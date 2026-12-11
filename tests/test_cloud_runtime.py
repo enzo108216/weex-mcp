@@ -92,12 +92,14 @@ class CloudRuntimeTests(unittest.TestCase):
         )
         self.assertNotIn("preview/confirm trading", trade_discovered["result"]["instructions"])
 
-    def test_explicit_default_serve_ignores_broker_factory_settings(self):
+    def test_explicit_default_serve_ignores_other_profile_credentials(self):
         from weex_mcp.cloud import build_cloud_app
 
         environment = self._cloud_env() | {
             "WEEX_MCP_PROFILE": "default",
             "WEEX_MCP_BROKER_FLOW_STORE_FACTORY": "not-a-factory",
+            "WEEX_MCP_STANDALONE_API_KEY": "ignored-standalone-fixture",
+            "WEEX_TRADE_ENABLED": "true",
         }
         with patch("weex_mcp.cloud.build_asgi_app", side_effect=lambda *, service: service):
             service = build_cloud_app(environment)
@@ -107,6 +109,130 @@ class CloudRuntimeTests(unittest.TestCase):
         del environment["WEEX_SERVICE_AUTH_TOKEN"]
         with self.assertRaisesRegex(ValueError, "WEEX_SERVICE_AUTH_TOKEN"):
             build_cloud_app(environment)
+
+    def test_standalone_http_lists_market_and_partner_without_account_configuration(self):
+        from weex_mcp.cloud import build_cloud_app
+
+        environment = self._cloud_env() | {"WEEX_MCP_PROFILE": "standalone", "WEEX_TRADE_ENABLED": "true"}
+        app = build_cloud_app(environment)
+        headers = [(b"mcp-protocol-version", b"2025-11-25"), (b"authorization", b"Bearer " + b"T" * 48)]
+
+        def request(method, params):
+            status, body = asyncio.run(_call_asgi(
+                app, method="POST", path="/mcp", headers=headers,
+                request_body=json.dumps({"jsonrpc": "2.0", "id": "standalone", "method": method, "params": params}).encode(),
+            ))
+            self.assertEqual(status, 200)
+            return json.loads(body)
+
+        tools = request("tools/list", {})["result"]["tools"]
+        self.assertEqual(len(tools), 20)
+        self.assertEqual(sum(tool["name"].startswith("market_") for tool in tools), 13)
+        self.assertEqual(sum(tool["name"].startswith("partner_") for tool in tools), 7)
+        result = request("server/discover", {})["result"]
+        self.assertEqual(result["_meta"]["com.weex/mcp"]["compatibility"]["runtime_profile"], "standalone")
+        for name in ("account_get_balance", "trade_place_order", "broker_oauth_generate_authorization_url"):
+            self.assertEqual(request("tools/call", {"name": name, "arguments": {}})["error"]["code"], -32602)
+
+    def test_standalone_http_binds_startup_credentials_after_bearer_authentication(self):
+        from weex_mcp.cloud import build_cloud_app
+
+        environment = self._cloud_env() | {
+            "WEEX_MCP_PROFILE": "standalone",
+            "WEEX_TRADE_ENABLED": "true",
+            "WEEX_MCP_STANDALONE_API_KEY": "fixture-standalone-key",
+            "WEEX_MCP_STANDALONE_API_SECRET": "fixture-standalone-secret",
+            "WEEX_MCP_STANDALONE_API_PASSPHRASE": "fixture-standalone-passphrase",
+        }
+        protocol = [(b"mcp-protocol-version", b"2025-11-25")]
+        bearer = (b"authorization", b"Bearer " + b"T" * 48)
+        body = b'{"jsonrpc":"2.0","id":"account","method":"tools/call","params":{"name":"account_get_balance","arguments":{"market":"spot","trading_mode":"live"}}}'
+        listed_body = b'{"jsonrpc":"2.0","id":"list","method":"tools/list","params":{}}'
+        with patch("weex_mcp.adapters.account._default_transport", return_value=b'{"balances":[]}') as transport:
+            app = build_cloud_app(environment)
+            denied, _ = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=protocol, request_body=body))
+            self.assertEqual(denied, 401)
+            transport.assert_not_called()
+            headers = [*protocol, bearer, (b"x-tenant-id", b"ignored-client-tenant")]
+            status, data = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=listed_body))
+            self.assertEqual(status, 200)
+            names = {tool["name"] for tool in json.loads(data)["result"]["tools"]}
+            self.assertEqual(len(names), 45)
+            self.assertIn("trade_place_order", names)
+            self.assertNotIn("broker_oauth_generate_authorization_url", names)
+            status, data = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=body))
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(data)["result"]["structuredContent"]["ok"])
+            transport.assert_called_once()
+            self.assertEqual(transport.call_args.args[0]["headers"]["ACCESS-KEY"], "fixture-standalone-key")
+            self.assertNotIn(b"fixture-standalone", data)
+
+    def test_standalone_private_asgi_cannot_drop_service_bearer(self):
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.settings import Settings
+        from weex_mcp.standalone import build_standalone_service
+
+        service, context = build_standalone_service(
+            settings=Settings(service_auth_token="T" * 48),
+            environ={
+                "WEEX_MCP_STANDALONE_API_KEY": "fixture-key",
+                "WEEX_MCP_STANDALONE_API_SECRET": "fixture-secret",
+                "WEEX_MCP_STANDALONE_API_PASSPHRASE": "fixture-passphrase",
+            },
+            local_process=False,
+        )
+        with self.assertRaisesRegex(ValueError, "WEEX_SERVICE_AUTH_TOKEN"):
+            build_asgi_app(service=service, settings=Settings(), context_factory=lambda _: context())
+
+    def test_configured_broker_http_binds_each_request_through_its_host(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.asgi_app import build_asgi_app
+        from weex_mcp.broker import build_broker_service
+        from weex_mcp.secret_provider import ResolvedWeexCredential
+        from weex_mcp.settings import Settings
+
+        a = authenticated_context(tenant_id="tenant-a", binding_id="binding-a", credential_fingerprint="fingerprint-a")
+        b = authenticated_context(tenant_id="tenant-b", binding_id="binding-b", credential_fingerprint="fingerprint-b")
+        context_factory = Mock(side_effect=(None, a, b))
+
+        def resolve(*, invocation_context, required_capabilities):
+            self.assertEqual(required_capabilities, {"account.spot.get_balance", "accountDetails"})
+            binding = invocation_context.credential_binding
+            return ResolvedWeexCredential(
+                key_id=binding.binding_id,
+                api_key="fixture-" + invocation_context.principal.tenant_id,
+                api_secret="fixture-secret",
+                api_passphrase="fixture-passphrase",
+                permissions=frozenset(),
+                fingerprint=binding.credential_fingerprint,
+                valid_until=binding.valid_until,
+            )
+
+        provider = Mock()
+        provider.resolve.side_effect = resolve
+        settings = Settings(service_auth_token="T" * 48, trade_enabled=True)
+        headers = [
+            (b"mcp-protocol-version", b"2025-11-25"),
+            (b"authorization", b"Bearer " + b"T" * 48),
+            (b"x-tenant-id", b"tenant-b"),
+        ]
+        body = b'{"jsonrpc":"2.0","id":"account","method":"tools/call","params":{"name":"account_get_balance","arguments":{"market":"spot","trading_mode":"live"}}}'
+        with patch("weex_mcp.adapters.account._default_transport", return_value=b'{"balances":[]}') as transport:
+            service = build_broker_service(settings=settings, secret_provider=provider)
+            app = build_asgi_app(service=service, context_factory=context_factory)
+            status, data = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=body))
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data)["result"]["structuredContent"]["error"]["code"], "unauthorized")
+            provider.resolve.assert_not_called()
+            transport.assert_not_called()
+            for _ in (a, b):
+                status, data = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=body))
+                self.assertEqual(status, 200)
+                self.assertTrue(json.loads(data)["result"]["structuredContent"]["ok"])
+                self.assertNotIn(b"fixture-", data)
+            self.assertEqual([call.args[0]["headers"]["ACCESS-KEY"] for call in transport.call_args_list],
+                             ["fixture-tenant-a", "fixture-tenant-b"])
 
     def test_serve_broker_needs_only_profile_and_ignores_old_oauth_environment(self):
         from weex_mcp.__main__ import main
@@ -142,8 +268,11 @@ class CloudRuntimeTests(unittest.TestCase):
                     )
                     self.assertEqual(status, 200)
                     tools = json.loads(body)["result"]["tools"]
+                    names = {tool["name"] for tool in tools}
+                    self.assertEqual(len(names), 22)
+                    self.assertEqual(sum(name.startswith("partner_") for name in names), 7)
                     self.assertEqual(
-                        {tool["name"] for tool in tools},
+                        {name for name in names if not name.startswith(("market_", "partner_"))},
                         {"broker_oauth_generate_authorization_url", "broker_oauth_exchange_code_for_api_key"},
                     )
 
@@ -162,6 +291,14 @@ class CloudRuntimeTests(unittest.TestCase):
         cases = (
             (self._cloud_env() | {"WEEX_MCP_PROFILE": "unknown-profile"}, "WEEX_MCP_PROFILE"),
             (self._cloud_env() | {"WEEX_MCP_PROFILE": "local_user"}, "WEEX_MCP_PROFILE"),
+            (self._cloud_env() | {"WEEX_MCP_PROFILE": "embedded"}, "WEEX_MCP_PROFILE"),
+            (
+                self._cloud_env() | {
+                    "WEEX_MCP_PROFILE": "standalone",
+                    "WEEX_MCP_STANDALONE_API_KEY": "partial-key-fixture",
+                },
+                "WEEX_MCP_STANDALONE_API_SECRET",
+            ),
             (
                 {"WEEX_MCP_PROFILE": "broker_server", "WEEX_SERVICE_AUTH_TOKEN": "short-token-fixture"},
                 "WEEX_SERVICE_AUTH_TOKEN",
@@ -180,6 +317,7 @@ class CloudRuntimeTests(unittest.TestCase):
                 run.assert_not_called()
                 self.assertIn(expected, stderr.getvalue())
                 self.assertNotIn("short-token-fixture", stderr.getvalue())
+                self.assertNotIn("partial-key-fixture", stderr.getvalue())
                 self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_cloud_broker_rejects_credential_ref_before_account_adapter(self):

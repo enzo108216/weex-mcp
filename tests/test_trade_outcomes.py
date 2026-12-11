@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import partial
 from io import BytesIO
 from unittest import mock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 
 class TradeRestOutcomeTests(unittest.TestCase):
@@ -502,6 +502,150 @@ class TradeRestOutcomeTests(unittest.TestCase):
         )
         self.assertEqual(payload["result"].get("upstream_order_id"), "17")
         self.assertNotIn("final_order_status", payload["result"])
+
+    def _dispatch_embedded_batch_cancel(
+        self, *, market="spot", preflight=None, write_response=None, finalization_fails=False,
+    ):
+        from urllib.parse import urlsplit
+
+        from jsonschema import Draft202012Validator
+
+        from weex_mcp.execution_authorization import ExecutionGrant, GrantClaim, IssuedGrant
+        from weex_mcp.local import build_embedded_service
+        from weex_mcp.settings import Settings
+
+        dispatched = False
+        writes = []
+        defaults = (
+            {"/api/v3/account": {"canTrade": True}, "/api/v3/order": {"orderId": 17, "status": "NEW"}}
+            if market == "spot"
+            else {
+                "/capi/v3/account/accountConfig": {"canTrade": True},
+                "/capi/v3/openOrders": [{"clientOrderId": "cancel-me", "orderId": 17, "status": "NEW"}],
+            }
+        )
+
+        def transport(request, _timeout):
+            method = request["method"]
+            path = urlsplit(request["url"]).path
+            if method == "GET" and path in defaults:
+                result = (preflight or {}).get(path, defaults[path]) if dispatched else defaults[path]
+            elif method == "DELETE" and path == "/api/v3/order/batch":
+                writes.append(json.loads(request["data"]))
+                result = write_response if write_response is not None else {
+                    "orderList": [{"orderId": 17, "status": "CANCELED"}],
+                }
+            else:
+                self.fail(f"Unexpected mock transport request: {method} {path}")
+            if isinstance(result, Exception):
+                raise result
+            return json.dumps(result).encode()
+
+        adapter, _credential, context = self._components(transport)
+        consumer = mock.Mock(spec=["claim", "finalize", "load", "recover"])
+        consumer.claim.side_effect = lambda **kwargs: GrantClaim(
+            kwargs["grant_id"], "cancel-claim", "CLAIMED", kwargs["now"],
+        )
+        consumer.finalize.return_value = None
+        consumer.finalize.side_effect = RuntimeError("storage unavailable") if finalization_fails else None
+        service = build_embedded_service(
+            settings=Settings(trade_enabled=True),
+            secret_provider=adapter.secret_provider,
+            trade_adapter=adapter,
+            grant_consumer=consumer,
+        )
+        tool = "trade_cancel_batch_orders"
+        identities = {"order_ids": ["17"]} if market == "spot" else {"client_order_ids": ["cancel-me"]}
+        arguments = {"market": market, "trading_mode": "live", **identities}
+        now = int(time.time() * 1000)
+        prepared = service.prepare_mutation(tool_name=tool, arguments=arguments, invocation_context=context, now_ms=now)
+        grant = ExecutionGrant(
+            grant_id="grant-cancel",
+            state="ISSUED",
+            principal_id=context.principal.principal_id,
+            account_binding_id=context.account_binding.account_binding_id,
+            credential_fingerprint=context.credential_binding.credential_fingerprint,
+            tool_name=tool,
+            prepared_artifact_digest=prepared.prepared_artifact_digest,
+            execution_binding_digest=prepared.execution_binding_digest,
+            issued_at=now,
+            expires_at=prepared.expires_at,
+        )
+        consumer.load.return_value = IssuedGrant(grant, prepared, now)
+        dispatched = True
+        response = service.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": "cancel", "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+            context=replace(context, execution_grant=grant),
+        )
+        payload = response["result"]["structuredContent"]
+        Draft202012Validator(service.registry.get_tool(tool).output_schema).validate(payload)
+        return payload, writes, consumer
+
+    def test_embedded_batch_cancel_preserves_preflight_read_errors_without_a_mutation(self):
+        from weex_mcp.execution_authorization import NOT_SENT_TERMINAL_OUTCOME_DIGEST
+
+        private_detail = "DO_NOT_EXPOSE_READ_PAYLOAD"
+        for path, failure, expected_code in (
+            ("/api/v3/account", {"code": -1056, "msg": private_detail}, "-1056"),
+            ("/api/v3/order", {"code": -1003, "msg": private_detail}, "-1003"),
+            ("/api/v3/order", TimeoutError(private_detail), "read_timeout"),
+            ("/api/v3/order", URLError(private_detail), "read_transport_error"),
+            ("/api/v3/account", HTTPError("https://fixture", 503, private_detail, None, None), "http_503"),
+        ):
+            with self.subTest(path=path, expected_code=expected_code):
+                payload, writes, consumer = self._dispatch_embedded_batch_cancel(preflight={path: failure})
+                self.assertEqual(payload["outcome"], {
+                    "class": "not_sent", "write_attempted": False, "grant_disposition": "not_sent_terminal",
+                })
+                self.assertEqual(payload["error"]["code"], expected_code)
+                self.assertNotIn(private_detail, json.dumps(payload))
+                self.assertEqual(writes, [])
+                consumer.finalize.assert_called_once()
+                settlement = consumer.finalize.call_args.kwargs
+                self.assertEqual(settlement["terminal_state"], "NOT_SENT_TERMINAL")
+                self.assertEqual(settlement["outcome_digest"], NOT_SENT_TERMINAL_OUTCOME_DIGEST)
+
+    def test_embedded_batch_cancel_keeps_real_state_changes_and_unproven_writes_distinct(self):
+        payload, writes, _ = self._dispatch_embedded_batch_cancel(preflight={
+            "/api/v3/order": {"orderId": 17, "status": "PARTIALLY_FILLED"},
+        })
+        self.assertEqual(payload["error"]["code"], "stale_precondition")
+        self.assertFalse(payload["outcome"]["write_attempted"])
+        self.assertEqual(writes, [])
+
+        payload, writes, _ = self._dispatch_embedded_batch_cancel(write_response=TimeoutError("write after dispatch"))
+        self.assertEqual(payload["error"]["code"], "write_outcome_unknown")
+        self.assertTrue(payload["outcome"]["write_attempted"])
+        self.assertEqual(writes, [{"orderIds": [17]}])
+
+        payload, writes, consumer = self._dispatch_embedded_batch_cancel(
+            preflight={"/api/v3/order": TimeoutError("read timeout")}, finalization_fails=True,
+        )
+        self.assertEqual(payload["error"]["code"], "write_outcome_unknown")
+        self.assertEqual(writes, [])
+        consumer.recover.assert_called_once()
+
+        payload, writes, _ = self._dispatch_embedded_batch_cancel()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(writes, [{"orderIds": [17]}])
+
+
+    def test_embedded_batch_cancel_treats_missing_futures_open_order_as_stale(self):
+        payload, writes, _ = self._dispatch_embedded_batch_cancel(
+            market="futures", preflight={"/capi/v3/openOrders": []},
+        )
+        self.assertEqual(payload["error"]["code"], "stale_precondition")
+        self.assertFalse(payload["outcome"]["write_attempted"])
+        self.assertEqual(writes, [])
+
+    def test_embedded_batch_cancel_treats_missing_order_status_as_a_read_error(self):
+        payload, writes, _ = self._dispatch_embedded_batch_cancel(
+            preflight={"/api/v3/order": {"orderId": 17}},
+        )
+        self.assertEqual(payload["error"]["code"], "invalid_response")
+        self.assertEqual(payload["error"]["category"], "schema")
+        self.assertFalse(payload["outcome"]["write_attempted"])
+        self.assertEqual(writes, [])
 
     def test_position_pre_read_is_not_sent_but_post_read_failure_is_unknown(self):
         from weex_mcp.trade_execution import TradeExecution

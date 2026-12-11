@@ -22,16 +22,15 @@ fallback, shadow write, or dual send is allowed.
 
 | Composition | Effective catalog | Private boundary |
 | --- | ---: | --- |
-| Default, stdio, basic serve | 13 Market | Public-only |
-| Local User, Trade off | 31 | Trusted context and credential binding |
-| Local User, Trade on | 45 | 31 reads plus 14 Direct mutations and a GrantConsumer |
-| Explicit Broker OAuth embedding | 2 OAuth tools | External Broker Host authenticates and controls access |
-| `serve`, `WEEX_MCP_PROFILE=broker_server` (`0.1.0`) | 2 OAuth tools | External Broker Host controls access, callbacks, and credential storage |
+| Standalone MCP (`standalone`): stdio or HTTP | 20 listed; 31 with an account; 45 with Trade | Partner requires a startup-bound account; HTTP requires a service token |
+| Embedded host (`embedded`): trusted Python library integration | 31 reads; 45 with Trade enabled | Trusted context, credential binding, and one-shot grant for writes |
+| Broker Cloud Deployment (`broker_server`): HTTP or Broker embedding | 22 listed; 33 with private reads; 47 with Trade | Broker Host supplies verified tenant, account and credential bindings; OAuth-only library entry still has two tools |
 
 The 38-definition non-Partner registry is a library projection, not the basic
-runtime catalog. The Broker composition is separate from Default, stdio,
-Local User, and Trader Skills. Only `serve` consults `WEEX_MCP_PROFILE`; unset
-or `default` keeps the basic Market catalog. If a Local User Spot origin is
+runtime catalog. Only `serve` consults `WEEX_MCP_PROFILE`; unset or
+`default` keeps the basic Market catalog and its existing discovery identity.
+Use `build_embedded_service` for the `embedded` identity. The current Skill
+builder retains its `local_user` identity. If a named mode's Spot origin is
 outside the Partner policy, only the Partner adapter is unavailable; the
 other tools keep their configured routes.
 
@@ -39,12 +38,14 @@ other tools keep their configured routes.
 
 | Environment variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `WEEX_SERVICE_AUTH_TOKEN` | Default `serve`: yes; Broker `serve`: optional | empty | Bearer token for `/mcp`; at least 32 printable ASCII characters without whitespace |
+| `WEEX_MCP_PROFILE` | No | `default` | HTTP mode: `standalone`, `broker_server`, or `default` (Market only) |
+| `WEEX_SERVICE_AUTH_TOKEN` | Standalone `serve`: yes; Broker `serve`: optional | empty | Bearer token for `/mcp`; at least 32 printable ASCII characters without whitespace |
 | `WEEX_MCP_BIND_HOST` | No | `127.0.0.1` | Process or Compose bind address |
 | `WEEX_MCP_PORT` | No | `8080` | Container/process listen port |
 | `WEEX_MCP_HOST_PORT` | Compose: no | `8080` | Host-published port |
 | `WEEX_MCP_CONTAINER_UID` / `WEEX_MCP_CONTAINER_GID` | Compose: no | `65532` / `65532` | Container runtime identity |
-| `WEEX_TRADE_ENABLED` | No | `false` | Used only by a private composition that actually registers Direct tools |
+| `WEEX_TRADE_ENABLED` | No | `false` | Opt in to Trade when the runtime has a private account binding |
+| `WEEX_MCP_STANDALONE_API_KEY`, `WEEX_MCP_STANDALONE_API_SECRET`, `WEEX_MCP_STANDALONE_API_PASSPHRASE` | Standalone private tools only | unset | Supply together from the process owner's secret configuration. Binds the process to one WEEX account. |
 | `WEEX_ALLOWED_ORIGINS` | No | empty | Comma-separated exact HTTP(S) browser origins |
 | `WEEX_MAX_REQUEST_BYTES` | No | `1048576` | Maximum request body size |
 | `WEEX_MARKET_TIMEOUT_SECONDS` | No | `5` | Public Market timeout |
@@ -106,16 +107,22 @@ firewall/network policy, request-body log suppression, and gateway controls.
 
 ## MCP and credential boundary
 
-Default `serve` requires `Authorization: Bearer <WEEX_SERVICE_AUTH_TOKEN>` for
+Standalone `serve` requires `Authorization: Bearer <WEEX_SERVICE_AUTH_TOKEN>` for
 `POST /mcp`. In Broker `serve`, the same check applies when a token is set.
-Basic HTTP and stdio remain public Market-only.
+Default HTTP serves Market only. Standalone lists Partner regardless of the
+account configuration; a configured standalone process gives its local
+stdio client, or an authenticated HTTP client, access to the startup-bound account.
+Partner requests in standalone and Broker use the existing origin allowlist,
+bind credentials as usual, and leave Partner permission decisions to WEEX.
 
-Private Account, Partner, and Trade tools are library compositions. A trusted
-Host creates `AuthenticatedInvocationContext`, selects the account and route,
-and supplies a credential binding resolved by its SecretProvider. No such tool
-argument may contain credential material or a credential reference.
+For multi-tenant Broker, the trusted host creates
+`AuthenticatedInvocationContext`, selects the account and route, and supplies
+a credential binding resolved by its SecretProvider. The service token is
+only a transport credential; private operations still require the verified
+invocation context. No private tool takes credentials or credential references
+in its arguments.
 
-For Direct mutations:
+For Direct mutations in an embedded host:
 
 1. Host-private prepare builds canonical arguments, preconditions, risk facts,
    reconciliation data, and binding digests.
@@ -130,6 +137,21 @@ For Direct mutations:
 
 MCP dispatch is the only grant consumer. An unknown or partial result enters
 review/reconciliation state and must not be blindly retried.
+
+Standalone and Broker modes cannot enter this Trade workflow. Tools exposed
+in those modes do not perform a Trade preview, consume a Trade grant, or run
+Trade reconciliation. Caller credentials and upstream authorization still
+apply to protected operations. Each Trade call submits the selected signed
+request once. Use the receipt as evidence of the upstream response, not as an
+independent readback. On timeout the result is unknown and is not retried.
+
+For leverage in these modes, provide the explicit cross leverage or both
+isolated leverage values (or all three values when required by the account).
+The service does not query the missing side. For a single-order cancellation
+with both IDs, the exchange order ID takes precedence. Spot single-order
+reads also prefer the exchange order ID: they send one selector and validate
+the receipt against it. Use explicit pages for order history within the upstream page limit;
+full-position TP/SL uses market execution.
 
 An embedded Host may implement `finalize_proven_rejection`, an optional
 private grant-consumer hook with the same binding fields as `finalize` and
@@ -170,7 +192,11 @@ Start the `0.1.0` candidate in Broker mode:
 WEEX_MCP_PROFILE=broker_server weex-mcp serve
 ```
 
-The profile selects the two-tool Broker composition. OAuth client settings
+The command-line profile lists Market, the seven Partner queries and the two OAuth tools.
+To enable private Account and Trade, the Broker Host calls
+`build_broker_service(settings=settings, secret_provider=provider)` and
+passes the resulting service and the Host's `context_factory` to
+`build_asgi_app`. OAuth client settings
 are request arguments. The former `WEEX_MCP_BROKER_FLOW_STORE_FACTORY`,
 `WEEX_MCP_BROKER_CLIENT_ID`, `WEEX_MCP_BROKER_CLIENT_SECRET`, and
 `WEEX_MCP_BROKER_REDIRECT_URI` are no longer read by MCP. Do not send the

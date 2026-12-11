@@ -27,6 +27,7 @@ from .invocation_context import AuthenticatedInvocationContext
 from .protocol import validate_jsonrpc_envelope
 from .reconciliation import ReconciliationResult, reconcile_prepared_mutation
 from .response import (
+    _normalize_account_ids,
     build_transport_meta,
     error_response,
     jsonrpc_error,
@@ -77,6 +78,7 @@ from .tools.partner import (
 from .tools.trade import (
     _DIRECT_PREPARE_SPECS,
     _execute_direct_mutation,
+    _execute_pure_mutation,
 )
 from .tools.trade import (
     prepare_mutation as prepare_direct_mutation,
@@ -90,6 +92,33 @@ if TYPE_CHECKING:
     from .tools.broker_oauth import BrokerOAuthWorkflow
 
 LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
+_PROFILES_WITHOUT_TRADE_WORKFLOW = frozenset({"standalone", "broker_server"})
+_NAMED_RUNTIME_PROFILES = _PROFILES_WITHOUT_TRADE_WORKFLOW | {"embedded"}
+
+
+def _validate_named_trade_registry(runtime_profile: str, registry: ToolRegistry) -> None:
+    if runtime_profile not in _NAMED_RUNTIME_PROFILES:
+        return
+    registered = [
+        tool for tool in registry.list_tools()
+        if tool["name"] in _DIRECT_PREPARE_SPECS or tool["_meta"]["com.weex/mcp"]["module"] == "trade"
+    ]
+    if not registered:
+        return
+    expected = {
+        tool["name"]: tool
+        for tool in build_default_registry(
+            enabled_modules={"trade"},
+            pure_trade=runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW,
+            allow_dual_order_ids=runtime_profile == "embedded",
+        ).list_tools()
+    }
+    for tool in registered:
+        canonical = expected.get(tool["name"])
+        if canonical is None or any(
+            tool[key] != canonical[key] for key in ("inputSchema", "outputSchema", "annotations", "_meta")
+        ):
+            raise ValueError(f"Trade tool contract does not match {runtime_profile}: {tool['name']}.")
 
 
 class McpService:
@@ -117,6 +146,7 @@ class McpService:
                 raise ValueError("The Broker OAuth runtime profile requires an explicit Broker workflow.")
         elif has_broker_tools or broker_workflow is not None:
             raise ValueError("Broker OAuth tools require the explicit Broker composition.")
+        _validate_named_trade_registry(runtime_profile, registry)
         self.settings = settings
         self.runtime_profile = runtime_profile
         self.registry = registry
@@ -138,6 +168,10 @@ class McpService:
             tools=self._effective_tools(),
         )
 
+    def _require_trade_workflow_profile(self) -> None:
+        if self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW:
+            raise ValueError("Trade workflow requires an embedded host.")
+
     def prepare_mutation(
         self,
         *,
@@ -146,6 +180,7 @@ class McpService:
         invocation_context: AuthenticatedInvocationContext,
         now_ms: int | None = None,
     ) -> PreparedMutation:
+        self._require_trade_workflow_profile()
         if not self.settings.trade_enabled:
             raise ValueError("Trade module is disabled.")
         active_now = int(time.time() * 1000) if now_ms is None else now_ms
@@ -155,6 +190,7 @@ class McpService:
             context=invocation_context,
             adapter=self.trade_adapter,
             now_ms=active_now,
+            allow_dual_cancel=self.runtime_profile == "embedded",
         )
 
     def execute_mutation(
@@ -166,6 +202,7 @@ class McpService:
         write: Callable[[PreparedMutation], dict[str, Any]],
         now: Callable[[], int] | None = None,
     ) -> dict[str, Any]:
+        self._require_trade_workflow_profile()
         active_now = now if now is not None else (lambda: int(time.time() * 1000))
         return execute_granted_mutation(
             tool_name=tool_name,
@@ -189,6 +226,7 @@ class McpService:
         invocation_context: AuthenticatedInvocationContext,
         now_ms: int | None = None,
     ) -> GrantRecovery:
+        self._require_trade_workflow_profile()
         if not isinstance(tool_name, str) or not tool_name:
             raise ValueError("tool_name must be a non-empty string.")
         if (
@@ -238,6 +276,7 @@ class McpService:
         invocation_context: AuthenticatedInvocationContext,
         now_ms: int | None = None,
     ) -> ReconciliationResult:
+        self._require_trade_workflow_profile()
         active_now = int(time.time() * 1000) if now_ms is None else now_ms
         return reconcile_prepared_mutation(
             prepared_mutation=prepared_mutation,
@@ -265,7 +304,11 @@ class McpService:
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
                 ("broker", "Broker OAuth authorization and API key binding"),
-                ("trade", "grant-authorized direct trading"),
+                (
+                    "trade",
+                    "account-authorized trading" if self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW
+                    else "grant-authorized direct trading",
+                ),
             )
             if module in modules
         ]
@@ -287,19 +330,23 @@ class McpService:
             for tool in tools
         }
         trade_present = "trade" in modules
+        pure_trade = self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW
+        adapter_ready = (
+            callable(getattr(self.trade_adapter, "_submit_pure_mutation", None)) if pure_trade
+            else not isinstance(self.trade_adapter, FailClosedTradeAdapter)
+        )
+        grant_ready = pure_trade or not isinstance(self.grant_consumer, FailClosedGrantConsumer)
         mutation_ready = (
-            trade_present
-            and not isinstance(self.trade_adapter, FailClosedTradeAdapter)
-            and not isinstance(self.grant_consumer, FailClosedGrantConsumer)
+            trade_present and adapter_ready and grant_ready
         )
         action_required = []
-        if trade_present and isinstance(self.trade_adapter, FailClosedTradeAdapter):
+        if trade_present and not adapter_ready:
             action_required.append("configure_trade_adapter")
-        if trade_present and isinstance(self.grant_consumer, FailClosedGrantConsumer):
+        if trade_present and not grant_ready:
             action_required.append("configure_execution_grant_consumer")
         return {
             "effective_tools": [tool["name"] for tool in tools],
-            "private_read_ready": bool(modules & {"account", "partner"}),
+            "private_read_ready": "account" in modules if pure_trade else bool(modules & {"account", "partner"}),
             "mutation_ready": mutation_ready,
             "action_required": action_required,
         }
@@ -335,9 +382,12 @@ class McpService:
         if is_notification:
             return None
 
+        private_catalog = self.runtime_profile == "broker_server" or (
+            self.runtime_profile == "standalone" and "account" in self.compatibility_manifest["modules"]
+        )
         catalog_cache = (
             {"cacheScope": "private", "ttlMs": 0}
-            if self.runtime_profile == "broker_server"
+            if private_catalog
             else {"cacheScope": "public", "ttlMs": 300_000}
         )
         if method == "server/discover":
@@ -542,16 +592,27 @@ class McpService:
             )
 
         result = self._dispatch_tool(name, arguments, context)
+        if (
+            self.runtime_profile in _NAMED_RUNTIME_PROFILES
+            and tool.module == "account" and result.get("ok") is True and "data" in result
+        ):
+            result = {**result, "data": _normalize_account_ids(
+                result["data"], position_records=name in {"account_get_position", "account_get_positions"},
+            )}
         return self._finish_tool(tool, arguments, context, result)
 
-    @staticmethod
     def _with_direct_invocation_rejected(
+        self,
         name: Any,
         arguments: dict[str, Any],
         result: dict[str, Any],
     ) -> dict[str, Any]:
         del arguments
-        if not isinstance(name, str) or name not in _DIRECT_PREPARE_SPECS:
+        if (
+            self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW
+            or not isinstance(name, str)
+            or name not in _DIRECT_PREPARE_SPECS
+        ):
             return result
         original_error = result.get("error")
         code = "invocation_rejected"
@@ -667,6 +728,10 @@ class McpService:
             if name == "partner_get_referral_deal_data":
                 return get_referral_deal_data(arguments, context, adapter=self.partner_adapter)
         if name in _DIRECT_PREPARE_SPECS:
+            if self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW:
+                return _execute_pure_mutation(
+                    tool_name=name, arguments=arguments, context=context, adapter=self.trade_adapter,
+                )
             return _execute_direct_mutation(
                 tool_name=name,
                 arguments=arguments,
@@ -674,6 +739,8 @@ class McpService:
                 adapter=self.trade_adapter,
                 grant_consumer=self.grant_consumer,
                 now=lambda: int(time.time() * 1000),
+                allow_dual_cancel=self.runtime_profile == "embedded",
+                report_batch_preflight_error=self.runtime_profile == "embedded",
             )
         return error_response("unknown_tool", "Unknown tool.")
 
@@ -719,6 +786,8 @@ def build_default_service(
 ) -> McpService:
     if trade_enabled is not None and not isinstance(trade_enabled, bool):
         raise ValueError("trade_enabled must be a boolean.")
+    if runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW and secret_provider is None:
+        trade_enabled = False
     if settings is None:
         settings = Settings(trade_enabled=bool(trade_enabled))
     elif trade_enabled is not None and trade_enabled != settings.trade_enabled:
@@ -735,7 +804,11 @@ def build_default_service(
             enabled_modules.add("partner")
         if trade_adapter is not None:
             enabled_modules.add("trade")
-        active_registry = build_default_registry(enabled_modules=enabled_modules)
+        active_registry = build_default_registry(
+            enabled_modules=enabled_modules,
+            pure_trade=runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW,
+            allow_dual_order_ids=runtime_profile == "embedded",
+        )
     active_secret_provider = secret_provider or UnconfiguredSecretProvider()
     active_market_adapter: MarketPriceAdapter
     if market_adapter is not None:
@@ -776,10 +849,11 @@ def build_default_service(
                 base_url=settings.spot_base_url,
                 timeout_seconds=settings.partner_timeout_seconds,
                 locale=settings.request_locale,
+                enforce_partner_capabilities=runtime_profile not in _PROFILES_WITHOUT_TRADE_WORKFLOW,
             )
         except PartnerAdapterError as exc:
-            # A valid Local User Spot route need not be a Partner origin.
-            if runtime_profile != "local_user" or exc.code != "partner_origin_invalid":
+            # A trusted host's Spot route need not be a Partner origin.
+            if runtime_profile not in {"embedded", "local_user", *_PROFILES_WITHOUT_TRADE_WORKFLOW} or exc.code != "partner_origin_invalid":
                 raise
 
     return McpService(

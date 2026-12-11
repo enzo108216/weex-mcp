@@ -215,7 +215,7 @@ class WeexBrokerOAuthAdapter:
         }
         try:
             token_payload = _decode_json(self.transport(token_request, self.timeout_seconds))
-            raise_for_weex_business_error(token_payload)
+            raise_for_weex_business_error(token_payload, allow_integer_zero=False)
             if not _is_explicit_broker_success(token_payload):
                 raise BrokerOAuthError(
                     "token_exchange_failed",
@@ -266,7 +266,7 @@ class WeexBrokerOAuthAdapter:
         }
         try:
             create_payload = _decode_json(self.transport(create_request, self.timeout_seconds))
-            raise_for_weex_business_error(create_payload)
+            raise_for_weex_business_error(create_payload, allow_integer_zero=False)
             if not _is_explicit_broker_success(create_payload):
                 raise BrokerOAuthError(
                     "api_key_creation_result_unknown",
@@ -377,7 +377,7 @@ def _is_explicit_broker_success(value: Any) -> bool:
 def _upstream_code_from_body(raw: bytes) -> str | None:
     try:
         payload = _decode_json(raw)
-        raise_for_weex_business_error(payload)
+        raise_for_weex_business_error(payload, allow_integer_zero=False)
     except WeexRestBusinessError as exc:
         return exc.safe_details()["upstream_code"]
     except Exception:

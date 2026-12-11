@@ -1057,6 +1057,33 @@ class WeexTradeRestAdapter:
             "Trade request is missing a resolved credential.",
         )
 
+    def _submit_pure_mutation(
+        self,
+        *,
+        action: str,
+        arguments: dict[str, Any],
+        credential: ResolvedWeexCredential,
+        context: AuthenticatedInvocationContext,
+    ) -> Any:
+        """Sign and submit the selected upstream request without running the preview workflow."""
+        binding = build_trade_request_binding(
+            action, arguments, futures_base_url=self.futures_base_url,
+        )
+        credential = self._credential_for_request(credential, context)
+        query = {str(key): str(value) for key, value in binding["query"].items()}
+        body = binding["body"]
+        return self._request(
+            market=binding["market"],
+            method=binding["method"],
+            path=binding["path"],
+            query=query,
+            body=body,
+            credential=credential,
+            mutation_action=action,
+            mutation_details=_mutation_identity_details(action=action, request_binding=body or query),
+            retain_batch_receipts=action in {"batch_order", "batch_cancel"},
+        )
+
     def _request(
         self,
         *,
@@ -1068,6 +1095,7 @@ class WeexTradeRestAdapter:
         credential: Any,
         mutation_action: str | None = None,
         mutation_details: dict[str, Any] | None = None,
+        retain_batch_receipts: bool = False,
     ) -> Any:
         base_url = self.spot_base_url if market == "spot" else self.futures_base_url
         prepared = _prepare_signed_request(
@@ -1099,7 +1127,7 @@ class WeexTradeRestAdapter:
             if mutation_action is None:
                 raise
             official_origin = SPOT_BASE_URL if market == "spot" else FUTURES_BASE_URL
-            raise _mutation_http_error(
+            error, error_payload = _mutation_http_error(
                 exc,
                 action=mutation_action,
                 details=mutation_details,
@@ -1110,7 +1138,18 @@ class WeexTradeRestAdapter:
                     and base_url in (official_origin, f"{official_origin}:443")
                     and exc.geturl() == prepared["url"]
                 ),
-            ) from exc
+            )
+            if retain_batch_receipts and _has_batch_receipts(error_payload, market=market):
+                raise _mutation_unknown_error(
+                    message="WEEX returned batch receipts with an HTTP error.",
+                    details=error.details,
+                ) from WeexRestBusinessError(
+                    code="upstream_error",
+                    message="WEEX returned batch receipts with an HTTP error.",
+                    payload=error_payload,
+                    http_status=exc.code,
+                )
+            raise error from exc
         except TradeMutationError:
             raise
         except Exception as exc:
@@ -1146,6 +1185,10 @@ class WeexTradeRestAdapter:
             if mutation_action is None:
                 raise
             details = _merge_safe_details(mutation_details, **exc.safe_details())
+            if retain_batch_receipts and _has_batch_receipts(payload, market=market):
+                raise _mutation_unknown_error(
+                    message="WEEX returned batch receipts with a business error.", details=details,
+                ) from exc
             if mutation_action == "batch_order" and not _is_confirmed_batch_order_rejection(payload):
                 raise _mutation_unknown_error(
                     message="WEEX batch order response did not confirm a rejection.", details=details,
@@ -1389,6 +1432,7 @@ def _build_direct_prepare_facts(
                 market=market,
                 conditional=False,
                 identity=identity,
+                batch_cancel=True,
             )
             state_items.append({"request_identity": identity, "status": status})
             risk_items.append({"request_identity": identity, "status": status})
@@ -1832,6 +1876,7 @@ def _read_order_status(
     market: str,
     conditional: bool,
     identity: dict[str, str],
+    batch_cancel: bool = False,
 ) -> str:
     paginated_list = conditional or (
         market == "futures" and "client_order_id" in identity
@@ -1874,6 +1919,12 @@ def _read_order_status(
             matches.extend(page_matches)
             if matches:
                 break
+        if not matches and batch_cancel:
+            raise WeexRestBusinessError(
+                code="stale_precondition",
+                message="WEEX order is no longer in the open orders.",
+                payload=last_payload,
+            )
         if len(matches) != 1:
             raise WeexRestBusinessError(
                 code="invalid_response",
@@ -1921,6 +1972,12 @@ def _read_order_status(
         or data.get("algoStatus")
         or ""
     ).strip().upper()
+    if not status and batch_cancel:
+        raise WeexRestBusinessError(
+            code="invalid_response",
+            message="WEEX order state did not contain a status.",
+            payload=payload,
+        )
     mutable_statuses = (
         {"NEW", "PENDING", "UNTRIGGERED"}
         if conditional
@@ -3248,6 +3305,8 @@ def _normalize_cancel_confirm_result(
         )
     requested_order_id = _optional_str(request_query.get("orderId"))
     requested_client_order_id = _optional_str(request_query.get("origClientOrderId"))
+    # OpenAPI uses the exchange order ID when both IDs are supplied.
+    order_id_takes_precedence = requested_order_id is not None and requested_client_order_id is not None
     if requested_order_id and returned_order_id != requested_order_id:
         raise WeexRestBusinessError(
             code="invalid_response",
@@ -3260,13 +3319,13 @@ def _normalize_cancel_confirm_result(
             message="WEEX cancel response did not contain a requested order identity.",
             payload=payload,
         )
-    if returned_client_order_id and returned_client_order_id != requested_client_order_id:
+    if not order_id_takes_precedence and returned_client_order_id and returned_client_order_id != requested_client_order_id:
         raise WeexRestBusinessError(
             code="invalid_response",
             message="WEEX cancel response did not match the requested client order ID.",
             payload=payload,
         )
-    if market == "futures" and requested_client_order_id and not returned_client_order_id:
+    if market == "futures" and not order_id_takes_precedence and requested_client_order_id and not returned_client_order_id:
         raise WeexRestBusinessError(
             code="invalid_response",
             message="WEEX futures cancel response lacked the requested client order ID.",
@@ -3274,7 +3333,7 @@ def _normalize_cancel_confirm_result(
         )
     return {
         "exchange_order_id": returned_order_id,
-        "client_order_id": returned_client_order_id or requested_client_order_id,
+        "client_order_id": returned_client_order_id or (None if order_id_takes_precedence else requested_client_order_id),
         "status": "canceled",
         "success": True,
         **(
@@ -3432,6 +3491,13 @@ def _extract_result_items(payload: Any, *, container: str | None = None) -> list
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise WeexRestBusinessError(code="invalid_response", message="WEEX mutation response was not a valid item list.", payload=payload)
     return data
+
+
+def _has_batch_receipts(payload: Any, *, market: str) -> bool:
+    try:
+        return bool(_extract_result_items(payload, container="orderList" if market == "spot" else None))
+    except WeexRestBusinessError:
+        return False
 
 
 def _normalized_item_result(
@@ -3854,7 +3920,7 @@ def _is_confirmed_batch_order_rejection(payload: Any) -> bool:
 
 def _mutation_http_error(
     exc: HTTPError, *, action: str, details: dict[str, Any] | None, verify_prewrite_denial: bool = False,
-) -> TradeMutationError:
+) -> tuple[TradeMutationError, Any]:
     error_body = exc.read()
     upstream_code = f"http_{exc.code}"
     explicit_rejection = False
@@ -3897,7 +3963,7 @@ def _mutation_http_error(
         and isinstance(payload["msg"], str)
         and payload["msg"].strip()
     ):
-        return _ProvenPrewriteRejection(upstream_code=str(denial_code), details=safe_details)
+        return _ProvenPrewriteRejection(upstream_code=str(denial_code), details=safe_details), payload
     message = (
         "WEEX explicitly rejected the mutation."
         if outcome_class == "definitive_rejection"
@@ -3909,7 +3975,7 @@ def _mutation_http_error(
         outcome_class=outcome_class,
         write_attempted=True,
         details=safe_details,
-    )
+    ), None if duplicate_field else payload
 
 
 def _mutation_unknown_error(

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, TextIO
 
 from .protocol import validate_jsonrpc_envelope, validate_modern_request_metadata
 from .response import jsonrpc_error
-from .service import LEGACY_PROTOCOL_VERSIONS, McpService, build_default_service
+from .service import LEGACY_PROTOCOL_VERSIONS, McpService
 from .settings import Settings
+from .standalone import build_standalone_service
 
 
 def run_stdio_server(
@@ -18,7 +20,15 @@ def run_stdio_server(
 ) -> int:
     """Serve newline-delimited MCP JSON-RPC without storing business state."""
 
-    active_service = service or build_default_service(settings=Settings.from_environment())
+    context_factory = None
+    if service is None:
+        active_service, context_factory = build_standalone_service(
+            settings=Settings.from_environment(),
+            environ=os.environ,
+            local_process=True,
+        )
+    else:
+        active_service = service
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
     protocol_version: str | None = None
@@ -44,6 +54,7 @@ def run_stdio_server(
                 else:
                     response = active_service.handle_jsonrpc(
                         request,
+                        context=context_factory() if context_factory is not None else None,
                         protocol_version=protocol_version,
                     )
                 negotiated = _negotiated_protocol_version(request, response)

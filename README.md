@@ -26,17 +26,17 @@ use are not authorized.
 
 ## Capabilities
 
-- Basic `build_default_service`, stdio, and HTTP serve expose 13 public Market
-  tools. A Trade environment flag does not add private tools to those entry
-  points.
-- Local User with Trade off exposes 31 read tools: 13 Market, 11 Account, and
+- All three modes support Market, Account, Trade and the seven Partner queries.
+  Standalone stdio and HTTP list 13 public Market and 7 Partner tools, plus
+  11 Account tools when an account is configured and 14 Trade tools when enabled.
+- Embedded mode with Trade off exposes 31 read tools: 13 Market, 11 Account, and
   7 Partner.
-- A fully composed Local User Host with Trade on exposes 45 tools: the 31 read
+- A trusted embedded host with Trade on exposes 45 tools: the 31 read
   tools plus 14 Direct mutation tools.
 - The library registry without Partner has 38 definitions. This is a library
   projection, not the basic runtime catalog.
-- The Broker composition exposes two OAuth tools. Default HTTP, stdio,
-  and Local User do not expose them.
+- Broker mode adds two OAuth tools. Private Account, Partner and Trade require a
+  Broker host that binds each authenticated request to a WEEX account.
 - Private tools accept no public credential, confirmation, environment, or
   delegated-reference fields. A trusted Host supplies identity, account,
   credential, and execution-grant bindings out of band.
@@ -94,69 +94,80 @@ python -m pip install -e '.[dev,server]'
 
 ## Runtime modes
 
-### Default stdio transport
+Only embedded hosts use the Trade workflow: preview preparation, execution
+grants, and reconciliation. Standalone and Broker tools do not attach that
+workflow to a call. Each of their Trade tools signs and submits one request
+without querying before or after it, or retrying a write. A successful call
+returns the upstream receipt; it does not independently verify fulfillment.
+The Broker OAuth flow retains its existing behavior.
+
+Standalone and Broker list the seven Partner queries by mode. They still
+require a bound account to sign the request, with no Partner permission probe.
+WEEX decides whether the bound key can use the query. The Partner origin
+allowlist and existing embedded behavior remain in force.
+
+### Standalone MCP (`standalone`)
 
 ```bash
 weex-mcp stdio
 ```
 
-The default stdio catalog is public-only and contains 13 Market tools.
+Stdio uses the standalone mode. To serve it over HTTP:
 
-### Embedded service
-
-```python
-from weex_mcp.service import build_default_service
-
-service = build_default_service()
+```bash
+export WEEX_SERVICE_AUTH_TOKEN='replace-with-at-least-32-random-ascii-characters'
+WEEX_MCP_PROFILE=standalone weex-mcp serve --port 8080 --workers 1
 ```
 
-Applications can expose the service through ASGI:
+Leaving the HTTP profile unset or setting it to `default` preserves the
+Market-only catalog and its existing discovery identity. HTTP binds to
+`127.0.0.1` by default, with health endpoints at `/healthz` and `/readyz`.
 
-```python
-from weex_mcp.asgi_app import build_asgi_app
+For private use, set all three startup variables `WEEX_MCP_STANDALONE_API_KEY`,
+`WEEX_MCP_STANDALONE_API_SECRET`, and `WEEX_MCP_STANDALONE_API_PASSPHRASE`
+from the process owner's secret configuration. Each instance uses one
+account. Set `WEEX_TRADE_ENABLED=true` to also expose its Trade tools.
+HTTP callers that hold the service token can use that configured account;
+keep this token within the intended client boundary.
 
-app = build_asgi_app(service=service)
-```
+For a custom ASGI application with only public tools, use
+`weex_mcp.service.build_default_service()` and pass its result to
+`weex_mcp.asgi_app.build_asgi_app(service=service)`.
 
-### Local User composition
+### Embedded host (`embedded`)
 
-A trusted local Host uses `weex_mcp.local.build_local_user_service` and
-injects its own SecretProvider, authenticated invocation context, private
-adapters, and GrantConsumer. Trade-off exposes 31 tools; Trade-on exposes 45.
+A trusted Python host uses `weex_mcp.local.build_embedded_service` and
+supplies its own SecretProvider, authenticated invocation context, and
+GrantConsumer for Trade. Trade-off exposes 31 tools; Trade-on exposes 45.
+The paired official Skill uses `build_embedded_service`. The older
+`build_local_user_service` retains its existing discovery identity for
+applications pinned to that contract.
 
 `weex_mcp.local.describe_request` is a library-only API for redacted,
-side-effect-free request descriptions. It is not an MCP tool and does not read
-Host secrets or open a network connection.
+side-effect-free request descriptions. Pass `runtime_profile="embedded"` to
+describe an embedded tool call with the matching input schema. It is not an
+MCP tool and does not read Host secrets or open a network connection.
 
-### Broker OAuth composition
+### Broker Cloud Deployment (`broker_server`)
 
 Embed the two tools with `weex_mcp.broker.build_broker_oauth_service`. OAuth
 client parameters are passed per request. The Broker Host controls access,
 validates callbacks, and stores credentials. See the
 [Broker OAuth contract](DEPLOYMENT.md#broker-oauth-embedding).
 
-### Standalone HTTP service
-
-Leaving `WEEX_MCP_PROFILE` unset or setting it to `default` exposes the 13
-Market tools and requires `WEEX_SERVICE_AUTH_TOKEN`:
-
-```bash
-export WEEX_SERVICE_AUTH_TOKEN='replace-with-at-least-32-random-ascii-characters'
-weex-mcp serve --port 8080 --workers 1
-```
-
-The process binds to `127.0.0.1` by default. Health endpoints are
-`/healthz` and `/readyz`.
-
-To serve only the two Broker OAuth tools:
+To list Market, Partner and the two Broker OAuth tools:
 
 ```bash
 WEEX_MCP_PROFILE=broker_server weex-mcp serve
 ```
 
-No storage factory or OAuth client environment variables are required.
-`WEEX_SERVICE_AUTH_TOKEN` is optional and enforced when configured. This
-profile applies only to `serve`. See [Broker deployment](DEPLOYMENT.md#broker-oauth-serve-configuration).
+To add the private base tools, compose
+`weex_mcp.broker.build_broker_service(settings=settings, secret_provider=provider)`
+with `build_asgi_app(service=service, context_factory=verified_context)`.
+The Broker host must verify the caller before supplying the tenant, account,
+and credential binding. The service token alone does not grant access to
+private tools. Trade is separately enabled by the host.
+See [Broker deployment](DEPLOYMENT.md#broker-oauth-serve-configuration).
 
 ### Docker Compose
 
@@ -224,7 +235,7 @@ boundary manifest. Hosts should validate tool names, `tool_set_digest`,
 | --- | ---: | --- |
 | Market | 13 | Public reads |
 | Account | 11 | Trusted Host context and credential binding |
-| Partner | 7 | Local User read-only composition |
+| Partner | 7 | Read-only queries using the bound account |
 | Trade | 14 | Direct mutation plus Host-private prepare/reconcile and one-shot grant |
 | Broker OAuth | 2 | Explicit Broker embedding or Broker `serve` profile |
 

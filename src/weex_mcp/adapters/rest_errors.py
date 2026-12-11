@@ -64,11 +64,11 @@ SUCCESS_CODES = {"0", "00000", "SUCCESS", "success", "OK", "ok"}
 _BUSINESS_CONTAINER_KEYS = ("data", "result", "response", "payload", "body")
 
 
-def raise_for_weex_business_error(payload: Any) -> None:
+def raise_for_weex_business_error(payload: Any, *, allow_integer_zero: bool = True) -> None:
     http_status = payload.http_status if isinstance(payload, WeexRestPayload) else None
     raw_payload = payload.payload if isinstance(payload, WeexRestPayload) else payload
     if http_status is not None and not 200 <= http_status < 300:
-        error = _find_business_error(raw_payload)
+        error = _find_business_error(raw_payload, allow_integer_zero=allow_integer_zero)
         if error is not None:
             code, message = error
         else:
@@ -82,7 +82,7 @@ def raise_for_weex_business_error(payload: Any) -> None:
         )
     if not isinstance(raw_payload, dict):
         return
-    error = _find_business_error(raw_payload)
+    error = _find_business_error(raw_payload, allow_integer_zero=allow_integer_zero)
     if error is None:
         return
     code, message = error
@@ -135,7 +135,7 @@ def add_http_status(result: dict[str, Any], value: Any) -> dict[str, Any]:
     return result
 
 
-def _find_business_error(value: Any) -> tuple[str, str] | None:
+def _find_business_error(value: Any, *, allow_integer_zero: bool) -> tuple[str, str] | None:
     if isinstance(value, dict):
         if value.get("success") is False:
             return (
@@ -144,12 +144,12 @@ def _find_business_error(value: Any) -> tuple[str, str] | None:
             )
         if "code" in value:
             raw_code = value["code"]
-            code = str(raw_code) if type(raw_code) is int else str(raw_code or "")
+            code = "0" if allow_integer_zero and type(raw_code) is int and raw_code == 0 else str(raw_code or "")
             if code not in SUCCESS_CODES:
                 return (code, str(value.get("msg") or value.get("message") or "WEEX API returned an error."))
         for key in _BUSINESS_CONTAINER_KEYS:
             if key in value:
-                nested_error = _find_business_error(value[key])
+                nested_error = _find_business_error(value[key], allow_integer_zero=allow_integer_zero)
                 if nested_error is not None:
                     return nested_error
     # Lists are resource containers (orders, trades, depth, etc.).  Their

@@ -7,6 +7,33 @@ from typing import Any
 
 from .audit import redact_secrets
 
+_ACCOUNT_EXCHANGE_ID_FIELDS = frozenset({
+    "orderId", "order_id", "positionId", "position_id", "isolatedPositionId", "isolated_position_id",
+    "algoId", "algo_id", "actualOrderId", "actual_order_id", "separatedOpenOrderId", "separated_open_order_id",
+})
+
+
+def _json_safe_exchange_id(value: Any) -> Any:
+    return str(value) if type(value) is int and abs(value) > 2**53 - 1 else value
+
+
+def _normalize_account_ids(value: Any, *, position_records: bool = False) -> Any:
+    """Keep known exchange identifiers exact across the JSON boundary."""
+    if isinstance(value, list):
+        return [_normalize_account_ids(item) for item in value]
+    if isinstance(value, dict):
+        result = {
+            key: _json_safe_exchange_id(item) if key in _ACCOUNT_EXCHANGE_ID_FIELDS else _normalize_account_ids(item)
+            for key, item in value.items()
+        }
+        positions = result.get("positions")
+        if position_records and isinstance(positions, list):
+            for item in positions:
+                if isinstance(item, dict) and "id" in item:
+                    item["id"] = _json_safe_exchange_id(item["id"])
+        return result
+    return value
+
 
 def ok_response(**fields: Any) -> dict[str, Any]:
     result: dict[str, Any] = {"ok": True}

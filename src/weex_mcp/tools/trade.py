@@ -3,11 +3,13 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from typing import Any
+from urllib.error import HTTPError, URLError
 
-from ..adapters.rest_errors import WeexRestBusinessError
+from ..adapters.rest_errors import SUCCESS_CODES, WeexRestBusinessError
 from ..adapters.trade_guard import (
     TradeAdapterError,
     TradeGuardAdapter,
+    TradeMutationError,
     mutation_outcome,
     safe_outcome_identity,
 )
@@ -16,7 +18,7 @@ from ..invocation_context import (
     AuthenticatedInvocationContext,
     CredentialBinding,
 )
-from ..response import direct_tool_response, error_response
+from ..response import direct_tool_response, error_response, ok_response
 from ..secret_provider import (
     ResolvedWeexCredential,
     SecretProviderError,
@@ -302,6 +304,7 @@ def prepare_mutation(
     context: AuthenticatedInvocationContext,
     adapter: TradeGuardAdapter,
     now_ms: int,
+    allow_dual_cancel: bool = False,
 ) -> PreparedMutation:
     return _prepare_direct_execution(
         tool_name=tool_name,
@@ -309,6 +312,7 @@ def prepare_mutation(
         context=context,
         adapter=adapter,
         now_ms=now_ms,
+        allow_dual_cancel=allow_dual_cancel,
     )[0]
 
 
@@ -319,11 +323,13 @@ def _prepare_direct_execution(
     context: AuthenticatedInvocationContext,
     adapter: TradeGuardAdapter,
     now_ms: int,
+    allow_dual_cancel: bool = False,
+    on_read_failure: Callable[[Exception], None] | None = None,
 ) -> tuple[PreparedMutation, TradeExecution, ResolvedWeexCredential]:
     spec = _DIRECT_PREPARE_SPECS.get(tool_name)
     if spec is None:
         raise PreparedMutationError("unknown direct mutation tool")
-    _validate_direct_arguments(tool_name, arguments)
+    _validate_direct_arguments(tool_name, arguments, allow_dual_cancel=allow_dual_cancel)
     direct_action, legacy_action, required_fields, preview_method = spec
     if tool_name == "trade_close_positions" and callable(
         getattr(adapter, "_preview_direct_close_positions", None)
@@ -344,6 +350,7 @@ def _prepare_direct_execution(
             tool_name == "trade_close_positions"
             and arguments.get("scope") == "all"
         ),
+        on_read_failure=on_read_failure,
     )
     if isinstance(prepared, dict):
         error_value = prepared.get("error")
@@ -420,23 +427,41 @@ def _execute_direct_mutation(
     adapter: TradeGuardAdapter,
     grant_consumer: GrantConsumer,
     now: Callable[[], int],
+    allow_dual_cancel: bool = False,
+    report_batch_preflight_error: bool = False,
 ) -> dict[str, Any]:
     prepared_state: dict[str, Any] = {}
     adapter_state: dict[str, Any] = {}
+    preflight_error: dict[str, Any] | None = None
 
     def capture_issued(issued: Any) -> None:
         mutation = getattr(issued, "prepared_mutation", None)
         if isinstance(mutation, PreparedMutation):
             prepared_state["original_mutation"] = mutation
 
+    def capture_read_failure(exc: Exception) -> None:
+        nonlocal preflight_error
+        preflight_error = _batch_cancel_read_error(exc)
+
     def final_prepare() -> PreparedMutation:
-        mutation, execution, credential = _prepare_direct_execution(
-            tool_name=tool_name,
-            arguments=arguments,
-            context=context,
-            adapter=adapter,
-            now_ms=now(),
+        now_ms = now()
+        on_read_failure = (
+            capture_read_failure if report_batch_preflight_error and tool_name == "trade_cancel_batch_orders" else None
         )
+        try:
+            mutation, execution, credential = _prepare_direct_execution(
+                tool_name=tool_name,
+                arguments=arguments,
+                context=context,
+                adapter=adapter,
+                now_ms=now_ms,
+                allow_dual_cancel=allow_dual_cancel,
+                on_read_failure=on_read_failure,
+            )
+        except (WeexRestBusinessError, TimeoutError, URLError) as exc:
+            if on_read_failure is not None:
+                on_read_failure(exc)
+            raise
         prepared_state["execution"] = execution
         prepared_state["credential"] = credential
         prepared_state["mutation"] = mutation
@@ -493,7 +518,7 @@ def _execute_direct_mutation(
         if isinstance(mutation, PreparedMutation)
         else None
     )
-    return direct_tool_response(
+    response = direct_tool_response(
         tool_name=tool_name,
         arguments=arguments,
         outcome=outcome,
@@ -509,6 +534,183 @@ def _execute_direct_mutation(
             else None
         ),
     )
+    # The read diagnostic must not override an unproven grant settlement.
+    if preflight_error is not None and outcome == _direct_execution_outcome("not_sent", False):
+        response["error"] = preflight_error
+    return response
+
+
+def _batch_cancel_read_error(failure: Exception) -> dict[str, Any] | None:
+    category = "transport"
+    if isinstance(failure, WeexRestBusinessError):
+        if failure.code == "stale_precondition":
+            return None
+        code = failure.safe_details()["upstream_code"]
+        if code == "invalid_response":
+            category = "schema"
+        elif re.fullmatch(r"http_[0-9]{3}", code) is None:
+            category = "upstream_rejection"
+    elif isinstance(failure, HTTPError):
+        code = f"http_{failure.code}"
+    elif isinstance(failure, TimeoutError) or (
+        isinstance(failure, URLError) and isinstance(failure.reason, TimeoutError)
+    ):
+        code = "read_timeout"
+    elif isinstance(failure, URLError):
+        code = "read_transport_error"
+    else:
+        return None
+    return {
+        "code": code,
+        "message": "The batch cancellation was not sent because the WEEX preflight read failed.",
+        "category": category,
+        "retryable": False,
+    }
+
+
+def _execute_pure_mutation(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    context: AuthenticatedInvocationContext,
+    adapter: TradeGuardAdapter,
+) -> dict[str, Any]:
+    spec = _DIRECT_PREPARE_SPECS.get(tool_name)
+    if spec is None:
+        return error_response("unknown_tool", "Unknown tool.")
+    submit = getattr(adapter, "_submit_pure_mutation", None)
+    if not callable(submit):
+        return error_response("adapter_not_configured", "Trade adapter cannot submit a standalone mutation.")
+    action = spec[1]
+    try:
+        _validate_direct_arguments(tool_name, arguments, allow_dual_cancel=True)
+        wire_arguments = _legacy_prepare_arguments(tool_name=tool_name, arguments=arguments)
+        if tool_name == "trade_update_leverage" and not _has_explicit_leverage(wire_arguments):
+            return error_response(
+                "invalid_arguments", "Trade tools without preview require explicit leverage fields.",
+            )
+        credential = _resolve_adapter_credential(
+            adapter,
+            arguments=wire_arguments,
+            action=action,
+            context=context,
+            require_account_details=False,
+        )
+    except SecretProviderError as exc:
+        return error_response(exc.code, exc.safe_message())
+    except TradeAdapterError as exc:
+        return error_response(exc.code, "Trade adapter could not resolve the request credential.")
+    except ValueError:
+        return error_response("invalid_arguments", "Trade arguments do not match the upstream request.")
+    credential_values = tuple(sorted(
+        (credential.api_key, credential.api_secret, credential.api_passphrase),
+        key=len,
+        reverse=True,
+    ))
+    try:
+        payload = submit(
+            action=action,
+            arguments=wire_arguments,
+            credential=credential,
+            context=context,
+        )
+    except SecretProviderError as exc:
+        return error_response(exc.code, exc.safe_message())
+    except TradeMutationError as exc:
+        details: dict[str, Any] = {
+            field: exc.details[field] for field in ("upstream_code", "http_status") if field in exc.details
+        }
+        cause = exc.__cause__
+        if action in {"batch_order", "batch_cancel"} and isinstance(cause, WeexRestBusinessError):
+            # An aggregate rejection can still contain per-item receipts.
+            if isinstance(cause.payload, (dict, list)):
+                details["upstream_result"] = ok_response(data=_safe_pure_trade_data(cause.payload, credential_values))["data"]
+        details = _safe_pure_trade_data(details, credential_values)
+        if exc.outcome_class == "unknown":
+            return error_response(
+                "write_outcome_unknown", "WEEX trade result is unknown; do not retry automatically.",
+                details=details or None,
+            )
+        message = (
+            "WEEX explicitly rejected the trade request."
+            if exc.outcome_class == "definitive_rejection"
+            else "The trade request was not sent."
+        )
+        return error_response(exc.code, message, details=details or None)
+    except ValueError:
+        return error_response("invalid_arguments", "Trade arguments do not match the upstream request.")
+    except Exception:
+        return error_response(
+            "write_outcome_unknown", "WEEX trade result is unknown; do not retry automatically.",
+        )
+    return _pure_trade_response(
+        action=action, arguments=arguments, payload=payload, credential_values=credential_values,
+    )
+
+
+def _pure_trade_response(
+    *, action: str, arguments: dict[str, Any], payload: Any, credential_values: tuple[str, ...],
+) -> dict[str, Any]:
+    unknown = "WEEX trade result is unknown; do not retry automatically."
+    if not isinstance(payload, (dict, list)) or payload == {}:
+        return error_response("write_outcome_unknown", unknown)
+
+    data = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if action == "order":
+        order_id = data.get("orderId") if isinstance(data, dict) else None
+        if not (
+            (type(order_id) is int and order_id > 0)
+            or (isinstance(order_id, str) and order_id != "0" and _CANONICAL_ORDER_ID_RE.fullmatch(order_id))
+        ):
+            return error_response("write_outcome_unknown", unknown)
+
+    projected = ok_response(data=_safe_pure_trade_data(payload, credential_values))
+    rows = data.get("orderList") if isinstance(data, dict) else data
+    if isinstance(rows, list):
+        empty_allowed = action == "cancel_scope" or (
+            action == "close_positions" and arguments.get("scope") in {"symbol", "all"}
+        )
+        details = {"upstream_result": projected["data"]}
+        if (not rows and not empty_allowed) or any(not isinstance(item, dict) or not item for item in rows):
+            return error_response("write_outcome_unknown", unknown, details=details)
+        if any(_pure_trade_item_failed(item) for item in rows):
+            return error_response(
+                "upstream_error", "WEEX reported a failed trade item; see the upstream results.",
+                details=details,
+            )
+    return projected
+
+
+def _pure_trade_item_failed(item: dict[str, Any]) -> bool:
+    if item.get("success") is False:
+        return True
+    for name in ("errorCode", "code"):
+        value = item.get(name)
+        if type(value) in (str, int) and (code := str(value).strip()) and code not in SUCCESS_CODES:
+            return True
+    return False
+
+
+_PURE_TRADE_ID_FIELDS = frozenset({"orderId", "successOrderId", "positionId", "isolatedPositionId", "algoId"})
+_MAX_SAFE_JSON_INTEGER = 2**53 - 1
+
+
+def _safe_pure_trade_data(value: Any, credential_values: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        for secret in credential_values:
+            value = value.replace(secret, "[REDACTED]")
+        return value
+    if isinstance(value, list):
+        return [_safe_pure_trade_data(item, credential_values) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                str(item) if key in _PURE_TRADE_ID_FIELDS and type(item) is int and abs(item) > _MAX_SAFE_JSON_INTEGER
+                else _safe_pure_trade_data(item, credential_values)
+            )
+            for key, item in value.items()
+        }
+    return value
 
 
 def _validated_direct_adapter_outcome(
@@ -586,6 +788,8 @@ def _direct_execution_outcome(
 def _validate_direct_arguments(
     tool_name: str,
     arguments: dict[str, Any],
+    *,
+    allow_dual_cancel: bool = False,
 ) -> None:
     if not isinstance(arguments, dict):
         raise PreparedMutationError("direct mutation arguments must be an object")
@@ -669,7 +873,11 @@ def _validate_direct_arguments(
     if tool_name == "trade_place_order":
         _validate_direct_order(arguments, market=market, nested=False)
     elif tool_name == "trade_cancel_order":
-        _require_exactly_one(arguments, "order_id", "client_order_id")
+        if allow_dual_cancel:
+            if "order_id" not in arguments and "client_order_id" not in arguments:
+                raise PreparedMutationError("order_id or client_order_id is required")
+        else:
+            _require_exactly_one(arguments, "order_id", "client_order_id")
     elif tool_name == "trade_update_leverage":
         explicit = {
             "cross_leverage",
@@ -1839,6 +2047,7 @@ def _prepare_execution(
     required_fields: tuple[str, ...],
     preview_method: str,
     allow_empty_close_positions: bool = False,
+    on_read_failure: Callable[[Exception], None] | None = None,
 ) -> tuple[TradeExecution, ResolvedWeexCredential, CredentialBinding] | dict[str, Any]:
     credential = context.credential_binding
     if credential is None:
@@ -1942,6 +2151,8 @@ def _prepare_execution(
     except SecretProviderError as exc:
         return error_response(exc.code, exc.safe_message(), audit=audit)
     except WeexRestBusinessError as exc:
+        if on_read_failure is not None:
+            on_read_failure(exc)
         return error_response(
             "upstream_error",
             "WEEX trade API returned an error.",
@@ -1951,6 +2162,8 @@ def _prepare_execution(
     except ValueError as exc:
         return error_response("invalid_arguments", str(exc), audit=audit)
     except Exception as exc:
+        if on_read_failure is not None and isinstance(exc, (TimeoutError, URLError)):
+            on_read_failure(exc)
         return error_response(
             "upstream_error",
             "Trade adapter failed before returning a preview result.",
@@ -1973,6 +2186,7 @@ def _resolve_adapter_credential(
     arguments: dict[str, Any],
     action: str,
     context: AuthenticatedInvocationContext,
+    require_account_details: bool = True,
 ) -> ResolvedWeexCredential:
     resolver = getattr(adapter, "resolve_credential", None)
     if not callable(resolver):
@@ -1983,6 +2197,7 @@ def _resolve_adapter_credential(
             required_capabilities=_required_trade_capabilities(
                 action=action,
                 arguments=arguments,
+                require_account_details=require_account_details,
             ),
         )
     except (TradeAdapterError, SecretProviderError, ValueError):
@@ -2002,6 +2217,7 @@ def _required_trade_capabilities(
     *,
     action: str,
     arguments: dict[str, Any],
+    require_account_details: bool = True,
 ) -> frozenset[str]:
     market = str(arguments.get("market") or "").strip().lower()
     if market == "contract":
@@ -2016,7 +2232,7 @@ def _required_trade_capabilities(
         raise ValueError("Trade action has no Host capability mapping.")
     upstream = "spotTrading" if market == "spot" else "futuresTrading"
     capabilities = {f"trade.{market}.{direct_action}", upstream}
-    if direct_action in _ACCOUNT_DETAILS_ACTIONS:
+    if require_account_details and direct_action in _ACCOUNT_DETAILS_ACTIONS:
         capabilities.add("accountDetails")
     return frozenset(capabilities)
 

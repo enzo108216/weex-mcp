@@ -242,6 +242,7 @@ class WeexPartnerRestAdapter:
         locale: str = "en-US",
         transport: PreparedTransport | None = None,
         time_func: Callable[[], float] | None = None,
+        enforce_partner_capabilities: bool = True,
     ) -> None:
         self.base_url, self.environment = _classify_partner_origin(base_url)
         if (
@@ -254,6 +255,7 @@ class WeexPartnerRestAdapter:
         if not isinstance(locale, str) or not locale:
             raise ValueError("locale must be a non-empty string.")
         self.secret_provider = secret_provider
+        self.enforce_partner_capabilities = enforce_partner_capabilities
         self.timeout_seconds = float(timeout_seconds)
         self.locale = locale
         self.transport = transport or _default_transport
@@ -417,12 +419,14 @@ class WeexPartnerRestAdapter:
         endpoint = _ENDPOINTS[endpoint_name]
         if (endpoint.method == "GET" and body) or (endpoint.method == "POST" and query):
             raise PartnerAdapterError("partner_contract_error", category="local_policy")
+        required = (
+            frozenset({_HOST_CAPABILITIES[endpoint_name], "accountDetails"})
+            if self.enforce_partner_capabilities else frozenset()
+        )
         credential = resolve_bound_credential(
             self.secret_provider,
             invocation_context=context,
-            required_capabilities=frozenset(
-                {_HOST_CAPABILITIES[endpoint_name], "accountDetails"}
-            ),
+            required_capabilities=required,
         )
         query_string = urlencode(query, doseq=True)
         body_string = json.dumps(body, ensure_ascii=False, separators=(",", ":")) if endpoint.method == "POST" else ""

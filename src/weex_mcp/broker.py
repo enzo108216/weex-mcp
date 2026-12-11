@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
+from .adapters.account import AccountAdapter
 from .adapters.broker_oauth import BrokerOAuthAdapter, WeexBrokerOAuthAdapter
+from .adapters.trade_guard import TradeGuardAdapter
+from .secret_provider import SecretProvider
 from .service import McpService, build_default_service
 from .settings import Settings
-from .tool_registry import ToolDefinition, ToolRegistry
+from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
 from .tools.broker_oauth import BrokerOAuthWorkflow
 
-__all__ = ["build_broker_oauth_service"]
+__all__ = ["build_broker_oauth_service", "build_broker_service"]
 
 
 def build_broker_oauth_service(
@@ -17,21 +20,57 @@ def build_broker_oauth_service(
     adapter: BrokerOAuthAdapter | None = None,
 ) -> McpService:
     """Build the stateless OAuth-only service for an explicit Broker Host."""
-    workflow = BrokerOAuthWorkflow(
-        adapter=adapter if adapter is not None else WeexBrokerOAuthAdapter(
-            timeout_seconds=settings.account_timeout_seconds,
-        ),
-    )
     return build_default_service(
         settings=settings,
         trade_enabled=False,
         runtime_profile="broker_server",
-        registry=_broker_oauth_registry(),
-        broker_workflow=workflow,
+        registry=ToolRegistry(_broker_oauth_tools()),
+        broker_workflow=_broker_workflow(settings, adapter),
     )
 
 
-def _broker_oauth_registry() -> ToolRegistry:
+def build_broker_service(
+    *,
+    settings: Settings,
+    secret_provider: SecretProvider | None = None,
+    oauth_adapter: BrokerOAuthAdapter | None = None,
+    account_adapter: AccountAdapter | None = None,
+    trade_adapter: TradeGuardAdapter | None = None,
+) -> McpService:
+    """Build Broker tools; the host supplies verified contexts for private calls."""
+    modules = {"market", "partner"}
+    trade_enabled = secret_provider is not None and settings.trade_enabled
+    if secret_provider is not None:
+        modules.add("account")
+    if trade_enabled:
+        modules.add("trade")
+    base = build_default_registry(enabled_modules=modules, pure_trade=True)
+    tools = [
+        definition
+        for tool in base.list_tools()
+        if (definition := base.get_tool(tool["name"])) is not None
+    ]
+    return build_default_service(
+        settings=settings,
+        trade_enabled=trade_enabled,
+        runtime_profile="broker_server",
+        registry=ToolRegistry([*tools, *_broker_oauth_tools()]),
+        secret_provider=secret_provider,
+        account_adapter=account_adapter,
+        trade_adapter=trade_adapter,
+        broker_workflow=_broker_workflow(settings, oauth_adapter),
+    )
+
+
+def _broker_workflow(settings: Settings, adapter: BrokerOAuthAdapter | None) -> BrokerOAuthWorkflow:
+    return BrokerOAuthWorkflow(
+        adapter=adapter if adapter is not None else WeexBrokerOAuthAdapter(
+            timeout_seconds=settings.account_timeout_seconds,
+        ),
+    )
+
+
+def _broker_oauth_tools() -> list[ToolDefinition]:
     text = {"type": "string", "minLength": 1}
     pkce = {"type": "string", "minLength": 43, "maxLength": 128, "pattern": r"^[A-Za-z0-9._~-]+$"}
     security_fields = {
@@ -52,7 +91,7 @@ def _broker_oauth_registry() -> ToolRegistry:
         "idempotentHint": False,
         "openWorldHint": True,
     }
-    return ToolRegistry([
+    return [
         ToolDefinition(
             name="broker_oauth_generate_authorization_url",
             title="Generate Broker OAuth authorization URL",
@@ -86,7 +125,7 @@ def _broker_oauth_registry() -> ToolRegistry:
             output_schema=_broker_output({"credential": credential}),
             annotations={**annotations, "readOnlyHint": False, "destructiveHint": True},
         ),
-    ])
+    ]
 
 
 def _broker_object(fields: dict[str, Any], *, required: list[str] | None = None) -> dict[str, Any]:

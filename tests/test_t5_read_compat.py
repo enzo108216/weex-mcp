@@ -23,6 +23,129 @@ class _SecretProvider:
 
 
 class T5ReadCompatibilityTests(unittest.TestCase):
+    def test_named_modes_return_unsafe_exchange_ids_losslessly_without_changing_legacy(self):
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.broker import build_broker_service
+        from weex_mcp.local import build_embedded_service, build_local_user_service
+        from weex_mcp.service import build_default_service
+        from weex_mcp.settings import Settings
+        from weex_mcp.tool_registry import build_default_registry
+
+        large, safe = 987654321012345678, 2**53 - 1
+        upstream = {
+            "orderId": large, "clientOrderId": "fixture", "status": "CANCELED",
+            "extra": [{"positionId": large, "order_id": safe, "amount": large, "nextKeyId": large, "id": large}],
+        }
+        provider = _SecretProvider()
+
+        def transport(prepared, _timeout):
+            url = prepared["url"].split("?", 1)[0]
+            if url.endswith("Position"):
+                return json.dumps([{
+                    "symbol": "BTCUSDT", "id": large, "separatedOpenOrderId": large, "other": {"id": large},
+                }]).encode()
+            if url.endswith("/openAlgoOrders"):
+                return json.dumps([{"algoId": large, "actualOrderId": large, "id": large}]).encode()
+            return json.dumps(upstream).encode()
+
+        adapter = WeexAccountRestAdapter(
+            secret_provider=provider, transport=transport,
+        )
+        common = {"settings": Settings(), "secret_provider": provider, "account_adapter": adapter}
+        standalone = build_default_service(
+            **common, runtime_profile="standalone",
+            registry=build_default_registry(enabled_modules={"market", "account"}, pure_trade=True),
+        )
+        request = {"jsonrpc": "2.0", "id": "large-id", "method": "tools/call", "params": {
+            "name": "account_get_orders", "arguments": {
+                "market": "spot", "trading_mode": "live", "status": "single", "order_id": str(large),
+            },
+        }}
+        services = (standalone, build_embedded_service(**common), build_broker_service(**common),
+                    build_local_user_service(**common))
+        for service in services:
+            with self.subTest(profile=service.runtime_profile):
+                result = service.handle_jsonrpc(request, context=authenticated_context())["result"]
+                structured = result["structuredContent"]
+                self.assertTrue(structured["ok"])
+                legacy = service.runtime_profile == "local_user"
+                exact_order = large if legacy else str(large)
+                order = structured["data"]["orders"]
+                self.assertEqual(order["orderId"], exact_order)
+                self.assertEqual(order["extra"][0], {
+                    "positionId": exact_order, "order_id": safe, "amount": large, "nextKeyId": large, "id": large,
+                })
+                self.assertEqual(json.loads(result["content"][0]["text"]), structured)
+                for tool, extra in (
+                    ("account_get_position", {"symbol": "BTCUSDT"}),
+                    ("account_get_positions", {}),
+                    ("account_get_conditional_orders", {"status": "open"}),
+                ):
+                    substitute = {**request, "params": {"name": tool, "arguments": {
+                        "market": "futures", "trading_mode": "live", **extra,
+                    }}}
+                    called = service.handle_jsonrpc(substitute, context=authenticated_context())["result"]
+                    data = called["structuredContent"]["data"]
+                    if tool == "account_get_conditional_orders":
+                        self.assertEqual(data["conditional_orders"], [{
+                            "algoId": exact_order, "actualOrderId": exact_order, "id": large,
+                        }])
+                    else:
+                        self.assertEqual(data["positions"], [{
+                            "symbol": "BTCUSDT", "id": exact_order, "separatedOpenOrderId": exact_order,
+                            "other": {"id": large},
+                        }])
+
+    def test_spot_single_order_with_two_ids_reaches_upstream_in_all_three_modes(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from tests.context_helpers import authenticated_context
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.broker import build_broker_service
+        from weex_mcp.local import build_embedded_service, build_local_user_service
+        from weex_mcp.service import build_default_service
+        from weex_mcp.settings import Settings
+        from weex_mcp.tool_registry import build_default_registry
+
+        provider = _SecretProvider()
+        requests = []
+
+        def transport(prepared, _timeout):
+            requests.append(prepared)
+            return b'{"orderId":123,"clientOrderId":"stg-order-1","status":"CANCELED","executedQty":"0"}'
+
+        adapter = WeexAccountRestAdapter(secret_provider=provider, transport=transport)
+        common = {"settings": Settings(), "secret_provider": provider, "account_adapter": adapter}
+        standalone = build_default_service(
+            **common, runtime_profile="standalone",
+            registry=build_default_registry(enabled_modules={"market", "account"}, pure_trade=True),
+        )
+        services = (standalone, build_embedded_service(**common), build_broker_service(**common))
+        arguments = {
+            "market": "spot", "trading_mode": "live", "status": "single",
+            "order_id": "123", "client_order_id": "stg-order-1",
+        }
+        request = {"jsonrpc": "2.0", "id": "test-dual-id", "method": "tools/call", "params": {
+            "name": "account_get_orders", "arguments": arguments,
+        }}
+        for service in services:
+            with self.subTest(mode=service.runtime_profile):
+                result = service.handle_jsonrpc(request, context=authenticated_context())["result"]["structuredContent"]
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["data"]["orders"]["status"], "CANCELED")
+        self.assertEqual(len(requests), len(services))
+        for sent in requests:
+            url = urlsplit(sent["url"])
+            self.assertEqual((sent["method"], url.path), ("GET", "/api/v3/order"))
+            self.assertEqual(parse_qs(url.query), {"orderId": ["123"]})
+        skill = build_local_user_service(**common)
+        rejected = skill.handle_jsonrpc(request, context=authenticated_context())["result"]["structuredContent"]
+        self.assertEqual(rejected["error"]["code"], "invalid_arguments")
+        self.assertEqual(len(requests), len(services))
+
     def test_settings_wire_request_locale_to_market_and_account_adapters(self):
         from weex_mcp.service import build_default_service
         from weex_mcp.settings import Settings

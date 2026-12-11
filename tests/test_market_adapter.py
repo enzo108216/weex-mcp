@@ -342,6 +342,51 @@ class MarketAdapterTests(unittest.TestCase):
                 with self.assertRaises(WeexRestBusinessError):
                     adapter.get_symbol_price(market=market, symbol="BTCUSDT")
 
+    def test_spot_ticker_retains_zero_price_when_volume_and_trade_count_are_zero(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        absent = {"symbol": "BTCUSDT", "lastPrice": "0.00000000", "volume": "0", "quoteVolume": "0.0", "count": 0}
+        present = {"symbol": "ETHUSDT", "lastPrice": "42.1", "volume": "12", "quoteVolume": "14", "count": 2}
+        absent_as_text = {**absent, "count": "0"}
+        for arguments, payload, expected in (
+            ({"symbol": "BTCUSDT"}, absent, [absent]),
+            ({"symbols": ["BTCUSDT", "ETHUSDT"]}, [present, absent_as_text], [present, absent_as_text]),
+            ({}, [present, absent], [present, absent]),
+        ):
+            with self.subTest(arguments=arguments):
+                adapter = WeexMarketRestAdapter(
+                    transport=lambda _url, _timeout, payload=payload: json.dumps(payload).encode(),
+                )
+                try:
+                    result = adapter.get_ticker_24h(market="spot", **arguments)
+                except WeexRestBusinessError as exc:
+                    self.fail(f"Valid no-trade ticker was rejected: {exc.message}")
+                self.assertEqual(result["tickers"], expected)
+
+    def test_ticker_zero_price_does_not_accept_incomplete_or_invalid_no_trade_evidence(self):
+        from weex_mcp.adapters.market import WeexMarketRestAdapter
+        from weex_mcp.adapters.rest_errors import WeexRestBusinessError
+
+        absent = {"symbol": "BTCUSDT", "lastPrice": "0", "volume": "0", "quoteVolume": "0", "count": "0"}
+        for market, payload in (
+            ("futures", absent),
+            ("spot", {key: value for key, value in absent.items() if key != "quoteVolume"}),
+            ("spot", {**absent, "volume": "1"}),
+            ("spot", {**absent, "quoteVolume": "NaN"}),
+            ("spot", {**absent, "count": False}),
+            ("spot", {**absent, "count": "0.0"}),
+            ("spot", {**absent, "lastPrice": "-1"}),
+            ("spot", {**absent, "lastPrice": False}),
+            ("spot", {**absent, "symbol": "ETHUSDT"}),
+        ):
+            with self.subTest(market=market, payload=payload):
+                adapter = WeexMarketRestAdapter(
+                    transport=lambda _url, _timeout, payload=payload: json.dumps(payload).encode(),
+                )
+                with self.assertRaisesRegex(WeexRestBusinessError, "invalid numeric field|requested symbol"):
+                    adapter.get_ticker_24h(market=market, symbol="BTCUSDT")
+
     def test_spot_zero_no_data_book_preserves_all_zero_rows_but_rejects_mixed_rows(self):
         from weex_mcp.adapters.market import WeexMarketRestAdapter
         from weex_mcp.adapters.rest_errors import WeexRestBusinessError

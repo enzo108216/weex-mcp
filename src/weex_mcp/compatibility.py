@@ -6,7 +6,7 @@ from typing import Any
 
 MANIFEST_VERSION = 2
 TOOL_CONTRACT_VERSION = "2"
-_RUNTIME_PROFILES = frozenset({"default", "local_user", "broker_server"})
+_RUNTIME_PROFILES = frozenset({"standalone", "embedded", "broker_server", "default", "local_user"})
 _BROKER_TOOL_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "broker_oauth_generate_authorization_url": ("client_id", "redirect_uri"),
     "broker_oauth_exchange_code_for_api_key": ("client_id", "client_secret", "redirect_uri", "code", "code_verifier"),
@@ -62,7 +62,7 @@ def build_compatibility_manifest(
     if not isinstance(package_version, str) or not package_version.strip():
         raise ValueError("package_version must be a non-empty string.")
     if runtime_profile not in _RUNTIME_PROFILES:
-        raise ValueError("runtime_profile must be default, local_user, or broker_server.")
+        raise ValueError("runtime_profile is not recognized.")
     if not isinstance(tools, list):
         raise ValueError("tools must be a list.")
 
@@ -219,9 +219,12 @@ def _validate_broker_catalog(profile: str, tools: list[dict[str, Any]]) -> None:
         if any(tool["name"].startswith("broker_oauth_") or _tool_module(tool) == "broker" for tool in tools):
             raise ValueError("Broker OAuth tools require the broker_server runtime profile.")
         return
-    if len(tools) != len(_BROKER_TOOL_ARGUMENTS) or {tool["name"] for tool in tools} != _BROKER_TOOL_ARGUMENTS.keys():
-        raise ValueError("broker_server runtime profile requires exactly the two Broker OAuth tools.")
-    for tool in tools:
+    oauth_tools = [
+        tool for tool in tools if _tool_module(tool) == "broker" or tool["name"].startswith("broker_oauth_")
+    ]
+    if len(oauth_tools) != len(_BROKER_TOOL_ARGUMENTS) or {tool["name"] for tool in oauth_tools} != _BROKER_TOOL_ARGUMENTS.keys():
+        raise ValueError("broker_server runtime profile requires exactly the two Broker OAuth tools in the Broker module.")
+    for tool in oauth_tools:
         name = tool["name"]
         arguments = _BROKER_TOOL_ARGUMENTS[name]
         schema = tool.get("inputSchema")
@@ -246,17 +249,26 @@ def _validate_runtime_profile(
     delegated_authorization: bool,
     trade_enabled: bool,
 ) -> None:
-    if runtime_profile in {"default", "broker_server"}:
+    if runtime_profile == "default":
         return
-    base_modules = {"account", "market", "partner"}
-    expected_modules = base_modules | ({"trade"} if trade_enabled else set())
-    expected_modes: set[str] = set()
-    expected_delegated = False
-    if modules != expected_modules:
+    if runtime_profile in {"standalone", "broker_server"}:
+        broker_modules = {"broker"} if runtime_profile == "broker_server" else set()
+        base = {"market"} | broker_modules
+        accepted = [base, base | {"account"}, base | {"account", "trade"}]
+        accepted.extend(group | {"partner"} for group in tuple(accepted))
+        if broker_modules:
+            accepted.append(broker_modules)  # Existing OAuth-only embedding API.
+        valid_modules = modules in accepted
+    else:
+        expected_modules = {"market", "account", "partner"}
+        if trade_enabled:
+            expected_modules.add("trade")
+        valid_modules = modules == expected_modules
+    if not valid_modules:
         raise ValueError(f"{runtime_profile} runtime profile modules do not match the effective tools.")
-    if credential_modes != expected_modes:
+    if credential_modes:
         raise ValueError(f"{runtime_profile} runtime profile credential modes do not match the effective schemas.")
-    if delegated_authorization is not expected_delegated:
+    if delegated_authorization:
         raise ValueError(f"{runtime_profile} runtime profile delegated authorization does not match the effective schemas.")
 
 

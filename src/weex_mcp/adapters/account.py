@@ -406,7 +406,7 @@ class WeexAccountRestAdapter:
         if normalized_status == "single":
             _require_single_order_identity(
                 result["orders"],
-                filters=filters,
+                query=query,
                 payload=payload,
             )
         if (
@@ -718,8 +718,8 @@ class WeexAccountRestAdapter:
         for source, target in (("coin_id", "coinId"), ("from_type", "fromType"), ("limit", "limit")):
             _put_if_present(query, target, filters.get(source))
         # The transfer endpoint names its lower bound before and takes seconds.
-        _put_if_present(query, "after", before // 1000 if before is not None else None)
-        _put_if_present(query, "before", after // 1000 if after is not None else None)
+        _put_if_present(query, "after", str(before // 1000) if before is not None else None)
+        _put_if_present(query, "before", str(after // 1000) if after is not None else None)
         credential = self._resolve_credential(
             context=context,
             market=normalized_market,
@@ -1131,7 +1131,9 @@ def _build_orders_query(
     if status == "single":
         query: dict[str, Any] = {}
         _put_if_present(query, "orderId", filters.get("order_id"))
-        if market == "spot":
+        # The deployed Spot lookup can reject both selectors even when they
+        # identify the same order. Use the exchange ID when supplied.
+        if market == "spot" and "orderId" not in query:
             _put_if_present(query, "origClientOrderId", filters.get("client_order_id"))
         return query
     if status == "open" and market == "spot":
@@ -1186,8 +1188,8 @@ def _validate_order_filters(*, market: str, status: str, filters: dict[str, Any]
     if market == "spot":
         has_order_id = filters.get("order_id") not in (None, "")
         has_client_order_id = filters.get("client_order_id") not in (None, "")
-        if has_order_id == has_client_order_id:
-            raise ValueError("Exactly one of order_id or client_order_id is required for a spot single-order query.")
+        if not (has_order_id or has_client_order_id):
+            raise ValueError("order_id or client_order_id is required for a spot single-order query.")
     if market == "futures" and not filters.get("order_id"):
         raise ValueError("order_id is required for a futures single-order query.")
 
@@ -1391,7 +1393,7 @@ def _build_bills_body(*, market: str, bill_type: str, filters: dict[str, Any]) -
 def _require_single_order_identity(
     value: Any,
     *,
-    filters: dict[str, Any],
+    query: dict[str, Any],
     payload: Any,
 ) -> None:
     if not isinstance(value, dict):
@@ -1400,19 +1402,22 @@ def _require_single_order_identity(
             message="WEEX single-order response was not an object.",
             payload=payload,
         )
-    requested_order_id = filters.get("order_id")
-    requested_client_id = filters.get("client_order_id")
-    if requested_order_id not in (None, ""):
-        response_identity = value.get("orderId", value.get("order_id"))
-        expected_identity = str(requested_order_id)
-    else:
-        response_identity = value.get("clientOrderId", value.get("client_order_id"))
-        expected_identity = str(requested_client_id)
-    if (
-        isinstance(response_identity, bool)
-        or response_identity in (None, "")
-        or str(response_identity) != expected_identity
-    ):
+    requested_order_id = query.get("orderId")
+    requested_client_id = query.get("origClientOrderId")
+    response_order_id = value.get("orderId", value.get("order_id"))
+    response_client_id = value.get("clientOrderId", value.get("client_order_id"))
+    order_matches = (
+        requested_order_id not in (None, "")
+        and isinstance(response_order_id, (int, str))
+        and not isinstance(response_order_id, bool)
+        and str(response_order_id) == str(requested_order_id)
+    )
+    client_matches = (
+        requested_client_id not in (None, "")
+        and isinstance(response_client_id, str)
+        and response_client_id == requested_client_id
+    )
+    if not (order_matches or client_matches):
         raise WeexRestBusinessError(
             code="invalid_response",
             message="WEEX single-order response identity did not match the request.",

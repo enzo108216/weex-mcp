@@ -18,6 +18,42 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertTrue(callable(local.describe_request))
         self.assertIn("describe_request", local.__all__)
 
+    def test_embedded_profile_uses_the_host_catalog_without_changing_skill_contract(self):
+        from weex_mcp.secret_provider import UnconfiguredSecretProvider
+        from weex_mcp.settings import Settings
+
+        local = self._local_module()
+        builder = getattr(local, "build_embedded_service", None)
+        self.assertTrue(callable(builder), "The embedded host entry point is missing.")
+        for trade_enabled in (False, True):
+            with self.subTest(trade_enabled=trade_enabled):
+                embedded = builder(
+                    settings=Settings(trade_enabled=trade_enabled, spot_base_url="https://custom-spot.weex.com"),
+                    secret_provider=UnconfiguredSecretProvider(),
+                )
+                skill = self._build_service(trade_enabled=trade_enabled)
+                discover = {"jsonrpc": "2.0", "id": "discover", "method": "server/discover", "params": {}}
+                embedded_manifest = embedded.handle_jsonrpc(discover)["result"]["_meta"]["com.weex/mcp"]["compatibility"]
+                skill_manifest = skill.handle_jsonrpc(discover)["result"]["_meta"]["com.weex/mcp"]["compatibility"]
+                self.assertEqual(embedded_manifest["runtime_profile"], "embedded")
+                self.assertEqual(skill_manifest["runtime_profile"], "local_user")
+                self.assertEqual(embedded_manifest["tools"], skill_manifest["tools"])
+                embedded_tools = {t["name"]: t for t in embedded.registry.list_tools()}
+                skill_tools = {t["name"]: t for t in skill.registry.list_tools()}
+                embedded_cancel = embedded_tools.pop("trade_cancel_order")
+                skill_cancel = skill_tools.pop("trade_cancel_order")
+                embedded_orders = embedded_tools.pop("account_get_orders")
+                skill_orders = skill_tools.pop("account_get_orders")
+                self.assertEqual(embedded_tools, skill_tools)
+                self.assertIn("anyOf", embedded_cancel["inputSchema"])
+                self.assertIn("oneOf", skill_cancel["inputSchema"])
+                self.assertNotEqual(embedded_orders["inputSchema"], skill_orders["inputSchema"])
+                denied = embedded.handle_jsonrpc({
+                    "jsonrpc": "2.0", "id": "denied", "method": "tools/call",
+                    "params": {"name": "broker_oauth_generate_authorization_url", "arguments": {}},
+                })
+                self.assertEqual(denied["error"]["code"], -32602)
+
     def _build_service(self, *, trade_enabled: bool, account_adapter=None, partner_adapter=None):
         from weex_mcp.secret_provider import UnconfiguredSecretProvider
         from weex_mcp.settings import Settings
