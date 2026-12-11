@@ -388,6 +388,7 @@ def _coerce_prepared_mutation(
         _validate_direct_arguments(
             prepared.tool_name,
             prepared.canonical_arguments,
+            allow_dual_cancel=prepared.tool_name == "trade_cancel_order",
         )
         _validate_direct_prepare_details(
             tool_name=prepared.tool_name,
@@ -1695,8 +1696,9 @@ def _select_fields(
 def _order_identity(arguments: dict[str, Any]) -> dict[str, str]:
     has_order_id = arguments.get("order_id") not in (None, "")
     has_client_id = arguments.get("client_order_id") not in (None, "")
-    if has_order_id == has_client_id:
+    if not (has_order_id or has_client_id):
         raise PreparedMutationError("order identity is invalid")
+    # The cancellation uses the exchange order ID when both selectors exist.
     if has_order_id:
         return {"order_id": _required_canonical_id(arguments, "order_id")}
     return {

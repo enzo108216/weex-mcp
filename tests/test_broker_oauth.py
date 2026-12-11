@@ -352,12 +352,44 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "api_key_creation_result_unknown")
         self.assertEqual(len(calls), 2)
 
-    def test_create_api_integer_zero_remains_a_broker_rejection(self):
+    def test_create_api_accepts_nested_integer_zero_for_explicit_success(self):
+        from weex_mcp.adapters.broker_oauth import WeexBrokerOAuthAdapter
+
+        calls = []
+        responses = (
+            b'{"code":"00000","data":{"accessToken":"FIXTURE_TOKEN"}}',
+            b'{"code":"00000","data":{"code":0,"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+        )
+
+        def transport(prepared, _timeout):
+            calls.append(prepared)
+            return responses[len(calls) - 1]
+
+        result = WeexBrokerOAuthAdapter(transport=transport).exchange_code_for_api_key(
+            client_id="client",
+            client_secret="secret",
+            redirect_uri="https://merchant.example.com/callback",
+            code="code",
+            code_verifier=RFC7636_VERIFIER,
+        )
+
+        self.assertEqual(result, {"api_key": "AK", "api_secret": "SK", "api_passphrase": "PP"})
+        self.assertEqual(len(calls), 2)
+
+    def test_create_api_ambiguous_status_does_not_claim_success_or_rejection(self):
         from weex_mcp.adapters.broker_oauth import BrokerOAuthError, WeexBrokerOAuthAdapter
 
         for create_payload in (
             b'{"code":0,"data":{"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
-            b'{"code":"00000","data":{"code":0,"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+            b'{"code":"0","data":{"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+            b'{"code":null,"data":{"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+            b'{"code":"00000","success":false,"msg":"FIXTURE_TOKEN"}',
+            b'{"code":"00000","data":{"success":false,"msg":"FIXTURE_TOKEN"}}',
+            b'{"code":"00000","data":{"code":false,"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+            b'{"code":"81001","data":{"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+            b'{"code":"81001","success":true}',
+            b'{"code":"81001","data":{"code":0}}',
+            b'{"code":"00000","data":{"code":0,"apiKey":"AK","secret":"SK","passphrase":" "}}',
         ):
             with self.subTest(create_payload=create_payload):
                 calls = []
@@ -377,21 +409,31 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
                         code_verifier=RFC7636_VERIFIER,
                     )
 
-                self.assertEqual(ctx.exception.code, "api_key_creation_failed")
-                self.assertEqual(ctx.exception.safe_details(), {"stage": "api_key_creation", "upstream_code": "upstream_error"})
+                self.assertEqual(ctx.exception.code, "api_key_creation_result_unknown")
+                self.assertEqual(ctx.exception.safe_details(), {"stage": "api_key_creation"})
+                self.assertNotIn("FIXTURE_TOKEN", str(ctx.exception))
                 self.assertEqual(len(calls), 2)
 
-    def test_create_api_http_error_does_not_accept_integer_zero_wrapper(self):
+    def test_create_api_http_errors_require_a_noncontradictory_receipt(self):
         from weex_mcp.adapters.broker_oauth import BrokerOAuthError, WeexBrokerOAuthAdapter
 
-        for status, expected in ((403, "api_key_creation_failed"), (408, "api_key_creation_result_unknown")):
-            with self.subTest(status=status):
+        cases = (
+            (403, b'{"code":0,"data":{"code":"81001"}}', "api_key_creation_result_unknown", None),
+            (403, b'{"code":"00000","data":{"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
+             "api_key_creation_result_unknown", None),
+            (403, b'{"code":"81001"}', "api_key_already_bound", "81001"),
+            (403, b'{"code":"81001","data":{"code":0}}', "api_key_creation_result_unknown", None),
+            (403, b'{"code":"81000"}', "api_key_creation_failed", "81000"),
+            (408, b'{"code":0,"data":{"code":"81001"}}', "api_key_creation_result_unknown", None),
+        )
+        for status, body, expected, upstream_code in cases:
+            with self.subTest(status=status, expected=expected):
                 http_error = HTTPError(
                     "https://gateway.weex.com/v1/oauth/resource/create-api",
                     status,
                     "Fixture error",
                     hdrs=None,
-                    fp=io.BytesIO(b'{"code":0,"data":{"code":"81001"}}'),
+                    fp=io.BytesIO(body),
                 )
                 side_effects = [
                     io.BytesIO(b'{"code":"00000","data":{"accessToken":"FIXTURE_TOKEN"}}'),
@@ -408,7 +450,9 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
                         )
 
                 self.assertEqual(ctx.exception.code, expected)
-                self.assertEqual(ctx.exception.safe_details(), {"stage": "api_key_creation", "upstream_code": "upstream_error"})
+                self.assertEqual(ctx.exception.stage, "api_key_creation")
+                if upstream_code is not None:
+                    self.assertEqual(ctx.exception.safe_details()["upstream_code"], upstream_code)
                 self.assertEqual(mocked_urlopen.call_count, 2)
                 self.assertTrue(http_error.fp.closed)
 

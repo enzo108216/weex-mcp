@@ -503,6 +503,95 @@ class TradeRestOutcomeTests(unittest.TestCase):
         self.assertEqual(payload["result"].get("upstream_order_id"), "17")
         self.assertNotIn("final_order_status", payload["result"])
 
+    def test_embedded_dual_id_cancel_timeout_reconciles_only_the_exchange_order_id(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from weex_mcp.adapters.account import WeexAccountRestAdapter
+        from weex_mcp.execution_authorization import ExecutionGrant, GrantClaim, IssuedGrant
+        from weex_mcp.local import build_embedded_service
+        from weex_mcp.settings import Settings
+
+        requests = []
+        write_attempted = False
+        readbacks = iter((
+            {"orderId": 18, "clientOrderId": "secondary-client", "status": "CANCELED"},
+            {"orderId": 17, "clientOrderId": "actual-client", "status": "CANCELED"},
+        ))
+
+        def transport(request, _timeout):
+            nonlocal write_attempted
+            method = request["method"]
+            url = urlsplit(request["url"])
+            requests.append((method, url.path, parse_qs(url.query)))
+            if method == "GET" and url.path == "/api/v3/account":
+                return b'{"canTrade":true}'
+            if method == "GET" and url.path == "/api/v3/order":
+                row = next(readbacks) if write_attempted else {"orderId": 17, "status": "NEW"}
+                return json.dumps(row).encode()
+            if method == "DELETE" and url.path == "/api/v3/order":
+                write_attempted = True
+                raise TimeoutError("cancel receipt was not received")
+            self.fail(f"Unexpected mock transport request: {method} {url.path}")
+
+        adapter, _credential, context = self._components(transport)
+        consumer = mock.Mock(spec=["claim", "finalize", "load", "recover"])
+        consumer.claim.side_effect = lambda **kwargs: GrantClaim(
+            kwargs["grant_id"], "cancel-claim", "CLAIMED", kwargs["now"],
+        )
+        consumer.finalize.return_value = None
+        service = build_embedded_service(
+            settings=Settings(trade_enabled=True),
+            secret_provider=adapter.secret_provider,
+            account_adapter=WeexAccountRestAdapter(secret_provider=adapter.secret_provider, transport=transport),
+            trade_adapter=adapter,
+            grant_consumer=consumer,
+        )
+        tool = "trade_cancel_order"
+        arguments = {
+            "market": "spot", "trading_mode": "live",
+            "order_id": "17", "client_order_id": "secondary-client",
+        }
+        now = int(time.time() * 1000)
+        prepared = service.prepare_mutation(tool_name=tool, arguments=arguments, invocation_context=context, now_ms=now)
+        frozen = prepared.to_dict()
+        grant = ExecutionGrant(
+            grant_id="grant-cancel",
+            state="ISSUED",
+            principal_id=context.principal.principal_id,
+            account_binding_id=context.account_binding.account_binding_id,
+            credential_fingerprint=context.credential_binding.credential_fingerprint,
+            tool_name=tool,
+            prepared_artifact_digest=prepared.prepared_artifact_digest,
+            execution_binding_digest=prepared.execution_binding_digest,
+            issued_at=now,
+            expires_at=prepared.expires_at,
+        )
+        consumer.load.return_value = IssuedGrant(grant, prepared, now)
+        response = service.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": "cancel", "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+            context=replace(context, execution_grant=grant),
+        )["result"]["structuredContent"]
+        self.assertEqual(response["outcome"], {
+            "class": "unknown", "write_attempted": True, "grant_disposition": "review_required",
+        })
+        self.assertEqual(response["reconciliation"], frozen["reconciliation_template"])
+        self.assertEqual([request for request in requests if request[0] == "DELETE"], [
+            ("DELETE", "/api/v3/order", {"orderId": ["17"], "origClientOrderId": ["secondary-client"]}),
+        ])
+        consumer.finalize.assert_called_once()
+        self.assertEqual(consumer.finalize.call_args.kwargs["terminal_state"], "REVIEW_REQUIRED")
+        requests.clear()
+        consumer.reset_mock()
+
+        mismatch = service.reconcile_mutation(prepared_mutation=frozen, invocation_context=context, now_ms=now + 1)
+        self.assertEqual(mismatch.status, "UNRESOLVED")
+        accepted = service.reconcile_mutation(prepared_mutation=frozen, invocation_context=context, now_ms=now + 2)
+        self.assertEqual(accepted.status, "RESOLVED_ACCEPTED")
+        self.assertEqual(accepted.evidence["identity"], {"order_id": "17"})
+        self.assertEqual(requests, [("GET", "/api/v3/order", {"orderId": ["17"]})] * 2)
+        self.assertEqual(consumer.mock_calls, [])
+        self.assertEqual(prepared.to_dict(), frozen)
+
     def _dispatch_embedded_batch_cancel(
         self, *, market="spot", preflight=None, write_response=None, finalization_fails=False,
     ):

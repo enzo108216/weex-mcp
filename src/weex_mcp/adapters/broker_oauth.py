@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .rest_errors import WeexRestBusinessError, raise_for_weex_business_error
+from .rest_errors import SUCCESS_CODES, WeexRestBusinessError, raise_for_weex_business_error
 
 BROKER_AUTHORIZATION_URL = "https://www.weex.com/oauth"
 BROKER_GATEWAY_BASE_URL = "https://gateway.weex.com"
@@ -264,9 +264,16 @@ class WeexBrokerOAuthAdapter:
             "data": None,
             "body": "",
         }
+        create_payload: Any = None
         try:
             create_payload = _decode_json(self.transport(create_request, self.timeout_seconds))
-            raise_for_weex_business_error(create_payload, allow_integer_zero=False)
+            if _has_ambiguous_create_status(create_payload):
+                raise BrokerOAuthError(
+                    "api_key_creation_result_unknown",
+                    "WEEX Broker API key creation response was ambiguous; do not retry automatically.",
+                    stage="api_key_creation",
+                )
+            raise_for_weex_business_error(create_payload)
             if not _is_explicit_broker_success(create_payload):
                 raise BrokerOAuthError(
                     "api_key_creation_result_unknown",
@@ -275,7 +282,7 @@ class WeexBrokerOAuthAdapter:
                 )
         except _BrokerOAuthHttpError as exc:
             upstream_code = _upstream_code_from_body(exc.body)
-            if 400 <= exc.status < 500 and exc.status != 408:
+            if 400 <= exc.status < 500 and exc.status != 408 and not _conflicting_create_http_body(exc.body):
                 code_value = "api_key_already_bound" if upstream_code == "81001" else "api_key_creation_failed"
                 message = "WEEX Broker API key creation was rejected."
             else:
@@ -289,6 +296,16 @@ class WeexBrokerOAuthAdapter:
             ) from exc
         except WeexRestBusinessError as exc:
             upstream_code = exc.safe_details()["upstream_code"]
+            if (
+                not _is_explicit_create_rejection(upstream_code)
+                or _has_create_credential_fields(create_payload)
+                or _has_create_success_evidence(create_payload)
+            ):
+                raise BrokerOAuthError(
+                    "api_key_creation_result_unknown",
+                    "WEEX Broker API key creation response was ambiguous; do not retry automatically.",
+                    stage="api_key_creation",
+                ) from exc
             code_value = "api_key_already_bound" if upstream_code == "81001" else "api_key_creation_failed"
             raise BrokerOAuthError(
                 code_value,
@@ -308,7 +325,7 @@ class WeexBrokerOAuthAdapter:
         api_key = _nested_text(create_payload, "data", "apiKey")
         api_secret = _nested_text(create_payload, "data", "secret")
         api_passphrase = _nested_text(create_payload, "data", "passphrase")
-        if not api_key or not api_secret or not api_passphrase:
+        if not all(value.strip() for value in (api_key, api_secret, api_passphrase)):
             raise BrokerOAuthError(
                 "api_key_creation_result_unknown",
                 "WEEX Broker API key creation response was incomplete; do not retry automatically.",
@@ -372,6 +389,54 @@ def _nested_text(value: Any, container: str, key: str) -> str:
 
 def _is_explicit_broker_success(value: Any) -> bool:
     return isinstance(value, dict) and value.get("code") == "00000"
+
+
+def _has_ambiguous_create_status(value: Any, *, rejected_http: bool = False) -> bool:
+    if not isinstance(value, dict) or "code" not in value:
+        return False
+    code = value["code"]
+    if type(code) is int:
+        return code == 0
+    if not isinstance(code, str) or not code.strip():
+        return True
+    return code in SUCCESS_CODES and (rejected_http or code != "00000")
+
+
+def _has_create_credential_fields(value: Any) -> bool:
+    return any(_nested_text(value, "data", name).strip() for name in ("apiKey", "secret", "passphrase"))
+
+
+def _has_create_success_evidence(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if _is_explicit_broker_success(value) or value.get("success") is True:
+        return True
+    data = value.get("data")
+    if not isinstance(data, dict):
+        return False
+    code = data.get("code")
+    # A compatible inner zero alone never proves creation, but it conflicts
+    # with a purported definitive refusal.
+    return data.get("success") is True or (type(code) is int and code == 0)
+
+
+def _conflicting_create_http_body(raw: bytes) -> bool:
+    try:
+        body = _decode_json(raw)
+    except ValueError:
+        return False
+    return (
+        _has_ambiguous_create_status(body, rejected_http=True)
+        or _has_create_credential_fields(body)
+        or _has_create_success_evidence(body)
+    )
+
+
+def _is_explicit_create_rejection(code: str) -> bool:
+    numeric_code = code.removeprefix("-")
+    return code == "upstream_rejected" or (
+        numeric_code.isascii() and numeric_code.isdecimal() and bool(numeric_code.strip("0"))
+    )
 
 
 def _upstream_code_from_body(raw: bytes) -> str | None:

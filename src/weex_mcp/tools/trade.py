@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from json import JSONDecodeError
+from ssl import SSLError
 from typing import Any
 from urllib.error import HTTPError, URLError
 
-from ..adapters.rest_errors import SUCCESS_CODES, WeexRestBusinessError
+from ..adapters.rest_errors import WeexRestBusinessError
 from ..adapters.trade_guard import (
     TradeAdapterError,
     TradeGuardAdapter,
@@ -608,7 +610,7 @@ def _execute_pure_mutation(
         reverse=True,
     ))
     try:
-        payload = submit(
+        payload, rejected = submit(
             action=action,
             arguments=wire_arguments,
             credential=credential,
@@ -621,12 +623,16 @@ def _execute_pure_mutation(
             field: exc.details[field] for field in ("upstream_code", "http_status") if field in exc.details
         }
         cause = exc.__cause__
-        if action in {"batch_order", "batch_cancel"} and isinstance(cause, WeexRestBusinessError):
-            # An aggregate rejection can still contain per-item receipts.
-            if isinstance(cause.payload, (dict, list)):
-                details["upstream_result"] = ok_response(data=_safe_pure_trade_data(cause.payload, credential_values))["data"]
+        if isinstance(cause, WeexRestBusinessError) and isinstance(cause.payload, (dict, list)) and (
+            action in {"batch_order", "batch_cancel", "cancel_scope", "close_positions"}
+            or action in {"cancel_order", "conditional_cancel"} and wire_arguments["market"] == "futures"
+            or action == "tp_sl" and wire_arguments.get("operation") == "place"
+        ):
+            # Keep per-item receipts even when the whole result is uncertain.
+            details["upstream_result"] = ok_response(data=_safe_pure_trade_data(cause.payload, credential_values))["data"]
         details = _safe_pure_trade_data(details, credential_values)
         if exc.outcome_class == "unknown":
+            details.update(_pure_write_diagnostic(exc))
             return error_response(
                 "write_outcome_unknown", "WEEX trade result is unknown; do not retry automatically.",
                 details=details or None,
@@ -643,52 +649,39 @@ def _execute_pure_mutation(
         return error_response(
             "write_outcome_unknown", "WEEX trade result is unknown; do not retry automatically.",
         )
-    return _pure_trade_response(
-        action=action, arguments=arguments, payload=payload, credential_values=credential_values,
-    )
-
-
-def _pure_trade_response(
-    *, action: str, arguments: dict[str, Any], payload: Any, credential_values: tuple[str, ...],
-) -> dict[str, Any]:
-    unknown = "WEEX trade result is unknown; do not retry automatically."
-    if not isinstance(payload, (dict, list)) or payload == {}:
-        return error_response("write_outcome_unknown", unknown)
-
-    data = payload.get("data", payload) if isinstance(payload, dict) else payload
-    if action == "order":
-        order_id = data.get("orderId") if isinstance(data, dict) else None
-        if not (
-            (type(order_id) is int and order_id > 0)
-            or (isinstance(order_id, str) and order_id != "0" and _CANONICAL_ORDER_ID_RE.fullmatch(order_id))
-        ):
-            return error_response("write_outcome_unknown", unknown)
-
     projected = ok_response(data=_safe_pure_trade_data(payload, credential_values))
-    rows = data.get("orderList") if isinstance(data, dict) else data
-    if isinstance(rows, list):
-        empty_allowed = action == "cancel_scope" or (
-            action == "close_positions" and arguments.get("scope") in {"symbol", "all"}
+    if rejected:
+        return error_response(
+            "upstream_error", "WEEX reported a failed trade item; see the upstream results.",
+            details={"upstream_result": projected["data"]},
         )
-        details = {"upstream_result": projected["data"]}
-        if (not rows and not empty_allowed) or any(not isinstance(item, dict) or not item for item in rows):
-            return error_response("write_outcome_unknown", unknown, details=details)
-        if any(_pure_trade_item_failed(item) for item in rows):
-            return error_response(
-                "upstream_error", "WEEX reported a failed trade item; see the upstream results.",
-                details=details,
-            )
     return projected
 
 
-def _pure_trade_item_failed(item: dict[str, Any]) -> bool:
-    if item.get("success") is False:
-        return True
-    for name in ("errorCode", "code"):
-        value = item.get(name)
-        if type(value) in (str, int) and (code := str(value).strip()) and code not in SUCCESS_CODES:
-            return True
-    return False
+def _pure_write_diagnostic(error: TradeMutationError) -> dict[str, str]:
+    """Describe known unknown-result stages without exposing exception text."""
+    if type(status := error.details.get("http_status")) is int and 100 <= status <= 599:
+        return {"diagnostic_stage": "http_response"}
+    cause = error.__cause__
+    # The signed request adapter records the exception type on transport failure.
+    if cause is not None and error.details.get("reason") == type(cause).__name__:
+        transport_cause = cause.reason if isinstance(cause, URLError) else cause
+        if isinstance(transport_cause, TimeoutError):
+            reason = "timeout"
+        elif isinstance(transport_cause, SSLError):
+            reason = "tls_error"
+        elif isinstance(cause, OSError):
+            reason = "connection_error"
+        else:
+            reason = "transport_error"
+        return {"diagnostic_stage": "transport", "reason": reason}
+    if isinstance(cause, JSONDecodeError):
+        return {"diagnostic_stage": "response_decode", "reason": "invalid_json"}
+    if isinstance(cause, UnicodeDecodeError):
+        return {"diagnostic_stage": "response_decode", "reason": "invalid_encoding"}
+    if isinstance(cause, WeexRestBusinessError) and cause.code == "invalid_response":
+        return {"diagnostic_stage": "receipt_validation", "reason": "invalid_receipt"}
+    return {}
 
 
 _PURE_TRADE_ID_FIELDS = frozenset({"orderId", "successOrderId", "positionId", "isolatedPositionId", "algoId"})

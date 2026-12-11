@@ -54,6 +54,11 @@ FUTURES_MODIFY_TP_SL_PATH = "/capi/v3/modifyTpSlOrder"
 FUTURES_CLOSE_POSITIONS_PATH = "/capi/v3/closePositions"
 FUTURES_POSITION_MARGIN_PATH = "/capi/v3/account/positionMargin"
 FUTURES_AUTO_APPEND_MARGIN_PATH = "/capi/v3/account/modifyAutoAppendMargin"
+_CANCEL_ACTIONS = {"cancel_order", "batch_cancel", "cancel_scope", "conditional_cancel"}
+_CANCEL_UNKNOWN_CODES = {"UNKNOWN", "UNKNOWN_ORDER_CANCEL_RESULT", "FAILED_ORDER_UNKNOWN_STATUS", "UNRECOGNIZED"}
+_FUTURES_CANCEL_ACCEPTED_CODES = {"SUCCESS_ORDER_CANCELING", "SUCCESS_ORDER_CANCELED"}
+_FUTURES_CANCEL_REJECTED_CODES = {"FAILED_ORDER_NOT_FOUND", "FAILED_ORDER_FILLED"}
+_FUTURES_CANCEL_RESULT_CODES = {"SUCCESS"} | _FUTURES_CANCEL_ACCEPTED_CODES | _FUTURES_CANCEL_REJECTED_CODES | _CANCEL_UNKNOWN_CODES
 _PREWRITE_DENIAL_PLACEMENTS = frozenset({
     ("spot", "order", SPOT_ORDER_PATH),
     ("spot", "batch_order", SPOT_BATCH_ORDER_PATH),
@@ -1064,7 +1069,7 @@ class WeexTradeRestAdapter:
         arguments: dict[str, Any],
         credential: ResolvedWeexCredential,
         context: AuthenticatedInvocationContext,
-    ) -> Any:
+    ) -> tuple[Any, bool]:
         """Sign and submit the selected upstream request without running the preview workflow."""
         binding = build_trade_request_binding(
             action, arguments, futures_base_url=self.futures_base_url,
@@ -1072,7 +1077,7 @@ class WeexTradeRestAdapter:
         credential = self._credential_for_request(credential, context)
         query = {str(key): str(value) for key, value in binding["query"].items()}
         body = binding["body"]
-        return self._request(
+        payload = self._request(
             market=binding["market"],
             method=binding["method"],
             path=binding["path"],
@@ -1082,7 +1087,16 @@ class WeexTradeRestAdapter:
             mutation_action=action,
             mutation_details=_mutation_identity_details(action=action, request_binding=body or query),
             retain_batch_receipts=action in {"batch_order", "batch_cancel"},
+            retain_futures_cancel_receipts=binding["market"] == "futures" and action in _CANCEL_ACTIONS,
         )
+        try:
+            rejected = _validate_pure_mutation_receipt(
+                action=action, market=binding["market"], endpoint=binding["path"],
+                request_binding=body or query, payload=payload,
+            )
+        except WeexRestBusinessError as exc:
+            raise _mutation_unknown_error(message="WEEX trade receipt did not confirm the request.") from exc
+        return payload, rejected
 
     def _request(
         self,
@@ -1096,6 +1110,7 @@ class WeexTradeRestAdapter:
         mutation_action: str | None = None,
         mutation_details: dict[str, Any] | None = None,
         retain_batch_receipts: bool = False,
+        retain_futures_cancel_receipts: bool = False,
     ) -> Any:
         base_url = self.spot_base_url if market == "spot" else self.futures_base_url
         prepared = _prepare_signed_request(
@@ -1139,13 +1154,20 @@ class WeexTradeRestAdapter:
                     and exc.geturl() == prepared["url"]
                 ),
             )
-            if retain_batch_receipts and _has_batch_receipts(error_payload, market=market):
+            if (
+                (retain_futures_cancel_receipts and _has_futures_cancel_receipts(error_payload))
+                or (retain_batch_receipts and _has_batch_receipts(error_payload, market=market))
+            ):
+                message = (
+                    "WEEX returned cancellation receipts with an HTTP error."
+                    if retain_futures_cancel_receipts else "WEEX returned batch receipts with an HTTP error."
+                )
                 raise _mutation_unknown_error(
-                    message="WEEX returned batch receipts with an HTTP error.",
+                    message=message,
                     details=error.details,
                 ) from WeexRestBusinessError(
                     code="upstream_error",
-                    message="WEEX returned batch receipts with an HTTP error.",
+                    message=message,
                     payload=error_payload,
                     http_status=exc.code,
                 )
@@ -1169,7 +1191,13 @@ class WeexTradeRestAdapter:
                 ) from exc
             raise WeexRestBusinessError(code="invalid_response", message="WEEX returned malformed JSON.") from exc
         validation_payload = payload
-        if (
+        has_futures_cancel_receipts = retain_futures_cancel_receipts and _has_futures_cancel_receipts(payload)
+        if has_futures_cancel_receipts and isinstance(payload, dict):
+            # A Futures cancel row can use success=false even for a cancel
+            # already in progress. Validate only the envelope here; the
+            # receipt validator checks the row against the signed request.
+            validation_payload = {key: value for key, value in payload.items() if key != "data"} if "data" in payload else None
+        elif (
             path in FUTURES_HTTP_200_SUCCESS_PATHS
             and isinstance(payload, dict)
             and str(payload.get("code") or "") == "200"
@@ -1185,6 +1213,10 @@ class WeexTradeRestAdapter:
             if mutation_action is None:
                 raise
             details = _merge_safe_details(mutation_details, **exc.safe_details())
+            if has_futures_cancel_receipts:
+                raise _mutation_unknown_error(
+                    message="WEEX returned cancellation receipts with a business error.", details=details,
+                ) from WeexRestBusinessError(code=exc.code, message=exc.message, payload=payload)
             if retain_batch_receipts and _has_batch_receipts(payload, market=market):
                 raise _mutation_unknown_error(
                     message="WEEX returned batch receipts with a business error.", details=details,
@@ -3498,6 +3530,184 @@ def _has_batch_receipts(payload: Any, *, market: str) -> bool:
         return bool(_extract_result_items(payload, container="orderList" if market == "spot" else None))
     except WeexRestBusinessError:
         return False
+
+
+def _has_futures_cancel_receipts(payload: Any) -> bool:
+    data = _payload_data(payload)
+    if isinstance(data, list):
+        return any(isinstance(row, dict) and "success" in row for row in data)
+    if not isinstance(data, dict) or "success" not in data:
+        return False
+    # An incomplete row still needs identity validation. A blank or mistyped
+    # business code does not establish a request-level rejection.
+    raw_code = data.get("code")
+    code = str(raw_code) if type(raw_code) in (str, int) else ""
+    return (
+        not code.strip()
+        or code in SUCCESS_CODES
+        or any(field in data for field in ("orderId", "origClientOrderId", "clientOrderId", "errorCode"))
+    )
+
+
+def _futures_cancel_row_rejected(row: dict[str, Any]) -> bool | None:
+    """Return False for accepted, True for rejected, and None for unknown."""
+    success = row.get("success")
+    code = row.get("errorCode")
+    message = row.get("errorMessage")
+    if "code" in row and (
+        type(row["code"]) not in (str, int) or str(row["code"]) not in SUCCESS_CODES
+    ):
+        return None
+    if success is True:
+        return False if code in (None, "") and message in (None, "") else None
+    if success is not False or not isinstance(code, str):
+        return None
+    if message is not None and not isinstance(message, str):
+        return None
+    if message in _FUTURES_CANCEL_RESULT_CODES and message != code:
+        return None
+    if code in _FUTURES_CANCEL_ACCEPTED_CODES:
+        return False
+    if code in _FUTURES_CANCEL_REJECTED_CODES:
+        return True
+    return None
+
+
+def _validate_pure_mutation_receipt(
+    *, action: str, market: str, endpoint: str, request_binding: dict[str, Any], payload: Any,
+) -> bool:
+    """Validate the one upstream receipt; return whether it contains a rejection."""
+    invalid = WeexRestBusinessError(
+        code="invalid_response", message="WEEX trade receipt did not confirm the request.", payload=payload,
+    )
+    list_actions = {"batch_order", "batch_cancel", "cancel_scope", "close_positions"}
+    if action in list_actions or endpoint == FUTURES_PLACE_TP_SL_PATH:
+        rows = _extract_result_items(
+            payload, container="orderList" if market == "spot" and action.startswith("batch_") else None,
+        )
+        expected_position = request_binding.get("positionId")
+        if action in {"batch_order", "batch_cancel"}:
+            kind, requested = _batch_request_identifiers(
+                action=action, market=market, request_binding=request_binding,
+            )
+            received = [_batch_response_identifier(row, identity_kind=kind) for row in rows]
+            if len(received) != len(requested) or set(received) != set(requested):
+                raise invalid
+        elif endpoint == FUTURES_PLACE_TP_SL_PATH and len(rows) != 1:
+            raise invalid
+        elif action == "close_positions" and expected_position is not None and len(rows) != 1:
+            raise invalid
+    else:
+        data = _payload_data(payload)
+        if not isinstance(data, dict):
+            raise invalid
+        rows = [data]
+
+    def matches(row: dict[str, Any], *fields: str) -> bool:
+        return all(
+            row.get(field) in (None, "") or str(row[field]) == str(request_binding[field])
+            for field in fields if field in request_binding
+        )
+
+    def has_order_id(row: dict[str, Any], field: str = "orderId") -> bool:
+        try:
+            _normalize_order_id(row.get(field))
+        except ValueError:
+            return False
+        return True
+
+    rejected = False
+    for row in rows:
+        if action == "close_positions" and (not has_order_id(row, "positionId") or not matches(row, "positionId")):
+            raise invalid
+        cancel = action in _CANCEL_ACTIONS
+        if action in {"cancel_order", "conditional_cancel"}:
+            if "orderId" in request_binding:
+                same_identity = has_order_id(row) and matches(row, "orderId")
+            else:
+                same_identity = _batch_response_identifier(
+                    row, identity_kind="spot_client_order_id",
+                ) == request_binding.get("origClientOrderId")
+            if not same_identity:
+                raise invalid
+        if not matches(row, "symbol"):
+            raise invalid
+
+        if cancel and market == "futures":
+            row_rejected = _futures_cancel_row_rejected(row)
+            if row_rejected is None or action == "cancel_scope" and not has_order_id(row):
+                raise invalid
+            rejected = rejected or row_rejected
+            continue
+
+        codes = [str(row[field]).strip() for field in ("errorCode", "code") if row.get(field) is not None]
+        failure_codes = {
+            code for code in codes if code and code not in SUCCESS_CODES
+            and not (code == "200" and endpoint in FUTURES_HTTP_200_SUCCESS_PATHS)
+        }
+        failure_message = next(
+            (str(row[field]).strip() for field in ("errorMessage", "errorMsg") if row.get(field)), "",
+        )
+        status = str(row.get("status") or "").upper()
+        reported_success = row.get("success")
+        if reported_success is not None and type(reported_success) is not bool:
+            raise invalid
+        if cancel and market == "spot":
+            positive = status in {"CANCELED", "CANCELLED", "CANCELING", "PENDING_CANCEL"}
+            negative = status in {"FAILED", "EXPIRED"} and bool(failure_codes or failure_message)
+            accepted_codes = {"SUCCESS_ORDER_CANCELED", "SUCCESS_ORDER_CANCELING"}
+            if action == "cancel_scope":
+                if not has_order_id(row):
+                    raise invalid
+                # The scope endpoint can return the upstream cancellation enum verbatim.
+                positive = positive or status in accepted_codes
+                negative = negative or status in {"FAILED_ORDER_NOT_FOUND", "FAILED_ORDER_FILLED"}
+            elif action == "batch_cancel" and status == "FAILED" and failure_message.upper() in accepted_codes:
+                # Batch cancellation can wrap the same enum in its per-item errorMsg.
+                positive, negative = True, False
+                failure_message = ""
+            if not positive and not negative:
+                raise invalid
+        else:
+            positive = reported_success is True
+            negative = reported_success is False or bool(failure_codes or failure_message)
+        if negative:
+            if positive or any(code.upper() in _CANCEL_UNKNOWN_CODES for code in (*failure_codes, failure_message)):
+                raise invalid
+            rejected = True
+            continue
+        if failure_codes or failure_message or reported_success is False:
+            raise invalid
+
+        if action in {"order", "batch_order", "conditional_order"} or endpoint == FUTURES_PLACE_TP_SL_PATH:
+            client_id = request_binding.get("newClientOrderId") or request_binding.get("clientAlgoId")
+            if (
+                not has_order_id(row)
+                or (market == "futures" and not positive)
+                or (client_id is not None and row.get("clientOrderId") not in (None, "", client_id))
+            ):
+                raise invalid
+        elif cancel:
+            if not positive or action == "cancel_scope" and not has_order_id(row):
+                raise invalid
+        elif action == "close_positions":
+            if not positive or not has_order_id(row, "successOrderId"):
+                raise invalid
+        elif action == "update_leverage":
+            if not _leverage_response_matches_request(
+                request_body=request_binding, response_payload=row, explicit_atomic=True,
+            ):
+                raise invalid
+        elif endpoint == FUTURES_MODIFY_TP_SL_PATH:
+            if not positive or not matches(row, "orderId"):
+                raise invalid
+        elif not (
+            matches(row, "marginType", "separatedType", "positionId", "isolatedPositionId", "autoAppendMargin")
+            and (positive or _has_success_code(payload, endpoint=endpoint)
+                 or (type(payload.get("code")) is int and payload["code"] == 0))
+        ):
+            raise invalid
+    return rejected
 
 
 def _normalized_item_result(
