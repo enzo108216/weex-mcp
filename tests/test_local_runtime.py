@@ -37,9 +37,11 @@ class LocalRuntimeTests(unittest.TestCase):
                 skill_manifest = skill.handle_jsonrpc(discover)["result"]["_meta"]["com.weex/mcp"]["compatibility"]
                 self.assertEqual(embedded_manifest["runtime_profile"], "embedded")
                 self.assertEqual(skill_manifest["runtime_profile"], "local_user")
-                self.assertEqual(embedded_manifest["tools"], skill_manifest["tools"])
+                funding_name = "account_get_funding_balances"
+                self.assertEqual(set(embedded_manifest["tools"]), {*skill_manifest["tools"], funding_name})
                 embedded_tools = {t["name"]: t for t in embedded.registry.list_tools()}
                 skill_tools = {t["name"]: t for t in skill.registry.list_tools()}
+                self.assertTrue(embedded_tools.pop(funding_name)["annotations"]["readOnlyHint"])
                 embedded_cancel = embedded_tools.pop("trade_cancel_order")
                 skill_cancel = skill_tools.pop("trade_cancel_order")
                 embedded_orders = embedded_tools.pop("account_get_orders")

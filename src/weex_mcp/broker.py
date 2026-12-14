@@ -11,6 +11,7 @@ from .settings import Settings
 from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
 from .tools.broker_management import broker_management_tools
 from .tools.broker_oauth import BrokerOAuthWorkflow
+from .tools.wallet import wallet_transfer_self_tool
 
 __all__ = ["build_broker_oauth_service", "build_broker_service"]
 
@@ -55,6 +56,8 @@ def build_broker_service(
     ]
     if secret_provider is not None and settings.broker_management_enabled:
         tools.extend(broker_management_tools())
+    if secret_provider is not None and settings.wallet_enabled:
+        tools.append(wallet_transfer_self_tool())
     return build_default_service(
         settings=settings,
         trade_enabled=trade_enabled,

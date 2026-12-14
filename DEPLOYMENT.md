@@ -21,8 +21,8 @@ request-level fallback, shadow write, or dual send is allowed.
 | Composition | Effective catalog | Private boundary |
 | --- | ---: | --- |
 | Standalone MCP (`standalone`): stdio or HTTP | 20 listed; 32 with an account; +14 Trade, +1 Wallet | Partner requires a startup-bound account; HTTP requires a service token |
-| Embedded Host (`embedded`): trusted Python library integration | 31 reads; 45 with Trade enabled | Trusted context, credential binding, and one-shot grant for writes |
-| Broker Cloud Deployment (`broker_server`): HTTP or Broker embedding | 22 listed; 34 with private reads; +14 Trade, +8 Broker management | Broker Host supplies verified tenant, account and credential bindings; OAuth-only library entry still has two tools |
+| Embedded Host (`embedded`): trusted Python library integration | 32 reads; +14 Trade, +1 Wallet | Trusted context, credential binding, and one-shot grant for writes |
+| Broker Cloud Deployment (`broker_server`): HTTP or Broker embedding | 22 listed; 34 with private reads; +14 Trade, +1 Wallet, +8 Broker management | Broker Host supplies verified tenant, account and credential bindings; OAuth-only library entry still has two tools |
 
 The 38-definition non-Partner registry is a library projection, not the basic
 runtime catalog. Only `serve` consults `WEEX_MCP_PROFILE`; unset or
@@ -42,7 +42,7 @@ unavailable; other tools keep their configured routes.
 | `WEEX_MCP_HOST_PORT` | Compose: no | `8080` | Host-published port |
 | `WEEX_MCP_CONTAINER_UID` / `WEEX_MCP_CONTAINER_GID` | Compose: no | `65532` / `65532` | Container runtime identity |
 | `WEEX_TRADE_ENABLED` | No | `false` | Opt in to Trade when the runtime has a private account binding |
-| `WEEX_WALLET_ENABLED` | No | `false` | Expose the same-UID transfer tool only in Standalone with a configured account |
+| `WEEX_WALLET_ENABLED` | No | `false` | Expose same-UID transfers in bound Standalone or Broker Host; Embedded sets `Settings(wallet_enabled=True)` |
 | `WEEX_BROKER_MANAGEMENT_ENABLED` | No | `false` | Expose eight management tools only in a trusted Broker Host with verified account and credential bindings |
 | `WEEX_MCP_STANDALONE_API_KEY`, `WEEX_MCP_STANDALONE_API_SECRET`, `WEEX_MCP_STANDALONE_API_PASSPHRASE` | Standalone private tools only | unset | Supply together from the process owner's secret configuration. Binds the process to one WEEX account. |
 | `WEEX_ALLOWED_ORIGINS` | No | empty | Comma-separated exact HTTP(S) browser origins |
@@ -206,12 +206,21 @@ Broker backend, which controls access in either case.
 
 ### Funding, Wallet, and Broker management
 
-Funding is included with the Account tools of a bound Standalone instance or
-Broker Host. It uses the configured Spot origin and returns exact decimal
-strings. These tools do not change the Embedded catalog.
+Funding is included with the Account tools of a bound Standalone instance,
+Embedded Host, or Broker Host. It uses the configured Spot origin and returns
+exact decimal strings. The Embedded credential binding must authorize
+`account.spot.get_funding_balances` and carry `accountDetails` permission evidence.
 
 `WEEX_WALLET_ENABLED=true` adds one same-UID transfer tool in bound
-Standalone. `WEEX_BROKER_MANAGEMENT_ENABLED=true` adds the eight management
+Standalone and Broker Host. The Broker Host authorizes it through
+`wallet.spot.transfer_self` in the verified context. An Embedded Host opts in
+with `Settings(wallet_enabled=True)`, requires the same Host capability plus
+`transfer` permission evidence, previews the exact transfer, and uses a
+one-shot grant to submit it. Wallet is independent of Trade. A pending or
+unknown Wallet outcome requires manual review; Wallet reconciliation records
+that requirement without sending another request.
+
+`WEEX_BROKER_MANAGEMENT_ENABLED=true` adds the eight management
 tools to a Broker Host built with a SecretProvider and verified account
 context. Both settings default to false. For Compose, put the Wallet
 setting in the service environment file. The service bearer and OAuth client

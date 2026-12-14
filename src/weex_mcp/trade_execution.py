@@ -142,9 +142,10 @@ def build_prepared_mutation(
     resolved_valid_until: int | None,
     prepare_expires_at: int,
 ) -> PreparedMutation:
-    if tool_name not in DIRECT_PRECONDITION_POLICIES:
+    policies = frozenset({"STATIC"}) if tool_name == "wallet_transfer_self" else DIRECT_PRECONDITION_POLICIES.get(tool_name)
+    if policies is None:
         raise PreparedMutationError("unknown direct mutation tool")
-    if precondition.policy not in DIRECT_PRECONDITION_POLICIES[tool_name]:
+    if precondition.policy not in policies:
         raise PreparedMutationError("precondition policy does not match the tool")
     for name, value in (
         ("tool_name", tool_name),
@@ -374,6 +375,7 @@ def execute_granted_mutation(
             != issued.prepared_mutation.execution_binding_digest
             or final_prepared.expires_at <= write_time
             or issued.grant.expires_at <= write_time
+            or (tool_name == "wallet_transfer_self" and issued.prepared_mutation.expires_at <= write_time)
             or (
                 invocation_context.credential_binding.valid_until is not None
                 and invocation_context.credential_binding.valid_until <= write_time

@@ -22,6 +22,13 @@ from .tools.trade import (
     _validate_direct_arguments,
     _validate_direct_prepare_details,
 )
+from .tools.wallet import (
+    _WALLET_ACTION,
+    _WALLET_TOOL,
+    _validate_wallet_arguments,
+    _wallet_reconciliation_template,
+    _wallet_risk_facts,
+)
 from .trade_execution import (
     Precondition,
     PreparedMutation,
@@ -69,6 +76,7 @@ _ACTIONS = {
     "trade_close_positions": "close_positions",
     "trade_adjust_position_margin": "adjust_position_margin",
     "trade_set_auto_append_margin": "set_auto_append_margin",
+    _WALLET_TOOL: _WALLET_ACTION,
 }
 _RESULT_STATUSES = frozenset(
     {"RESOLVED_ACCEPTED", "UNRESOLVED", "MANUAL_REVIEW_REQUIRED"}
@@ -195,7 +203,7 @@ class ReconciliationResult:
             raise ValueError("reconciliation result does not match status")
         _require_timestamp("observed_at", self.observed_at)
         evidence = _copy_object(self.evidence, name="evidence")
-        _validate_evidence(evidence)
+        _validate_evidence(evidence, wallet=self.tool_name == _WALLET_TOOL)
         evidence_kind = evidence["kind"]
         if (self.status == "MANUAL_REVIEW_REQUIRED") != (
             evidence_kind == "manual"
@@ -384,6 +392,15 @@ def _coerce_prepared_mutation(
         raise PreparedMutationError("prepared mutation is invalid") from exc
     if prepared.contract_version != "1":
         raise PreparedMutationError("prepared mutation contract version is invalid")
+    if prepared.tool_name == _WALLET_TOOL:
+        _validate_wallet_arguments(prepared.canonical_arguments)
+        if (
+            prepared.precondition.policy != "STATIC"
+            or prepared.precondition.facts != prepared.canonical_arguments
+            or prepared.risk_facts != _wallet_risk_facts(prepared.canonical_arguments)
+        ):
+            raise PreparedMutationError("prepared Wallet facts do not match the transfer")
+        return prepared
     try:
         _validate_direct_arguments(
             prepared.tool_name,
@@ -425,7 +442,10 @@ def _verify_reconciliation_binding(
         raise PreparedMutationError("prepared mutation market is invalid")
     if prepared.trading_mode not in {"live", "demo"}:
         raise PreparedMutationError("prepared mutation trading mode is invalid")
-    if (
+    if prepared.tool_name == _WALLET_TOOL:
+        if (prepared.market, prepared.trading_mode) != ("spot", "live"):
+            raise PreparedMutationError("prepared Wallet market binding is inconsistent")
+    elif (
         prepared.canonical_arguments.get("market") != prepared.market
         or prepared.canonical_arguments.get("trading_mode")
         != prepared.trading_mode
@@ -451,6 +471,9 @@ def _expected_reconciliation_template(
     market = prepared.market
     trading_mode = prepared.trading_mode
     tool_name = prepared.tool_name
+
+    if tool_name == _WALLET_TOOL:
+        return _wallet_reconciliation_template(arguments)
 
     if tool_name == "trade_place_order":
         symbol = _normalized_symbol(_required_string(arguments, "symbol"))
@@ -1449,7 +1472,9 @@ def _evidence_digest(
     return f"sha256:{digest}"
 
 
-def _validate_evidence(evidence: dict[str, Any]) -> None:
+def _validate_evidence(evidence: dict[str, Any], *, wallet: bool = False) -> None:
+    if wallet and evidence.get("kind") != "manual":
+        raise ValueError("Wallet evidence requires manual review.")
     kind = evidence.get("kind")
     if kind == "query":
         _require_exact_keys(
@@ -1545,6 +1570,18 @@ def _validate_evidence(evidence: dict[str, Any]) -> None:
             raise ValueError("manual evidence reason is invalid")
         if evidence["completeness"] != "unprovable":
             raise ValueError("manual evidence completeness is invalid")
+        if wallet:
+            identity = evidence["identity"]
+            if (
+                not isinstance(identity, dict)
+                or identity.get("wallet_scope") != "same_uid"
+                or not set(identity).issubset({"wallet_scope", "biz_id"})
+                or ("biz_id" in identity and not isinstance(identity["biz_id"], str))
+                or evidence["selector"] != {"market": "spot"}
+                or evidence["reason"] != "post_send_state_ambiguous"
+            ):
+                raise ValueError("manual Wallet evidence is invalid")
+            return
         _validate_identity(evidence["identity"])
         selector = evidence["selector"]
         if not isinstance(selector, dict) or not set(selector).issubset(

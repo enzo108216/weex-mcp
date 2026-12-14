@@ -7,6 +7,7 @@ from typing import Any
 MANIFEST_VERSION = 2
 TOOL_CONTRACT_VERSION = "2"
 _RUNTIME_PROFILES = frozenset({"standalone", "embedded", "broker_server", "default", "local_user"})
+BOUND_ACCOUNT_RUNTIME_PROFILES = frozenset({"standalone", "embedded", "broker_server"})
 _BROKER_TOOL_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "broker_oauth_generate_authorization_url": ("client_id", "redirect_uri"),
     "broker_oauth_exchange_code_for_api_key": ("client_id", "client_secret", "redirect_uri", "code", "code_verifier"),
@@ -247,13 +248,13 @@ def _validate_funding_wallet_broker_profiles(profile: str, tools: list[dict[str,
     for tool in tools:
         name, module = tool["name"], _tool_module(tool)
         if name == "account_get_funding_balances" and (
-            module != "account" or profile not in {"standalone", "broker_server"}
+            module != "account" or profile not in BOUND_ACCOUNT_RUNTIME_PROFILES
         ):
-            raise ValueError("Funding balances require a direct Account composition.")
+            raise ValueError("Funding balances require a bound Account composition.")
         if (name.startswith("wallet_") or module == "wallet") and (
-            profile != "standalone" or module != "wallet" or name != "wallet_transfer_self"
+            profile not in BOUND_ACCOUNT_RUNTIME_PROFILES or module != "wallet" or name != "wallet_transfer_self"
         ):
-            raise ValueError("Wallet self-transfer requires the standalone Wallet composition.")
+            raise ValueError("Wallet self-transfer requires a bound Wallet composition.")
         if (name.startswith("broker_management_") or module == "broker_management") and (
             profile != "broker_server" or module != "broker_management" or not name.startswith("broker_management_")
         ):
@@ -277,16 +278,16 @@ def _validate_runtime_profile(
         accepted.extend(group | {"partner"} for group in tuple(accepted))
         if broker_modules:
             accepted.append(broker_modules)  # Existing OAuth-only embedding API.
-        extension = "wallet" if runtime_profile == "standalone" else "broker_management"
-        if extension in modules:
-            valid_modules = "account" in modules and modules - {extension} in accepted
+        extensions = {"wallet", "broker_management"} if broker_modules else {"wallet"}
+        if modules & extensions:
+            valid_modules = "account" in modules and modules - extensions in accepted
         else:
             valid_modules = modules in accepted
     else:
         expected_modules = {"market", "account", "partner"}
         if trade_enabled:
             expected_modules.add("trade")
-        valid_modules = modules == expected_modules
+        valid_modules = modules - {"wallet"} == expected_modules if runtime_profile == "embedded" else modules == expected_modules
     if not valid_modules:
         raise ValueError(f"{runtime_profile} runtime profile modules do not match the effective tools.")
     if credential_modes:

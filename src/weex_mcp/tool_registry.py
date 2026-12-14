@@ -1577,6 +1577,22 @@ def build_default_registry(
     return ToolRegistry([tool for tool in tool_definitions if tool.module in active_modules])
 
 
+def _build_host_registry(*, runtime_profile: str, trade_enabled: bool, wallet_enabled: bool) -> ToolRegistry:
+    modules = {"market", "account", "partner"}
+    if trade_enabled:
+        modules.add("trade")
+    embedded = runtime_profile == "embedded"
+    registry = build_default_registry(
+        enabled_modules=modules, allow_dual_order_ids=embedded, include_funding_assets=embedded,
+    )
+    if embedded and wallet_enabled:
+        from .tools.wallet import wallet_transfer_self_tool
+
+        tools = [definition for tool in registry.list_tools() if (definition := registry.get_tool(tool["name"])) is not None]
+        return ToolRegistry([*tools, wallet_transfer_self_tool()])
+    return registry
+
+
 def _mode_variant(*, market: str, trading_mode: str | tuple[str, ...], status: str | None = None) -> dict[str, Any]:
     mode_schema: dict[str, Any]
     if isinstance(trading_mode, tuple):

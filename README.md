@@ -27,10 +27,10 @@ supports three modes: Standalone MCP (`standalone`), Embedded Host
 
 - Standalone lists 13 Market and 7 Partner tools. A configured account adds
   12 Account tools, including Funding. Trade and Wallet are separate opt-ins.
-- Embedded exposes 31 read tools, or 45 tools with Trade enabled. Only this
-  mode uses the Host's preview and execution grants.
+- Embedded exposes 32 read tools, including Funding, and 46 with Trade enabled.
+  Wallet adds one tool. Trade and Wallet use the Host's preview and execution grants.
 - Broker adds two OAuth tools. A trusted Broker Host can add Account (including
-  Funding), Trade, and Broker management with verified account bindings.
+  Funding), Trade, Wallet, and Broker management with verified account bindings.
 - Private calls use the signing account and routes selected by the deployment
   or Host. Tool arguments do not select another signing credential.
 
@@ -128,7 +128,14 @@ For a custom ASGI application with only public tools, use
 
 A trusted Python host uses `weex_mcp.local.build_embedded_service` and
 supplies its own SecretProvider, authenticated invocation context, and
-GrantConsumer for Trade. Trade-off exposes 31 tools; Trade-on exposes 45.
+GrantConsumer for Trade or Wallet writes. Funding requires
+`account.spot.get_funding_balances` and `accountDetails` evidence in the
+credential binding. Opt in to Wallet with `Settings(wallet_enabled=True)`;
+its grant is independent of `trade_enabled` and requires `wallet.spot.transfer_self`
+and `transfer` permission evidence. Wallet preview binds the same-account
+source and destination, coin, exact decimal amount, and optional `biz_id`.
+An unknown or pending Wallet result requires manual review. Preserve the
+business ID for that review and do not retry the transfer automatically.
 The paired official Skill uses `build_embedded_service` regardless of the
 HTTP profile. The old Local User builder (`build_local_user_service`) retains
 its discovery identity for prior candidate pins.
@@ -157,7 +164,9 @@ with `build_asgi_app(service=service, context_factory=verified_context)`.
 The Broker host must verify the caller before supplying the tenant, account,
 and credential binding. The service token alone does not grant access to
 private tools. The bound account includes Funding balances. Trade is
-separately enabled by the host. Set `WEEX_BROKER_MANAGEMENT_ENABLED=true` in
+separately enabled by the host. Set `WEEX_WALLET_ENABLED=true` in the Host's
+settings and grant `wallet.spot.transfer_self` in its verified context for
+same-UID transfers. Set `WEEX_BROKER_MANAGEMENT_ENABLED=true` in
 the Host's settings to add the eight account, Key, and transfer tools. The
 plain CLI and OAuth-only embedding do not expose them.
 See [Broker deployment](DEPLOYMENT.md#broker-oauth-serve-configuration).
@@ -227,10 +236,10 @@ boundary manifest. Hosts should validate tool names, `tool_set_digest`,
 | Module | Count | Access |
 | --- | ---: | --- |
 | Market | 13 | Public reads |
-| Account | 11 + Funding in bound direct modes | Trusted Host context and credential binding |
+| Account | 11 + Funding in the three bound modes | Trusted Host context and credential binding |
 | Partner | 7 | Read-only queries using the bound account |
 | Trade | 14 | One signed call in direct modes; embedded uses the Host-private workflow |
-| Wallet | 1 | Bound Standalone; explicit opt-in |
+| Wallet | 1 | Explicit opt-in in the three bound modes; an execution grant is required in Embedded |
 | Broker OAuth | 2 | Explicit Broker embedding or Broker `serve` profile |
 | Broker management | 8 | Bound Broker Host; explicit opt-in |
 
@@ -250,21 +259,21 @@ registration and Key creation send full credential fields only through
 `structuredContent`; the Broker Host must keep this data out of model context
 and logs. See [Broker management deployment](DEPLOYMENT.md#funding-wallet-and-broker-management).
 
-Embedded Trade execution follows this boundary:
+Embedded Trade and Wallet use the same execution flow:
 
 1. The Host calls private prepare and presents the returned canonical facts and
    risk to the controlling Skill or user.
 2. The Host stores an issued one-shot grant bound to the principal, account,
    tool, prepared artifact, and execution binding.
-3. The public Direct tool dispatch performs final prepare, atomically claims
-   the grant, crosses at most one write boundary, and finalizes the terminal
-   outcome.
+3. The public tool dispatch atomically claims the grant, repeats preparation,
+   sends at most one write, and records the outcome.
 4. Unknown or partial results require reconciliation before another write.
 
-Host-private reconciliation consumes the original digest-bound
+Host-private Trade reconciliation consumes the original digest-bound
 `PreparedMutation`, performs only action-aware Account reads, and returns
 closed typed evidence with an MCP-owned evidence digest. It is a library API,
 not an MCP tool, and it never infers rejection or non-delivery from absence.
+Wallet reconciliation records manual-review evidence and performs no network calls.
 Order placement remains `UNRESOLVED` without evidence tied to that dispatch.
 A matching client order or algo ID can identify an observed order but can be
 reused and does not establish which dispatch created it.
@@ -317,7 +326,7 @@ Known external defects are recorded in
 
 MCP Core owns protocol handling, tool contracts, trusted context, request
 signing and dispatch, receipt handling, and technical audit. In Embedded
-mode it also prepares Trade facts, consumes one-shot grants, and builds
+mode it also prepares Trade and Wallet facts, consumes one-shot grants, and builds
 read-only reconciliation evidence.
 
 The Host or Skill owns policy, user interaction, secret storage, grant

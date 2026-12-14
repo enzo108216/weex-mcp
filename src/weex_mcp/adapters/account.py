@@ -222,6 +222,7 @@ class WeexAccountRestAdapter:
         locale: str = "en-US",
         transport: PreparedTransport | None = None,
         time_func: Callable[[], float] | None = None,
+        enforce_funding_capabilities: bool = False,
     ):
         self.secret_provider = secret_provider
         self.spot_base_url = spot_base_url.rstrip("/")
@@ -230,6 +231,7 @@ class WeexAccountRestAdapter:
         self.locale = locale
         self.transport = transport or _default_transport
         self.time_func = time_func or time.time
+        self.enforce_funding_capabilities = enforce_funding_capabilities
 
     @property
     def _uses_official_demo_origin(self) -> bool:
@@ -285,7 +287,10 @@ class WeexAccountRestAdapter:
         credential = resolve_bound_credential(
             self.secret_provider,
             invocation_context=context,
-            required_capabilities=frozenset(),
+            required_capabilities=(
+                frozenset({"account.spot.get_funding_balances", "accountDetails"})
+                if self.enforce_funding_capabilities else frozenset()
+            ),
         )
         payload = self._signed_request(
             market="spot",

@@ -12,7 +12,7 @@ _MAX_IDENTITY_LENGTH = 256
 _TRUST_LEVELS = frozenset({"local_process", "authenticated_user", "service"})
 _MARKETS = frozenset({"spot", "futures"})
 _UPSTREAM_PERMISSIONS = frozenset(
-    {"spotTrading", "futuresTrading", "accountDetails"}
+    {"spotTrading", "futuresTrading", "accountDetails", "transfer"}
 )
 _EVIDENCE_STATES = frozenset({"verified", "unverified", "denied"})
 

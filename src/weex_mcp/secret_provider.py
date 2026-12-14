@@ -6,11 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from .audit import make_fingerprint
-from .invocation_context import AuthenticatedInvocationContext
-
-_UPSTREAM_PERMISSIONS = frozenset(
-    {"spotTrading", "futuresTrading", "accountDetails"}
-)
+from .invocation_context import _UPSTREAM_PERMISSIONS, AuthenticatedInvocationContext
 
 
 class SecretProviderError(ValueError):

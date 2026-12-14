@@ -16,6 +16,7 @@ from .adapters.trade_rest import WeexTradeRestAdapter
 from .adapters.wallet import WeexWalletRestAdapter
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink
 from .compatibility import (
+    BOUND_ACCOUNT_RUNTIME_PROFILES,
     build_boundary_static_manifest,
     build_compatibility_manifest,
 )
@@ -87,7 +88,14 @@ from .tools.trade import (
 from .tools.trade import (
     prepare_mutation as prepare_direct_mutation,
 )
-from .tools.wallet import transfer_self, wallet_transfer_self_tool
+from .tools.wallet import (
+    _WALLET_ACTION,
+    _WALLET_TOOL,
+    _execute_granted_transfer_self,
+    _prepare_wallet_transfer,
+    transfer_self,
+    wallet_transfer_self_tool,
+)
 from .trade_execution import (
     PreparedMutation,
     execute_granted_mutation,
@@ -98,10 +106,9 @@ if TYPE_CHECKING:
 
 LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 _PROFILES_WITHOUT_TRADE_WORKFLOW = frozenset({"standalone", "broker_server"})
-_NAMED_RUNTIME_PROFILES = _PROFILES_WITHOUT_TRADE_WORKFLOW | {"embedded"}
+_NAMED_RUNTIME_PROFILES = BOUND_ACCOUNT_RUNTIME_PROFILES
 _BOUND_MODULES = frozenset({"account", "partner", "trade", "wallet", "broker_management"})
 _FUNDING_TOOL = "account_get_funding_balances"
-_WALLET_TOOL = "wallet_transfer_self"
 _BROKER_STRUCTURED_ONLY = frozenset({
     "broker_oauth_generate_authorization_url",
     "broker_oauth_exchange_code_for_api_key",
@@ -228,9 +235,15 @@ class McpService:
         now_ms: int | None = None,
     ) -> PreparedMutation:
         self._require_trade_workflow_profile()
+        active_now = int(time.time() * 1000) if now_ms is None else now_ms
+        if tool_name == _WALLET_TOOL:
+            if self.runtime_profile != "embedded" or self._wallet_adapter is None or not self.registry.has_tool(tool_name):
+                raise ValueError("Wallet module is disabled.")
+            return _prepare_wallet_transfer(
+                arguments=arguments, context=invocation_context, adapter=self._wallet_adapter, now_ms=active_now,
+            )[0]
         if not self.settings.trade_enabled:
             raise ValueError("Trade module is disabled.")
-        active_now = int(time.time() * 1000) if now_ms is None else now_ms
         return prepare_direct_mutation(
             tool_name=tool_name,
             arguments=arguments,
@@ -351,7 +364,8 @@ class McpService:
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
                 ("broker", "Broker OAuth authorization and API key binding"),
-                ("wallet", "same-account Wallet transfers"),
+                ("wallet", "grant-authorized same-account Wallet transfers" if self.runtime_profile == "embedded"
+                 else "same-account Wallet transfers"),
                 ("broker_management", "Broker subaccount and internal transfer operations"),
                 (
                     "trade",
@@ -385,16 +399,19 @@ class McpService:
             else not isinstance(self.trade_adapter, FailClosedTradeAdapter)
         )
         grant_ready = pure_trade or not isinstance(self.grant_consumer, FailClosedGrantConsumer)
+        wallet_needs_grant = self.runtime_profile == "embedded" and "wallet" in modules
         direct_extension_ready = any(
             tool["_meta"]["com.weex/mcp"]["module"] in {"wallet", "broker_management"}
             and not tool["annotations"]["readOnlyHint"]
             for tool in tools
+        ) and not wallet_needs_grant
+        mutation_ready = (trade_present and adapter_ready and grant_ready) or direct_extension_ready or (
+            wallet_needs_grant and grant_ready
         )
-        mutation_ready = (trade_present and adapter_ready and grant_ready) or direct_extension_ready
         action_required = []
         if trade_present and not adapter_ready:
             action_required.append("configure_trade_adapter")
-        if trade_present and not grant_ready:
+        if (trade_present or wallet_needs_grant) and not grant_ready:
             action_required.append("configure_execution_grant_consumer")
         return {
             "effective_tools": [tool["name"] for tool in tools],
@@ -664,11 +681,13 @@ class McpService:
         result: dict[str, Any],
     ) -> dict[str, Any]:
         del arguments
-        if (
-            self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW
-            or not isinstance(name, str)
-            or name not in _DIRECT_PREPARE_SPECS
-        ):
+        if self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW or not isinstance(name, str):
+            return result
+        if name == _WALLET_TOOL and self.runtime_profile == "embedded":
+            action = _WALLET_ACTION
+        elif name in _DIRECT_PREPARE_SPECS:
+            action = _DIRECT_PREPARE_SPECS[name][0]
+        else:
             return result
         original_error = result.get("error")
         code = "invocation_rejected"
@@ -685,7 +704,7 @@ class McpService:
         )
         return {
             "ok": False,
-            "action": _DIRECT_PREPARE_SPECS[name][0],
+            "action": action,
             "outcome": {
                 "class": "invocation_rejected",
                 "write_attempted": False,
@@ -745,6 +764,11 @@ class McpService:
             )
 
         if name == _WALLET_TOOL and self._wallet_adapter is not None:
+            if self.runtime_profile == "embedded":
+                return _execute_granted_transfer_self(
+                    arguments, context, adapter=self._wallet_adapter, grant_consumer=self.grant_consumer,
+                    now=lambda: int(time.time() * 1000),
+                )
             return transfer_self(arguments, context, adapter=self._wallet_adapter)
         if name.startswith("broker_management_") and self._broker_management_adapter is not None:
             return call_broker_management(name, arguments, context, adapter=self._broker_management_adapter)
@@ -880,12 +904,18 @@ def build_default_service(
     }
     if direct_extensions and secret_provider is None:
         raise ValueError("Direct Account extensions require a configured SecretProvider.")
-    if _WALLET_TOOL in direct_extensions and runtime_profile == "standalone" and settings.wallet_enabled:
+    if _WALLET_TOOL in direct_extensions and runtime_profile in _NAMED_RUNTIME_PROFILES and settings.wallet_enabled:
+        wallet_capabilities = set()
+        if runtime_profile in {"broker_server", "embedded"}:
+            wallet_capabilities.add("wallet.spot.transfer_self")
+        if runtime_profile == "embedded":
+            wallet_capabilities.add("transfer")
         wallet_adapter = WeexWalletRestAdapter(
             secret_provider=active_secret_provider,
             spot_base_url=settings.spot_base_url,
             timeout_seconds=settings.account_timeout_seconds,
             locale=settings.request_locale,
+            required_capabilities=frozenset(wallet_capabilities),
         )
     if (
         any(name.startswith("broker_management_") for name in direct_extensions)
@@ -956,6 +986,7 @@ def build_default_service(
             futures_base_url=settings.futures_base_url,
             timeout_seconds=settings.account_timeout_seconds,
             locale=settings.request_locale,
+            enforce_funding_capabilities=runtime_profile == "embedded",
         ),
         partner_adapter=active_partner_adapter,
         trade_adapter=active_trade_adapter,

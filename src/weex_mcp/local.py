@@ -10,7 +10,7 @@ from .request_description import RequestDescriptionError, describe_request
 from .secret_provider import SecretProvider
 from .service import McpService, build_default_service
 from .settings import Settings
-from .tool_registry import build_default_registry
+from .tool_registry import _build_host_registry
 
 
 def build_embedded_service(
@@ -76,9 +76,8 @@ def _build_host_service(
     audit_sink: AuditSink | None,
 ) -> McpService:
 
-    registry = build_default_registry(
-        enabled_modules={"market", "account", "partner", "trade"},
-        allow_dual_order_ids=runtime_profile == "embedded",
+    registry = _build_host_registry(
+        runtime_profile=runtime_profile, trade_enabled=True, wallet_enabled=settings.wallet_enabled,
     )
     return build_default_service(
         settings=settings,

@@ -10,6 +10,7 @@ from .adapters.trade_rest import (
     TradeRequestBindingRequiresLiveState,
     build_trade_request_binding,
 )
+from .adapters.wallet import _TRANSFER_SELF_PATH, _WALLET_USER_AGENT, _transfer_self_body
 from .compatibility import build_compatibility_manifest
 from .invocation_context import (
     AccountBinding,
@@ -21,10 +22,12 @@ from .invocation_context import (
 from .schema_validation import SchemaValidationError, validate_tool_arguments
 from .secret_provider import ResolvedWeexCredential
 from .settings import Settings
-from .tool_registry import ToolRegistry, build_default_registry
+from .tool_registry import _build_host_registry
 from .tools import account as account_tools
 from .tools import market as market_tools
 from .tools.trade import _DIRECT_PREPARE_SPECS, _legacy_prepare_arguments
+from .tools.wallet import _WALLET_TOOL, _validate_wallet_arguments
+from .trade_execution import PreparedMutationError
 
 _AUTH_HEADERS = {
     "ACCESS-KEY": "***",
@@ -49,6 +52,7 @@ _MARKET_HANDLERS = {
 }
 _ACCOUNT_HANDLERS = {
     "account_get_balance": account_tools.get_balance,
+    "account_get_funding_balances": account_tools.get_funding_balances,
     "account_get_positions": account_tools.get_positions,
     "account_get_position": account_tools.get_position,
     "account_get_orders": account_tools.get_orders,
@@ -216,12 +220,13 @@ def describe_request(
             "Request description does not accept credential arguments.",
         )
 
-    registry = _local_registry(
+    registry = _build_host_registry(
+        runtime_profile=runtime_profile,
         trade_enabled=settings.trade_enabled,
-        allow_dual_order_ids=runtime_profile == "embedded",
+        wallet_enabled=settings.wallet_enabled,
     )
     tool = registry.get_tool(name)
-    if tool is None or name not in {*_MARKET_HANDLERS, *_ACCOUNT_HANDLERS, *_TRADE_ACTIONS}:
+    if tool is None or name not in {*_MARKET_HANDLERS, *_ACCOUNT_HANDLERS, *_TRADE_ACTIONS, _WALLET_TOOL}:
         raise RequestDescriptionError(
             "request_description_unsupported",
             "The selected tool is not available through the request-description API.",
@@ -254,6 +259,16 @@ def describe_request(
             handler=_ACCOUNT_HANDLERS[name],
             arguments=effective_arguments,
         )
+    elif name == _WALLET_TOOL:
+        try:
+            _validate_wallet_arguments(effective_arguments)
+        except PreparedMutationError as exc:
+            raise RequestDescriptionError("invalid_arguments", str(exc)) from exc
+        description = _request_description(
+            method="POST", base_url=settings.spot_base_url, path=_TRANSFER_SELF_PATH,
+            query={}, body=_transfer_self_body(**effective_arguments), locale=settings.request_locale,
+            authenticated=True, user_agent=_WALLET_USER_AGENT,
+        )
     else:
         effective_arguments = _legacy_prepare_arguments(
             tool_name=name,
@@ -275,16 +290,6 @@ def describe_request(
         }
     }
     return description
-
-
-def _local_registry(*, trade_enabled: bool, allow_dual_order_ids: bool) -> ToolRegistry:
-    modules = {"market", "account", "partner"}
-    if trade_enabled:
-        modules.add("trade")
-    return build_default_registry(
-        enabled_modules=modules,
-        allow_dual_order_ids=allow_dual_order_ids,
-    )
 
 
 def _describe_market(

@@ -396,8 +396,8 @@ class CompatibilityManifestTests(unittest.TestCase):
         deployment = (ROOT / "DEPLOYMENT.md").read_text()
         for required in (
             "13",
-            "31",
-            "45",
+            "32 read tools",
+            "46 with Trade enabled",
             "Local User",
             "Broker",
             "Partner",
