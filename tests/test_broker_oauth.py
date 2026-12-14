@@ -389,6 +389,8 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
             b'{"code":"81001","data":{"apiKey":"AK","secret":"SK","passphrase":"PP"}}',
             b'{"code":"81001","success":true}',
             b'{"code":"81001","data":{"code":0}}',
+            b'{"code":"81001","data":{"code":"0"}}',
+            b'{"code":"81001","data":{"code":"00000"}}',
             b'{"code":"00000","data":{"code":0,"apiKey":"AK","secret":"SK","passphrase":" "}}',
         ):
             with self.subTest(create_payload=create_payload):
@@ -423,6 +425,12 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
              "api_key_creation_result_unknown", None),
             (403, b'{"code":"81001"}', "api_key_already_bound", "81001"),
             (403, b'{"code":"81001","data":{"code":0}}', "api_key_creation_result_unknown", None),
+            (403, b'{"code":"81001","data":{"code":"0"}}', "api_key_creation_result_unknown", None),
+            (403, b'{"code":"81001","data":{"code":"00000"}}', "api_key_creation_result_unknown", None),
+            (403, b'{"code":"81001","data":{"code":false}}', "api_key_already_bound", "81001"),
+            (403, b'{"code":"81001","data":{"code":0.0}}', "api_key_already_bound", "81001"),
+            (403, b'{"code":"81001","data":{"code":" 0 "}}', "api_key_already_bound", "81001"),
+            (403, b'{"code":"81001","data":{"code":"OK"}}', "api_key_already_bound", "81001"),
             (403, b'{"code":"81000"}', "api_key_creation_failed", "81000"),
             (408, b'{"code":0,"data":{"code":"81001"}}', "api_key_creation_result_unknown", None),
         )

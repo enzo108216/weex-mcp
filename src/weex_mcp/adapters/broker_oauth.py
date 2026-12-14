@@ -417,7 +417,11 @@ def _has_create_success_evidence(value: Any) -> bool:
     code = data.get("code")
     # A compatible inner zero alone never proves creation, but it conflicts
     # with a purported definitive refusal.
-    return data.get("success") is True or (type(code) is int and code == 0)
+    return (
+        data.get("success") is True
+        or (type(code) is int and code == 0)
+        or (type(code) is str and code in {"0", "00000"})
+    )
 
 
 def _conflicting_create_http_body(raw: bytes) -> bool:
