@@ -2,48 +2,48 @@
 
 ## Candidate boundary status
 
-The tracked cross-repository proposal record remains
-`CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
+Version `0.1.0` is the unpublished first release candidate for all three
+runtime modes. Its static manifest status is `CANDIDATE_NEEDS_RELEASE_OWNER`.
+T18, production use, tags, and publication are not authorized by this status.
+
+The historical proposal record is `CANDIDATE_NEEDS_IMPLEMENTATION`, with digest
 `sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0`.
-That proposal marker is not active runtime behavior. This source branch
-contains MCP Core T5-T11 and the approved local `0.3.8` repair candidate with
-grant v2 and Host-private reconciliation. Boundary v1 and package `0.3.0`
-are `SUPERSEDED`; package `0.3.1` is a rejected unpublished artifact candidate.
-The prior `0.3.2` artifact remains available for local comparison. The active static manifest status is
-`CANDIDATE_NEEDS_RELEASE_OWNER`; artifact, cross-version, staging, and release
-gates remain separate. The candidate is unpublished, and T18, production,
-push, tag, and publish remain not authorized.
+It is not active runtime behavior. The previous boundary is `SUPERSEDED`.
 
 The reviewed narrowing policies are `BC-ERR-001` and `BC-PARTNER-001`.
-Old/new MCP and Trader combinations must fail closed; no request-level
-fallback, shadow write, or dual send is allowed.
+The paired Skill requires the exact wheel SHA-256, installed file hashes,
+and Embedded contract digests recorded in its `mcp-capability-mapping.json`.
+Matching the version alone is insufficient. A mismatch fails closed; no
+request-level fallback, shadow write, or dual send is allowed.
 
 ## Runtime compositions
 
 | Composition | Effective catalog | Private boundary |
 | --- | ---: | --- |
 | Standalone MCP (`standalone`): stdio or HTTP | 20 listed; 32 with an account; +14 Trade, +1 Wallet | Partner requires a startup-bound account; HTTP requires a service token |
-| Embedded host (`embedded`): trusted Python library integration | 31 reads; 45 with Trade enabled | Trusted context, credential binding, and one-shot grant for writes |
+| Embedded Host (`embedded`): trusted Python library integration | 31 reads; 45 with Trade enabled | Trusted context, credential binding, and one-shot grant for writes |
 | Broker Cloud Deployment (`broker_server`): HTTP or Broker embedding | 22 listed; 34 with private reads; +14 Trade, +8 Broker management | Broker Host supplies verified tenant, account and credential bindings; OAuth-only library entry still has two tools |
 
 The 38-definition non-Partner registry is a library projection, not the basic
 runtime catalog. Only `serve` consults `WEEX_MCP_PROFILE`; unset or
 `default` keeps the basic Market catalog and its existing discovery identity.
-The paired Skill uses `build_embedded_service` with the `embedded` identity. If a named mode's Spot origin is
-outside the Partner policy, only the Partner adapter is unavailable; the
-other tools keep their configured routes.
+The paired Skill always uses `build_embedded_service`. If a mode's Spot origin
+is outside the Partner allowlist, only the Partner adapter becomes
+unavailable; other tools keep their configured routes.
 
-## Required cloud configuration
+## Configuration
 
 | Environment variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `WEEX_MCP_PROFILE` | No | `default` | HTTP mode: `standalone`, `broker_server`, or `default` (Market only) |
-| `WEEX_SERVICE_AUTH_TOKEN` | Standalone `serve`: yes; Broker `serve`: optional | empty | Bearer token for `/mcp`; at least 32 printable ASCII characters without whitespace |
+| `WEEX_SERVICE_AUTH_TOKEN` | Default/Standalone `serve`: yes; Broker `serve`: optional | empty | Bearer token for `/mcp`; at least 32 printable ASCII characters without whitespace |
 | `WEEX_MCP_BIND_HOST` | No | `127.0.0.1` | Process or Compose bind address |
 | `WEEX_MCP_PORT` | No | `8080` | Container/process listen port |
 | `WEEX_MCP_HOST_PORT` | Compose: no | `8080` | Host-published port |
 | `WEEX_MCP_CONTAINER_UID` / `WEEX_MCP_CONTAINER_GID` | Compose: no | `65532` / `65532` | Container runtime identity |
 | `WEEX_TRADE_ENABLED` | No | `false` | Opt in to Trade when the runtime has a private account binding |
+| `WEEX_WALLET_ENABLED` | No | `false` | Expose the same-UID transfer tool only in Standalone with a configured account |
+| `WEEX_BROKER_MANAGEMENT_ENABLED` | No | `false` | Expose eight management tools only in a trusted Broker Host with verified account and credential bindings |
 | `WEEX_MCP_STANDALONE_API_KEY`, `WEEX_MCP_STANDALONE_API_SECRET`, `WEEX_MCP_STANDALONE_API_PASSPHRASE` | Standalone private tools only | unset | Supply together from the process owner's secret configuration. Binds the process to one WEEX account. |
 | `WEEX_ALLOWED_ORIGINS` | No | empty | Comma-separated exact HTTP(S) browser origins |
 | `WEEX_MAX_REQUEST_BYTES` | No | `1048576` | Maximum request body size |
@@ -62,7 +62,7 @@ or command line.
 ## Run as a process
 
 ```bash
-python -m pip install 'weex-mcp[server]'
+python -m pip install './weex_mcp-0.1.0-py3-none-any.whl[server]'
 export WEEX_SERVICE_AUTH_TOKEN='replace-with-at-least-32-random-ascii-characters'
 weex-mcp serve --workers 1
 ```
@@ -106,8 +106,9 @@ firewall/network policy, request-body log suppression, and gateway controls.
 
 ## MCP and credential boundary
 
-Standalone `serve` requires `Authorization: Bearer <WEEX_SERVICE_AUTH_TOKEN>` for
-`POST /mcp`. In Broker `serve`, the same check applies when a token is set.
+Default and Standalone `serve` require
+`Authorization: Bearer <WEEX_SERVICE_AUTH_TOKEN>` for `POST /mcp`. In Broker
+`serve`, the same check applies when a token is set.
 Default HTTP serves Market only. Standalone lists Partner regardless of the
 account configuration; a configured standalone process gives its local
 stdio client, or an authenticated HTTP client, access to the startup-bound account.
@@ -118,8 +119,9 @@ For multi-tenant Broker, the trusted host creates
 `AuthenticatedInvocationContext`, selects the account and route, and supplies
 a credential binding resolved by its SecretProvider. The service token is
 only a transport credential; private operations still require the verified
-invocation context. No private tool takes credentials or credential references
-in its arguments.
+invocation context. A private tool never takes its signing credential or
+credential reference in its arguments. OAuth client parameters and Broker
+management passwords, Passphrases, and target API keys are operation inputs.
 
 For Direct mutations in an embedded host:
 
@@ -195,11 +197,8 @@ The command-line profile lists Market, the seven Partner queries and the two OAu
 To enable private Account and Trade, the Broker Host calls
 `build_broker_service(settings=settings, secret_provider=provider)` and
 passes the resulting service and the Host's `context_factory` to
-`build_asgi_app`. OAuth client settings
-are request arguments. The former `WEEX_MCP_BROKER_FLOW_STORE_FACTORY`,
-`WEEX_MCP_BROKER_CLIENT_ID`, `WEEX_MCP_BROKER_CLIENT_SECRET`, and
-`WEEX_MCP_BROKER_REDIRECT_URI` are no longer read by MCP. Do not send the
-`0.3.11` candidate's `flow_id` requests to this version.
+`build_asgi_app`. OAuth client settings are supplied per call. The Broker
+Host manages callback state and credential storage.
 
 When configured, `WEEX_SERVICE_AUTH_TOKEN` enables the existing bearer check.
 When omitted, `serve` adds no bearer check. Keep this endpoint private to the
@@ -209,7 +208,7 @@ Broker backend, which controls access in either case.
 
 Funding is included with the Account tools of a bound Standalone instance or
 Broker Host. It uses the configured Spot origin and returns exact decimal
-strings. Embedded catalogs and the existing Skill package pin are unchanged.
+strings. These tools do not change the Embedded catalog.
 
 `WEEX_WALLET_ENABLED=true` adds one same-UID transfer tool in bound
 Standalone. `WEEX_BROKER_MANAGEMENT_ENABLED=true` adds the eight management
@@ -288,26 +287,20 @@ artifact, cross-version, staging, or release completion.
 
 ## Release checklist
 
-Version `0.1.0` is an unpublished unified candidate. Broker `serve` and Trader
-can install the same verified wheel; Trader uses its Local User composition
-regardless of the server profile environment setting. The prior
-`0.3.13`, `0.3.12`, `0.3.11`, and `0.3.9` candidates remain unpublished.
-
-Version `0.3.8` is unpublished; `0.3.1` is a rejected unpublished artifact
-candidate and `0.3.0` remains an unpublished superseded candidate.
-
 1. Fix an exact commit and contract pair.
-2. From the fixed grant-v2 source commit, build one candidate artifact set outside
-   the checkout.
-3. Record wheel/sdist hashes plus every manifest digest.
+2. Build one `0.1.0` candidate artifact set from that commit outside the
+   checkout.
+3. Record the wheel and sdist hashes, installed file hashes, and manifest
+   digests. Verify the paired Skill against that wheel and the Embedded
+   contract. A rebuild, including after packaging metadata changes, needs its
+   own artifact verification and matching pin.
 4. Run full source, sdist, wheel, local startup, Registry-schema, Compose, and
    image verification.
 5. Preserve the candidate artifact bytes.
 6. Only after separate publication authorization, publish the exact artifact
    that passed verification.
 
-Do not rebuild and claim byte identity, reuse a version number, push a tag, or
-publish from this implementation authorization.
+A Git merge or an updated candidate pin does not publish the package.
 
 ## Rollback
 

@@ -2,13 +2,12 @@
 
 <!-- mcp-name: io.github.weex-labs/weex-mcp -->
 
-WEEX MCP is a Python 3.11+ Model Context Protocol implementation for WEEX
-public market data and Host-composed private account, Partner, and trading
-operations.
+WEEX MCP is a Python 3.11+ Model Context Protocol server and library for
+WEEX Market, Account, Partner, Trade, and Broker operations.
 
-Version `0.1.0` is an unpublished candidate. The same wheel supports
-Trader's Local User runtime and the Broker OAuth service. T18 and production
-use are not authorized.
+Version `0.1.0` is the unpublished first release candidate. One distribution
+supports three modes: Standalone MCP (`standalone`), Embedded Host
+(`embedded`), and Broker Cloud Deployment (`broker_server`).
 
 ## Contents
 
@@ -26,44 +25,30 @@ use are not authorized.
 
 ## Capabilities
 
-- All three modes support Market, Account, Trade and the seven Partner queries.
-  Standalone stdio and HTTP list 13 public Market and 7 Partner tools, plus
-  12 Account tools when an account is configured and 14 Trade tools when enabled.
-- Embedded mode with Trade off exposes 31 read tools: 13 Market, 11 Account, and
-  7 Partner.
-- A trusted embedded host with Trade on exposes 45 tools: the 31 read
-  tools plus 14 Direct mutation tools.
-- The library registry without Partner has 38 definitions. This is a library
-  projection, not the basic runtime catalog.
-- Broker mode adds two OAuth tools. Private Account, Partner and Trade require a
-  Broker host that binds each authenticated request to a WEEX account.
-- Tools cannot select the signing account or environment through request
-  arguments. A trusted Host supplies identity and account bindings out of band,
-  and supplies execution grants when using the Embedded Trade workflow.
-- Responses use typed business projections. Transport metadata remains in MCP
-  top-level metadata; technical audit data is written only to the configured
-  audit sink.
+- Standalone lists 13 Market and 7 Partner tools. A configured account adds
+  12 Account tools, including Funding. Trade and Wallet are separate opt-ins.
+- Embedded exposes 31 read tools, or 45 tools with Trade enabled. Only this
+  mode uses the Host's preview and execution grants.
+- Broker adds two OAuth tools. A trusted Broker Host can add Account (including
+  Funding), Trade, and Broker management with verified account bindings.
+- Private calls use the signing account and routes selected by the deployment
+  or Host. Tool arguments do not select another signing credential.
 
 ## Candidate MCP/Trader boundary contract
 
-The tracked cross-repository proposal record remains
-`CANDIDATE_NEEDS_IMPLEMENTATION` with boundary digest
+The historical proposal record is `CANDIDATE_NEEDS_IMPLEMENTATION`, with digest
 `sha256:73194dd0b1892f6050ca073be009cfaab60b92da033cf08fc852a041320027a0`.
-That proposal marker is excluded from active compatibility v2. It is
-not active runtime behavior. The active static manifest status is
-`CANDIDATE_NEEDS_RELEASE_OWNER`; it identifies an approved local candidate and
-does not authorize publication. Boundary v1
-`sha256:07d3e11874c1f8956680b87e725061f486c9a001236bbf105b12be8dce2322a1`
-and package `0.3.0` are `SUPERSEDED`, not published. Package `0.3.1` is a
-rejected unpublished artifact candidate and must not be pinned or published.
-This source branch implements T5-T11, the grant-v2 correction, and the
-Host-private reconciliation boundary; artifact, cross-version, staging, and
-release gates remain separate.
+It is excluded from active compatibility v2 and is not active runtime behavior.
+The previous boundary is `SUPERSEDED`. The current static manifest status is
+`CANDIDATE_NEEDS_RELEASE_OWNER`. Publication, T18, and production use are
+not authorized by this status.
 
-The reviewed narrowing policies include `BC-ERR-001` and
-`BC-PARTNER-001`. The machine contract and 79-capability field-source
-evidence are in `skills/weex-trader-skill/references/` in the matching WEEX
-Agent Skills checkout. From that checkout, verify the fixed pair with:
+The reviewed narrowing policies are `BC-ERR-001` and `BC-PARTNER-001`.
+The paired Skill pins the exact candidate wheel hash, installed file hashes,
+and Embedded contract digests in `mcp-capability-mapping.json` under
+`skills/weex-trader-skill/references/` in the matching WEEX Agent Skills
+checkout. Another wheel labeled `0.1.0` does not satisfy that pin. From the
+matching checkout, verify the fixed pair with:
 
 ```bash
 python3 skills/weex-trader-skill/scripts/verify_mcp_boundary_pair.py --mcp-root <this-checkout>
@@ -71,7 +56,8 @@ python3 skills/weex-trader-skill/scripts/verify_mcp_boundary_pair.py --mcp-root 
 
 ## Installation
 
-Install the verified local wheel from the directory that contains it:
+Install the verified local candidate wheel from the directory that contains
+it. When installing for the paired Skill, use the wheel specified by its pin:
 
 ```bash
 python -m pip install './weex_mcp-0.1.0-py3-none-any.whl'
@@ -83,7 +69,7 @@ For HTTP serving, install the same wheel with the `server` extra instead:
 python -m pip install './weex_mcp-0.1.0-py3-none-any.whl[server]'
 ```
 
-For published versions, use `python -m pip install weex-mcp`, or
+After publication, use `python -m pip install weex-mcp`, or
 `python -m pip install 'weex-mcp[server]'` for HTTP serving.
 
 For source development:
@@ -94,12 +80,11 @@ python -m pip install -e '.[dev,server]'
 
 ## Runtime modes
 
-Only embedded hosts use the Trade workflow: preview preparation, execution
-grants, and reconciliation. Standalone and Broker tools do not attach that
-workflow to a call. Each of their Trade tools signs and submits one request
-without querying before or after it, or retrying a write. A successful call
-returns the upstream receipt; it does not independently verify fulfillment.
-The Broker OAuth flow retains its existing behavior.
+Only Embedded hosts use the Trade workflow: preview preparation, execution
+grants, and reconciliation. Standalone and Broker Trade calls sign and
+submit one request, with no preview, grant, readback, or write retry. A
+successful call returns the upstream receipt; it does not establish final
+execution. The two Broker OAuth tools follow their separate OAuth contract.
 
 Standalone and Broker list the seven Partner queries by mode. They still
 require a bound account to sign the request, with no Partner permission probe.
@@ -144,9 +129,9 @@ For a custom ASGI application with only public tools, use
 A trusted Python host uses `weex_mcp.local.build_embedded_service` and
 supplies its own SecretProvider, authenticated invocation context, and
 GrantConsumer for Trade. Trade-off exposes 31 tools; Trade-on exposes 45.
-The paired official Skill uses `build_embedded_service`. The older
-`build_local_user_service` retains its existing discovery identity for
-applications pinned to that contract.
+The paired official Skill uses `build_embedded_service` regardless of the
+HTTP profile. The old Local User builder (`build_local_user_service`) retains
+its discovery identity for prior candidate pins.
 
 `weex_mcp.local.describe_request` is a library-only API for redacted,
 side-effect-free request descriptions. Pass `runtime_profile="embedded"` to
@@ -316,8 +301,8 @@ this branch into a published release.
 
 - `unauthorized`: the trusted Host did not provide a complete private
   invocation context.
-- `grant_consumer_unconfigured`: the Host exposed Direct tools without a
-  durable grant store.
+- `grant_consumer_unconfigured`: the Embedded Host exposed Trade tools
+  without a durable grant store.
 - `module_disabled`: Trade is off in the selected private composition.
 - Unknown or partial write result: reconcile by stable request identity before
   considering another write.
@@ -330,10 +315,10 @@ Known external defects are recorded in
 
 ## Operational boundary
 
-MCP Core owns protocol handling, static contracts, trusted-context enforcement,
-prepare/digest construction, one-shot grant consumption, action-aware
-reconciliation reads and evidence digests, adapter invocation, typed outcome
-projection, transport metadata, and technical audit emission.
+MCP Core owns protocol handling, tool contracts, trusted context, request
+signing and dispatch, receipt handling, and technical audit. In Embedded
+mode it also prepares Trade facts, consumes one-shot grants, and builds
+read-only reconciliation evidence.
 
 The Host or Skill owns policy, user interaction, secret storage, grant
 issuance, reconciliation UX and durable state, TLS, gateway policy, monitoring, rate
