@@ -109,6 +109,7 @@ def build_compatibility_manifest(
             credential_modes.update(_credential_modes(credential_schema))
 
     _validate_broker_catalog(runtime_profile, tools)
+    _validate_funding_wallet_broker_profiles(runtime_profile, tools)
     names.sort()
     schemas.sort(key=lambda item: item["name"])
     effective_trade_enabled = "trade" in modules
@@ -160,6 +161,7 @@ def build_boundary_static_manifest(
             }
         )
     _validate_broker_catalog(composition_kind, projections)
+    _validate_funding_wallet_broker_profiles(composition_kind, projections)
     projections.sort(key=lambda item: item["name"])
     manifest: dict[str, Any] = {
         "status": "CANDIDATE_NEEDS_RELEASE_OWNER",
@@ -241,6 +243,23 @@ def _validate_broker_catalog(profile: str, tools: list[dict[str, Any]]) -> None:
             raise ValueError("broker_server runtime profile has an invalid Broker OAuth tool contract.")
 
 
+def _validate_funding_wallet_broker_profiles(profile: str, tools: list[dict[str, Any]]) -> None:
+    for tool in tools:
+        name, module = tool["name"], _tool_module(tool)
+        if name == "account_get_funding_balances" and (
+            module != "account" or profile not in {"standalone", "broker_server"}
+        ):
+            raise ValueError("Funding balances require a direct Account composition.")
+        if (name.startswith("wallet_") or module == "wallet") and (
+            profile != "standalone" or module != "wallet" or name != "wallet_transfer_self"
+        ):
+            raise ValueError("Wallet self-transfer requires the standalone Wallet composition.")
+        if (name.startswith("broker_management_") or module == "broker_management") and (
+            profile != "broker_server" or module != "broker_management" or not name.startswith("broker_management_")
+        ):
+            raise ValueError("Broker management requires the broker_server management composition.")
+
+
 def _validate_runtime_profile(
     *,
     runtime_profile: str,
@@ -258,7 +277,11 @@ def _validate_runtime_profile(
         accepted.extend(group | {"partner"} for group in tuple(accepted))
         if broker_modules:
             accepted.append(broker_modules)  # Existing OAuth-only embedding API.
-        valid_modules = modules in accepted
+        extension = "wallet" if runtime_profile == "standalone" else "broker_management"
+        if extension in modules:
+            valid_modules = "account" in modules and modules - {extension} in accepted
+        else:
+            valid_modules = modules in accepted
     else:
         expected_modules = {"market", "account", "partner"}
         if trade_enabled:

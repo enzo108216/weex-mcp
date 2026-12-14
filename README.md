@@ -28,7 +28,7 @@ use are not authorized.
 
 - All three modes support Market, Account, Trade and the seven Partner queries.
   Standalone stdio and HTTP list 13 public Market and 7 Partner tools, plus
-  11 Account tools when an account is configured and 14 Trade tools when enabled.
+  12 Account tools when an account is configured and 14 Trade tools when enabled.
 - Embedded mode with Trade off exposes 31 read tools: 13 Market, 11 Account, and
   7 Partner.
 - A trusted embedded host with Trade on exposes 45 tools: the 31 read
@@ -37,9 +37,9 @@ use are not authorized.
   projection, not the basic runtime catalog.
 - Broker mode adds two OAuth tools. Private Account, Partner and Trade require a
   Broker host that binds each authenticated request to a WEEX account.
-- Private tools accept no public credential, confirmation, environment, or
-  delegated-reference fields. A trusted Host supplies identity, account,
-  credential, and execution-grant bindings out of band.
+- Tools cannot select the signing account or environment through request
+  arguments. A trusted Host supplies identity and account bindings out of band,
+  and supplies execution grants when using the Embedded Trade workflow.
 - Responses use typed business projections. Transport metadata remains in MCP
   top-level metadata; technical audit data is written only to the configured
   audit sink.
@@ -130,6 +130,11 @@ account. Set `WEEX_TRADE_ENABLED=true` to also expose its Trade tools.
 HTTP callers that hold the service token can use that configured account;
 keep this token within the intended client boundary.
 
+The bound account can query Funding balances through
+`account_get_funding_balances`. Set `WEEX_WALLET_ENABLED=true` to expose
+`wallet_transfer_self` for transfers within that same UID. Wallet is off by
+default and is independent of Trade.
+
 For a custom ASGI application with only public tools, use
 `weex_mcp.service.build_default_service()` and pass its result to
 `weex_mcp.asgi_app.build_asgi_app(service=service)`.
@@ -166,7 +171,10 @@ To add the private base tools, compose
 with `build_asgi_app(service=service, context_factory=verified_context)`.
 The Broker host must verify the caller before supplying the tenant, account,
 and credential binding. The service token alone does not grant access to
-private tools. Trade is separately enabled by the host.
+private tools. The bound account includes Funding balances. Trade is
+separately enabled by the host. Set `WEEX_BROKER_MANAGEMENT_ENABLED=true` in
+the Host's settings to add the eight account, Key, and transfer tools. The
+plain CLI and OAuth-only embedding do not expose them.
 See [Broker deployment](DEPLOYMENT.md#broker-oauth-serve-configuration).
 
 ### Docker Compose
@@ -234,10 +242,12 @@ boundary manifest. Hosts should validate tool names, `tool_set_digest`,
 | Module | Count | Access |
 | --- | ---: | --- |
 | Market | 13 | Public reads |
-| Account | 11 | Trusted Host context and credential binding |
+| Account | 11 + Funding in bound direct modes | Trusted Host context and credential binding |
 | Partner | 7 | Read-only queries using the bound account |
-| Trade | 14 | Direct mutation plus Host-private prepare/reconcile and one-shot grant |
+| Trade | 14 | One signed call in direct modes; embedded uses the Host-private workflow |
+| Wallet | 1 | Bound Standalone; explicit opt-in |
 | Broker OAuth | 2 | Explicit Broker embedding or Broker `serve` profile |
+| Broker management | 8 | Bound Broker Host; explicit opt-in |
 
 The 14 Direct tools cover order placement/cancel, leverage, margin mode, batch
 operations, open-order cancellation, conditional orders, TP/SL, position
@@ -245,12 +255,17 @@ close, position margin, and auto-append margin.
 
 ## Credential and authorization boundary
 
-Private Account, Partner, and Trade input schemas contain only business arguments. The Host creates an
+Private Account, Partner, Trade, Wallet, and Broker management inputs contain
+business arguments. The Host creates an
 authenticated invocation context and supplies a trusted credential binding.
 MCP Core resolves the binding through the injected SecretProvider; callers
-cannot submit plaintext keys or references in tool JSON.
+cannot select the signing credential in tool JSON. A Broker management
+password, Passphrase, or target API Key is an operation parameter. Successful
+registration and Key creation send full credential fields only through
+`structuredContent`; the Broker Host must keep this data out of model context
+and logs. See [Broker management deployment](DEPLOYMENT.md#funding-wallet-and-broker-management).
 
-Trade execution follows this boundary:
+Embedded Trade execution follows this boundary:
 
 1. The Host calls private prepare and presents the returned canonical facts and
    risk to the controlling Skill or user.

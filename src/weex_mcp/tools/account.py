@@ -22,6 +22,23 @@ def get_balance(arguments: dict[str, Any], context: AuthenticatedInvocationConte
     )
 
 
+def get_funding_balances(
+    arguments: dict[str, Any],
+    context: AuthenticatedInvocationContext,
+    *,
+    adapter: AccountAdapter,
+) -> dict[str, Any]:
+    read_funding = getattr(adapter, "get_funding_balances", None)
+    if not callable(read_funding):
+        return error_response("capability_unavailable", "The configured Account adapter does not provide Funding balances.")
+    return _call_account_adapter(
+        arguments,
+        context,
+        required_fields=(),
+        call=lambda: read_funding(coin=arguments.get("coin"), context=context),
+    )
+
+
 def get_positions(arguments: dict[str, Any], context: AuthenticatedInvocationContext, *, adapter: AccountAdapter) -> dict[str, Any]:
     return _call_account_adapter(
         arguments,

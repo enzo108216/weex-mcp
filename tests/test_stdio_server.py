@@ -169,7 +169,7 @@ class StdioServerTests(unittest.TestCase):
                 self.assertNotIn("fixture-stdio", json.dumps(called))
                 transport.assert_called_once()
                 self.assertEqual(transport.call_args.args[0]["headers"]["ACCESS-KEY"], "fixture-stdio-key")
-        self.assertEqual(results, [(31, False), (45, True)])
+        self.assertEqual(results, [(32, False), (46, True)])
 
     def test_stdio_rejects_an_incomplete_startup_credential(self):
         with patch.dict(os.environ, {"WEEX_MCP_STANDALONE_API_KEY": "incomplete-fixture"}, clear=True):

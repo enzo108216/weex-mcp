@@ -16,6 +16,7 @@ from .secret_provider import ResolvedWeexCredential, SecretProviderError
 from .service import McpService, build_default_service
 from .settings import Settings, SettingsError
 from .tool_registry import ToolRegistry, build_default_registry
+from .tools.wallet import wallet_transfer_self_tool
 
 _CREDENTIAL_VARIABLES = (
     "WEEX_MCP_STANDALONE_API_KEY",
@@ -125,7 +126,16 @@ def build_standalone_service(
         modules.add("account")
     if trade_enabled:
         modules.add("trade")
-    registry = build_default_registry(enabled_modules=modules, pure_trade=True)
+    registry = build_default_registry(
+        enabled_modules=modules, pure_trade=True, include_funding_assets=values is not None,
+    )
+    if values is not None and settings.wallet_enabled:
+        tools = [
+            definition
+            for tool in registry.list_tools()
+            if (definition := registry.get_tool(tool["name"])) is not None
+        ]
+        registry = ToolRegistry([*tools, wallet_transfer_self_tool()])
     provider = (
         _StandaloneSecretProvider(values=values, settings=settings, registry=registry)
         if values is not None

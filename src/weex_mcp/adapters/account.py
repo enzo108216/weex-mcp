@@ -13,11 +13,12 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..invocation_context import AuthenticatedInvocationContext
-from ..secret_provider import SecretProvider, resolve_bound_credential
+from ..secret_provider import SecretProvider, SecretProviderError, resolve_bound_credential
 from .market import FUTURES_STANDARD_DEMO_ORIGINS
 from .rest_errors import (
     WeexHttpResponse,
     WeexRestBusinessError,
+    WeexRestPayload,
     add_http_status,
     decode_json_transport,
     raw_rest_payload,
@@ -26,6 +27,7 @@ from .rest_errors import (
 SPOT_BASE_URL = "https://api-spot.weex.com"
 FUTURES_BASE_URL = "https://api-contract.weex.com"
 SPOT_BALANCE_PATH = "/api/v3/account"
+SPOT_FUNDING_BALANCES_PATH = "/api/v3/account/funding-assets"
 SPOT_OPEN_ORDERS_PATH = "/api/v3/openOrders"
 SPOT_ALL_ORDERS_PATH = "/api/v3/allOrders"
 SPOT_ORDER_PATH = "/api/v3/order"
@@ -60,6 +62,8 @@ _FUTURES_TRADE_MAX_AGE_MS = 365 * _DAY_MS
 _MILLISECOND_TIMESTAMP_MIN = 1_000_000_000_000
 _SPOT_TAX_MONTH_PATTERN = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
 _SPOT_TAX_MIN_MONTH = "2021-01"
+_FUNDING_BALANCE_AMOUNT_FIELDS = ("balance", "available", "frozen", "locked")
+_FUNDING_BALANCE_DECIMAL_PATTERN = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 _FUTURES_INCOME_TYPES = frozenset(
     {
         "unknown_collateral_transaction_type",
@@ -263,6 +267,58 @@ class WeexAccountRestAdapter:
             credential=credential,
         )
         return _normalize_balance_response(market=normalized_market, trading_mode=normalized_mode, payload=payload)
+
+    def get_funding_balances(
+        self,
+        *,
+        coin: str | None = None,
+        context: AuthenticatedInvocationContext,
+    ) -> dict[str, Any]:
+        if coin is not None and not isinstance(coin, str):
+            raise ValueError("coin must be a string.")
+        if (
+            isinstance(context, AuthenticatedInvocationContext)
+            and context.account_binding is not None
+            and "spot" not in context.account_binding.allowed_markets
+        ):
+            raise SecretProviderError("permission_denied", "Account binding does not allow the required market.")
+        credential = resolve_bound_credential(
+            self.secret_provider,
+            invocation_context=context,
+            required_capabilities=frozenset(),
+        )
+        payload = self._signed_request(
+            market="spot",
+            method="GET",
+            path=SPOT_FUNDING_BALANCES_PATH,
+            query={"coin": coin} if coin is not None else {},
+            body={},
+            credential=credential,
+        )
+        raw = raw_rest_payload(payload)
+        if not isinstance(raw, dict) or type(raw.get("code")) is not int or raw["code"] != 0:
+            raise WeexRestBusinessError(
+                code="invalid_response", message="WEEX funding balances response lacked a success envelope.", payload=payload,
+            )
+        rows = _require_object_items(raw.get("data"), resource="funding balances", payload=payload)
+        balances = []
+        for row in rows:
+            asset = row.get("asset")
+            if not isinstance(asset, str) or not asset.strip() or any(
+                not isinstance(amount := row.get(field), str)
+                or _FUNDING_BALANCE_DECIMAL_PATTERN.fullmatch(amount) is None
+                for field in _FUNDING_BALANCE_AMOUNT_FIELDS
+            ):
+                raise WeexRestBusinessError(
+                    code="invalid_response", message="WEEX funding balance row was invalid.", payload=payload,
+                )
+            balances.append({field: row[field] for field in ("asset", *_FUNDING_BALANCE_AMOUNT_FIELDS)})
+        result: dict[str, Any] = {
+            "market": "spot", "trading_mode": "live", "balances": balances, "source": "weex_private_rest",
+        }
+        if type(request_time := raw.get("requestTime")) is int:
+            result["request_time"] = request_time
+        return add_http_status(result, payload)
 
     def get_positions(
         self,
@@ -770,39 +826,68 @@ class WeexAccountRestAdapter:
         body: dict[str, Any],
         credential: Any,
     ) -> Any:
-        base_url = self.spot_base_url if market == "spot" else self.futures_base_url
-        query_string = urlencode(query, doseq=True)
-        body_string = _compact_json(body) if method != "GET" else ""
-        timestamp_ms = str(int(self.time_func() * 1000))
-        signature = _sign(
-            api_secret=credential.api_secret,
-            timestamp_ms=timestamp_ms,
+        return _signed_rest_request(
+            base_url=self.spot_base_url if market == "spot" else self.futures_base_url,
             method=method,
             path=path,
-            query_string=query_string,
-            body=body_string,
+            query=query,
+            body=body,
+            credential=credential,
+            timeout_seconds=self.timeout_seconds,
+            locale=self.locale,
+            time_func=self.time_func,
+            transport=self.transport,
+            user_agent="weex-mcp/0.1 account-readonly",
         )
-        url = f"{base_url}{path}"
-        if query_string:
-            url = f"{url}?{query_string}"
-        prepared = {
-            "method": method,
-            "url": url,
-            "headers": {
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "locale": self.locale,
-                "User-Agent": "weex-mcp/0.1 account-readonly",
-                "ACCESS-KEY": credential.api_key,
-                "ACCESS-PASSPHRASE": credential.api_passphrase,
-                "ACCESS-TIMESTAMP": timestamp_ms,
-                "ACCESS-SIGN": signature,
-            },
-            "data": body_string.encode("utf-8") if body_string else None,
-            "query": query,
-            "body": body,
-        }
-        return decode_json_transport(self.transport(prepared, self.timeout_seconds))
+
+
+def _signed_rest_request(
+    *,
+    base_url: str,
+    method: str,
+    path: str,
+    query: dict[str, Any],
+    body: dict[str, Any],
+    credential: Any,
+    timeout_seconds: float,
+    locale: str,
+    time_func: Callable[[], float],
+    transport: PreparedTransport,
+    user_agent: str,
+    parse_float: Callable[[str], Any] | None = None,
+) -> WeexRestPayload:
+    query_string = urlencode(query, doseq=True)
+    body_string = _compact_json(body) if method != "GET" else ""
+    timestamp_ms = str(int(time_func() * 1000))
+    signature = _sign(
+        api_secret=credential.api_secret,
+        timestamp_ms=timestamp_ms,
+        method=method,
+        path=path,
+        query_string=query_string,
+        body=body_string,
+    )
+    url = f"{base_url}{path}"
+    if query_string:
+        url = f"{url}?{query_string}"
+    prepared = {
+        "method": method,
+        "url": url,
+        "headers": {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "locale": locale,
+            "User-Agent": user_agent,
+            "ACCESS-KEY": credential.api_key,
+            "ACCESS-PASSPHRASE": credential.api_passphrase,
+            "ACCESS-TIMESTAMP": timestamp_ms,
+            "ACCESS-SIGN": signature,
+        },
+        "data": body_string.encode("utf-8") if body_string else None,
+        "query": query,
+        "body": body,
+    }
+    return decode_json_transport(transport(prepared, timeout_seconds), parse_float=parse_float)
 
 
 def _default_transport(prepared: dict[str, Any], timeout_seconds: float) -> WeexHttpResponse:

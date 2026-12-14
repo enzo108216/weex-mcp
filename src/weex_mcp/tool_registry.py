@@ -718,11 +718,23 @@ def _set_schema_field_description(value: Any, field: str, description: str) -> N
         _set_schema_field_description(item, field, description)
 
 
+def _funding_balances_tool() -> ToolDefinition:
+    return ToolDefinition(
+        name="account_get_funding_balances",
+        title="Get Funding account balances",
+        module="account",
+        permission="ACCOUNT_DETAILS",
+        description="List Funding account balances, optionally for one coin, with amounts as decimal strings.",
+        input_schema=_direct_object_schema({"coin": _direct_nonempty_string_schema()}),
+    )
+
+
 def build_default_registry(
     *,
     enabled_modules: Iterable[str] | None = None,
     pure_trade: bool = False,
     allow_dual_order_ids: bool = False,
+    include_funding_assets: bool = False,
 ) -> ToolRegistry:
     active_modules = (
         _DEFAULT_MODULE_NAMES
@@ -1560,6 +1572,8 @@ def build_default_registry(
             ToolDefinition(name="account_get_transfer_records", module="account", permission="USER_DATA", description="Get read-only Spot account transfer history.", input_schema=account_transfer_records_schema),
             *_direct_tool_definitions(pure_trade=pure_trade, allow_dual_cancel=allow_dual_order_ids),
         ]
+    if include_funding_assets:
+        tool_definitions.append(_funding_balances_tool())
     return ToolRegistry([tool for tool in tool_definitions if tool.module in active_modules])
 
 

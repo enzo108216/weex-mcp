@@ -9,6 +9,7 @@ from .secret_provider import SecretProvider
 from .service import McpService, build_default_service
 from .settings import Settings
 from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
+from .tools.broker_management import broker_management_tools
 from .tools.broker_oauth import BrokerOAuthWorkflow
 
 __all__ = ["build_broker_oauth_service", "build_broker_service"]
@@ -44,12 +45,16 @@ def build_broker_service(
         modules.add("account")
     if trade_enabled:
         modules.add("trade")
-    base = build_default_registry(enabled_modules=modules, pure_trade=True)
+    base = build_default_registry(
+        enabled_modules=modules, pure_trade=True, include_funding_assets=secret_provider is not None,
+    )
     tools = [
         definition
         for tool in base.list_tools()
         if (definition := base.get_tool(tool["name"])) is not None
     ]
+    if secret_provider is not None and settings.broker_management_enabled:
+        tools.extend(broker_management_tools())
     return build_default_service(
         settings=settings,
         trade_enabled=trade_enabled,

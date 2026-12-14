@@ -39,10 +39,16 @@ class Settings:
     service_auth_token: str = field(default="", repr=False)
     allowed_origins: tuple[str, ...] = ()
     audit_log_file: str = ""
+    wallet_enabled: bool = False
+    broker_management_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.trade_enabled, bool):
             raise SettingsError("trade_enabled must be a boolean.")
+        if not isinstance(self.wallet_enabled, bool):
+            raise SettingsError("wallet_enabled must be a boolean.")
+        if not isinstance(self.broker_management_enabled, bool):
+            raise SettingsError("broker_management_enabled must be a boolean.")
         object.__setattr__(self, "server_name", _normalize_non_empty_text(self.server_name, "server_name"))
         object.__setattr__(self, "server_version", _normalize_non_empty_text(self.server_version, "server_version"))
         object.__setattr__(
@@ -114,6 +120,10 @@ class Settings:
 
         return cls(
             trade_enabled=_parse_bool(source, "WEEX_TRADE_ENABLED", defaults.trade_enabled),
+            wallet_enabled=_parse_bool(source, "WEEX_WALLET_ENABLED", defaults.wallet_enabled),
+            broker_management_enabled=_parse_bool(
+                source, "WEEX_BROKER_MANAGEMENT_ENABLED", defaults.broker_management_enabled,
+            ),
             server_name=server_name,
             server_version=defaults.server_version,
             protocol_version=defaults.protocol_version,

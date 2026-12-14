@@ -157,7 +157,8 @@ class CloudRuntimeTests(unittest.TestCase):
             status, data = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=listed_body))
             self.assertEqual(status, 200)
             names = {tool["name"] for tool in json.loads(data)["result"]["tools"]}
-            self.assertEqual(len(names), 45)
+            self.assertEqual(len(names), 46)
+            self.assertIn("account_get_funding_balances", names)
             self.assertIn("trade_place_order", names)
             self.assertNotIn("broker_oauth_generate_authorization_url", names)
             status, data = asyncio.run(_call_asgi(app, method="POST", path="/mcp", headers=headers, request_body=body))

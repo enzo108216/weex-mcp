@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 from . import __version__
 from .adapters.account import AccountAdapter, WeexAccountRestAdapter
+from .adapters.broker_management import WeexBrokerManagementRestAdapter
 from .adapters.market import MarketPriceAdapter, WeexMarketRestAdapter
 from .adapters.partner import PartnerAdapter, PartnerAdapterError, WeexPartnerRestAdapter
 from .adapters.trade_guard import FailClosedTradeAdapter, TradeGuardAdapter
 from .adapters.trade_rest import WeexTradeRestAdapter
+from .adapters.wallet import WeexWalletRestAdapter
 from .audit import AuditSink, FileAuditSink, LoggingAuditSink
 from .compatibility import (
     build_boundary_static_manifest,
@@ -37,13 +39,14 @@ from .response import (
 from .schema_validation import SchemaValidationError, validate_tool_arguments
 from .secret_provider import SecretProvider, UnconfiguredSecretProvider
 from .settings import Settings
-from .tool_registry import ToolDefinition, ToolRegistry, build_default_registry
+from .tool_registry import ToolDefinition, ToolRegistry, _funding_balances_tool, build_default_registry
 from .tools.account import (
     get_balance,
     get_bills,
     get_commission_rate,
     get_conditional_orders,
     get_config,
+    get_funding_balances,
     get_orders,
     get_position,
     get_positions,
@@ -51,6 +54,7 @@ from .tools.account import (
     get_trades,
     get_transfer_records,
 )
+from .tools.broker_management import broker_management_tools, call_broker_management
 from .tools.market import (
     get_advanced_klines,
     get_book_ticker,
@@ -83,6 +87,7 @@ from .tools.trade import (
 from .tools.trade import (
     prepare_mutation as prepare_direct_mutation,
 )
+from .tools.wallet import transfer_self, wallet_transfer_self_tool
 from .trade_execution import (
     PreparedMutation,
     execute_granted_mutation,
@@ -94,6 +99,40 @@ if TYPE_CHECKING:
 LEGACY_PROTOCOL_VERSIONS = ("2025-06-18", "2025-11-25")
 _PROFILES_WITHOUT_TRADE_WORKFLOW = frozenset({"standalone", "broker_server"})
 _NAMED_RUNTIME_PROFILES = _PROFILES_WITHOUT_TRADE_WORKFLOW | {"embedded"}
+_BOUND_MODULES = frozenset({"account", "partner", "trade", "wallet", "broker_management"})
+_FUNDING_TOOL = "account_get_funding_balances"
+_WALLET_TOOL = "wallet_transfer_self"
+_BROKER_STRUCTURED_ONLY = frozenset({
+    "broker_oauth_generate_authorization_url",
+    "broker_oauth_exchange_code_for_api_key",
+    "broker_management_register_user",
+    "broker_management_create_api_key",
+})
+
+
+def _validate_direct_account_extensions(
+    registry: ToolRegistry,
+    *,
+    settings: Settings,
+    wallet_adapter: WeexWalletRestAdapter | None,
+    broker_management_adapter: WeexBrokerManagementRestAdapter | None,
+) -> None:
+    for tool in registry.list_tools():
+        name, module = tool["name"], tool["_meta"]["com.weex/mcp"]["module"]
+        if name == _FUNDING_TOOL:
+            definitions = [_funding_balances_tool()]
+        elif module == "wallet" or name.startswith("wallet_"):
+            if not settings.wallet_enabled or wallet_adapter is None:
+                raise ValueError("Wallet tools require an enabled, bound Wallet composition.")
+            definitions = [wallet_transfer_self_tool()]
+        elif module == "broker_management" or name.startswith("broker_management_"):
+            if not settings.broker_management_enabled or broker_management_adapter is None:
+                raise ValueError("Broker management tools require an enabled, bound Broker composition.")
+            definitions = broker_management_tools()
+        else:
+            continue
+        if not any(tool == definition.to_mcp_tool() for definition in definitions):
+            raise ValueError(f"Invalid direct Account extension tool contract: {name}.")
 
 
 def _validate_named_trade_registry(runtime_profile: str, registry: ToolRegistry) -> None:
@@ -135,6 +174,8 @@ class McpService:
         grant_consumer: GrantConsumer,
         audit_sink: AuditSink,
         broker_workflow: BrokerOAuthWorkflow | None = None,
+        wallet_adapter: WeexWalletRestAdapter | None = None,
+        broker_management_adapter: WeexBrokerManagementRestAdapter | None = None,
     ):
         has_broker_tools = any(
             tool["name"].startswith("broker_oauth_")
@@ -147,6 +188,10 @@ class McpService:
         elif has_broker_tools or broker_workflow is not None:
             raise ValueError("Broker OAuth tools require the explicit Broker composition.")
         _validate_named_trade_registry(runtime_profile, registry)
+        _validate_direct_account_extensions(
+            registry, settings=settings,
+            wallet_adapter=wallet_adapter, broker_management_adapter=broker_management_adapter,
+        )
         self.settings = settings
         self.runtime_profile = runtime_profile
         self.registry = registry
@@ -157,6 +202,8 @@ class McpService:
         self.grant_consumer = grant_consumer
         self.audit_sink = audit_sink
         self._broker_workflow = broker_workflow
+        self._wallet_adapter = wallet_adapter
+        self._broker_management_adapter = broker_management_adapter
         self.compatibility_manifest = build_compatibility_manifest(
             package_version=__version__,
             runtime_profile=runtime_profile,
@@ -304,6 +351,8 @@ class McpService:
                 ("account", "read-only account queries"),
                 ("partner", "read-only Partner queries"),
                 ("broker", "Broker OAuth authorization and API key binding"),
+                ("wallet", "same-account Wallet transfers"),
+                ("broker_management", "Broker subaccount and internal transfer operations"),
                 (
                     "trade",
                     "account-authorized trading" if self.runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW
@@ -336,9 +385,12 @@ class McpService:
             else not isinstance(self.trade_adapter, FailClosedTradeAdapter)
         )
         grant_ready = pure_trade or not isinstance(self.grant_consumer, FailClosedGrantConsumer)
-        mutation_ready = (
-            trade_present and adapter_ready and grant_ready
+        direct_extension_ready = any(
+            tool["_meta"]["com.weex/mcp"]["module"] in {"wallet", "broker_management"}
+            and not tool["annotations"]["readOnlyHint"]
+            for tool in tools
         )
+        mutation_ready = (trade_present and adapter_ready and grant_ready) or direct_extension_ready
         action_required = []
         if trade_present and not adapter_ready:
             action_required.append("configure_trade_adapter")
@@ -457,13 +509,13 @@ class McpService:
                     payload=payload,
                 )
                 if tool is not None
-                and tool.module in {"account", "partner", "trade"}
+                and tool.module in _BOUND_MODULES
                 and isinstance(context, AuthenticatedInvocationContext)
                 else None
             )
             broker_success = (
                 self.runtime_profile == "broker_server"
-                and name in {"broker_oauth_generate_authorization_url", "broker_oauth_exchange_code_for_api_key"}
+                and name in _BROKER_STRUCTURED_ONLY
                 and payload.get("ok") is True
             )
             response = self._jsonrpc_result(
@@ -518,7 +570,7 @@ class McpService:
         if tool is None:
             return error_response("unknown_tool", "Unknown tool.")
 
-        if tool.module in {"account", "partner", "trade"} and (
+        if tool.module in _BOUND_MODULES and (
             not isinstance(context, AuthenticatedInvocationContext)
             or context.account_binding is None
             or context.credential_binding is None
@@ -551,7 +603,7 @@ class McpService:
                     ),
                 ),
             )
-        if tool.module in {"account", "partner", "trade"}:
+        if tool.module in _BOUND_MODULES:
             assert isinstance(context, AuthenticatedInvocationContext)
             assert context.account_binding is not None
             market = str(arguments.get("market") or "").strip().lower()
@@ -580,6 +632,10 @@ class McpService:
         except SchemaValidationError as exc:
             if tool.module == "broker":
                 return error_response("invalid_arguments", "The Broker OAuth request is invalid.")
+            if tool.module == "broker_management":
+                return self._finish_tool(
+                    tool, arguments, context, error_response("invalid_arguments", "The Broker management request is invalid."),
+                )
             return self._finish_tool(
                 tool,
                 arguments,
@@ -688,6 +744,12 @@ class McpService:
                 "Authenticated invocation context is required for this tool.",
             )
 
+        if name == _WALLET_TOOL and self._wallet_adapter is not None:
+            return transfer_self(arguments, context, adapter=self._wallet_adapter)
+        if name.startswith("broker_management_") and self._broker_management_adapter is not None:
+            return call_broker_management(name, arguments, context, adapter=self._broker_management_adapter)
+        if name == _FUNDING_TOOL:
+            return get_funding_balances(arguments, context, adapter=self.account_adapter)
         if name == "account_get_balance":
             return get_balance(arguments, context, adapter=self.account_adapter)
         if name == "account_get_positions":
@@ -751,7 +813,7 @@ class McpService:
         context: AuthenticatedInvocationContext | None,
         result: dict[str, Any],
     ) -> dict[str, Any]:
-        if tool.module not in {"account", "partner", "trade"}:
+        if tool.module not in _BOUND_MODULES:
             return result
         event: dict[str, Any] = {
             "tool_name": tool.name,
@@ -809,7 +871,33 @@ def build_default_service(
             pure_trade=runtime_profile in _PROFILES_WITHOUT_TRADE_WORKFLOW,
             allow_dual_order_ids=runtime_profile == "embedded",
         )
-    active_secret_provider = secret_provider or UnconfiguredSecretProvider()
+    active_secret_provider = secret_provider if secret_provider is not None else UnconfiguredSecretProvider()
+    wallet_adapter = None
+    broker_management_adapter = None
+    direct_extensions = {
+        tool["name"] for tool in active_registry.list_tools()
+        if tool["name"] == _FUNDING_TOOL or tool["name"].startswith(("wallet_", "broker_management_"))
+    }
+    if direct_extensions and secret_provider is None:
+        raise ValueError("Direct Account extensions require a configured SecretProvider.")
+    if _WALLET_TOOL in direct_extensions and runtime_profile == "standalone" and settings.wallet_enabled:
+        wallet_adapter = WeexWalletRestAdapter(
+            secret_provider=active_secret_provider,
+            spot_base_url=settings.spot_base_url,
+            timeout_seconds=settings.account_timeout_seconds,
+            locale=settings.request_locale,
+        )
+    if (
+        any(name.startswith("broker_management_") for name in direct_extensions)
+        and runtime_profile == "broker_server"
+        and settings.broker_management_enabled
+    ):
+        broker_management_adapter = WeexBrokerManagementRestAdapter(
+            secret_provider=active_secret_provider,
+            spot_base_url=settings.spot_base_url,
+            timeout_seconds=settings.account_timeout_seconds,
+            locale=settings.request_locale,
+        )
     active_market_adapter: MarketPriceAdapter
     if market_adapter is not None:
         active_market_adapter = market_adapter
@@ -874,4 +962,6 @@ def build_default_service(
         grant_consumer=grant_consumer or FailClosedGrantConsumer(),
         audit_sink=active_audit_sink,
         broker_workflow=broker_workflow,
+        wallet_adapter=wallet_adapter,
+        broker_management_adapter=broker_management_adapter,
     )

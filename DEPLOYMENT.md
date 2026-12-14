@@ -22,15 +22,14 @@ fallback, shadow write, or dual send is allowed.
 
 | Composition | Effective catalog | Private boundary |
 | --- | ---: | --- |
-| Standalone MCP (`standalone`): stdio or HTTP | 20 listed; 31 with an account; 45 with Trade | Partner requires a startup-bound account; HTTP requires a service token |
+| Standalone MCP (`standalone`): stdio or HTTP | 20 listed; 32 with an account; +14 Trade, +1 Wallet | Partner requires a startup-bound account; HTTP requires a service token |
 | Embedded host (`embedded`): trusted Python library integration | 31 reads; 45 with Trade enabled | Trusted context, credential binding, and one-shot grant for writes |
-| Broker Cloud Deployment (`broker_server`): HTTP or Broker embedding | 22 listed; 33 with private reads; 47 with Trade | Broker Host supplies verified tenant, account and credential bindings; OAuth-only library entry still has two tools |
+| Broker Cloud Deployment (`broker_server`): HTTP or Broker embedding | 22 listed; 34 with private reads; +14 Trade, +8 Broker management | Broker Host supplies verified tenant, account and credential bindings; OAuth-only library entry still has two tools |
 
 The 38-definition non-Partner registry is a library projection, not the basic
 runtime catalog. Only `serve` consults `WEEX_MCP_PROFILE`; unset or
 `default` keeps the basic Market catalog and its existing discovery identity.
-Use `build_embedded_service` for the `embedded` identity. The current Skill
-builder retains its `local_user` identity. If a named mode's Spot origin is
+The paired Skill uses `build_embedded_service` with the `embedded` identity. If a named mode's Spot origin is
 outside the Partner policy, only the Partner adapter is unavailable; the
 other tools keep their configured routes.
 
@@ -206,11 +205,40 @@ When configured, `WEEX_SERVICE_AUTH_TOKEN` enables the existing bearer check.
 When omitted, `serve` adds no bearer check. Keep this endpoint private to the
 Broker backend, which controls access in either case.
 
+### Funding, Wallet, and Broker management
+
+Funding is included with the Account tools of a bound Standalone instance or
+Broker Host. It uses the configured Spot origin and returns exact decimal
+strings. Embedded catalogs and the existing Skill package pin are unchanged.
+
+`WEEX_WALLET_ENABLED=true` adds one same-UID transfer tool in bound
+Standalone. `WEEX_BROKER_MANAGEMENT_ENABLED=true` adds the eight management
+tools to a Broker Host built with a SecretProvider and verified account
+context. Both settings default to false. For Compose, put the Wallet
+setting in the service environment file. The service bearer and OAuth client
+credentials are not substitutes for the signed account credentials. The
+Broker backend must authorize calls before supplying the bound context and
+keep this service within the trusted backend. Disabling
+either flag and restarting removes those tools.
+
+Each call sends one signed Spot REST request to the configured origin. OpenAPI
+enforces transfer permissions, Broker account ownership, and IP restrictions.
+The Broker cross-UID permission differs between some OpenAPI docs and source
+versions; verify the deployed contract before enabling writes. A transfer
+submission ID is a receipt, not proof of arrival. Preserve the caller's
+request ID to reconcile unknown results; MCP does not retry or read back.
+
+Registration and Key creation return the complete approved credential values
+only in `structuredContent`. The Broker Host must consume that result in a
+trusted backend, control any model-facing projection, and avoid logging
+request bodies, signatures or full results. MCP does not store these secrets.
+
 ## Audit and logging
 
 If `WEEX_AUDIT_LOG_FILE` is set, the service writes one redacted technical
-event for each Account, Partner, or Trade tool call. The Broker Host owns Broker flow auditing. Business responses do not carry internal
-identity or audit payloads. Raw keys, secrets, passphrases, and credential
+event for each Account, Partner, Trade, Wallet, or Broker management call.
+The Broker Host owns OAuth flow auditing. Business responses do not carry
+internal identity or audit payloads. Raw keys, secrets, passwords, passphrases, and credential
 references must not enter logs.
 
 The default Compose mount maps `./logs` to `/var/log/weex-mcp`. Protect,

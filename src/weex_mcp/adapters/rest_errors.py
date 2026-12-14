@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,7 +95,11 @@ def raise_for_weex_business_error(payload: Any, *, allow_integer_zero: bool = Tr
     )
 
 
-def decode_json_transport(value: bytes | WeexHttpResponse) -> WeexRestPayload:
+def decode_json_transport(
+    value: bytes | WeexHttpResponse,
+    *,
+    parse_float: Callable[[str], Any] | None = None,
+) -> WeexRestPayload:
     if isinstance(value, WeexHttpResponse):
         body = value.body
         status: int | None = value.status
@@ -105,7 +110,7 @@ def decode_json_transport(value: bytes | WeexHttpResponse) -> WeexRestPayload:
         raise TypeError("WEEX REST transport returned an invalid result.")
     decoded = body.decode("utf-8", errors="replace")
     try:
-        payload = json.loads(decoded)
+        payload = json.loads(decoded, parse_float=parse_float)
     except json.JSONDecodeError:
         if status is not None:
             code = "invalid_response" if 200 <= status < 300 else f"http_{status}"

@@ -117,7 +117,7 @@ class BrokerRuntimeTests(unittest.TestCase):
         from weex_mcp.broker import build_broker_service
         from weex_mcp.settings import Settings
 
-        for provider, enabled, count in ((None, True, 22), (Mock(), False, 33), (Mock(), True, 47)):
+        for provider, enabled, count in ((None, True, 22), (Mock(), False, 34), (Mock(), True, 48)):
             with self.subTest(credentials_configured=provider is not None, trade_enabled=enabled):
                 service = build_broker_service(settings=Settings(trade_enabled=enabled), secret_provider=provider)
                 listed = rpc(service, "tools/list")["result"]["tools"]
@@ -126,6 +126,7 @@ class BrokerRuntimeTests(unittest.TestCase):
                 self.assertEqual(sum(name.startswith("partner_") for name in names), 7)
                 self.assertTrue({START, EXCHANGE}.issubset(names))
                 self.assertEqual("account_get_balance" in names, provider is not None)
+                self.assertEqual("account_get_funding_balances" in names, provider is not None)
                 self.assertEqual("trade_place_order" in names, provider is not None and enabled)
 
     def test_standalone_and_broker_reject_the_embedded_trade_workflow(self) -> None:
