@@ -255,6 +255,43 @@ class BrokerManagementTests(unittest.TestCase):
                 self.provider.resolve.assert_not_called()
                 transport.assert_not_called()
 
+    def test_permission_update_requires_the_requested_authorities_in_the_receipt(self):
+        for requested, returned in (
+            (["accountDetails"], ["TRANSFER"]),
+            (["ACCOUNT_DETAILS"], ["ACCOUNT_DETAILS", "TRANSFER"]),
+            (["ACCOUNT_DETAILS", "TRANSFER"], ["ACCOUNT_DETAILS"]),
+            (["ACCOUNT_DETAILS"], []),
+            (["ACCOUNT_DETAILS"], ["ACCOUNT_DETAILS", 7]),
+            ([], []),
+            (["unknownPermission"], ["unknownPermission"]),
+        ):
+            with self.subTest(requested=requested, returned=returned):
+                transport = Mock(return_value=WeexHttpResponse(200, json.dumps({
+                    "code": "00000",
+                    "data": {"subUserId": int(_UID), "authorities": returned},
+                }).encode()))
+                result = self._call("update_api_key_permissions",
+                                    {"sub_user_id": _UID, "api_key": _API_KEY, "authorities": requested},
+                                    adapter=self._adapter(transport))
+                transport.assert_called_once()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "write_outcome_unknown")
+
+    def test_permission_update_accepts_the_same_scope_after_alias_normalization(self):
+        requested = [" accountDetails ", "spotTrading", "FuturesTrading", "transfer", "withdraw"]
+        returned = ["WITHDRAW", "TRANSFER", "FUTURES_TRADING", "SPOT_TRADING", "ACCOUNT_DETAILS"]
+        transport = Mock(return_value=WeexHttpResponse(200, json.dumps({
+            "code": "00000",
+            "data": {"subUserId": int(_UID), "authorities": returned},
+        }).encode()))
+        result = self._call("update_api_key_permissions",
+                            {"sub_user_id": _UID, "api_key": _API_KEY, "authorities": requested},
+                            adapter=self._adapter(transport))
+        transport.assert_called_once()
+        self.assertEqual(json.loads(transport.call_args.args[0]["data"])["authorities"], requested)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["data"]["authorities"], returned)
+
     def test_status_receipt_does_not_confirm_an_opposite_action_or_state(self):
         for operation, arguments, unexpected, expected_error in (
             ("get_user_status", {"sub_user_id": _UID, "action": 1},

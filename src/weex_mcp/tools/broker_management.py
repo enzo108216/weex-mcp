@@ -95,6 +95,17 @@ _OPERATIONS = {
         "DELETE", f"{_ACCOUNT}/apiKey", "Delete a specific Broker subaccount API key.", ("sub_user_id", "api_key"),
     ),
 }
+# Enum names and aliases accepted by the OpenAPI Account Center.
+_AUTHORITY_ALIASES = {
+    "account_details": "ACCOUNT_DETAILS",
+    "accountdetails": "ACCOUNT_DETAILS",
+    "spot_trading": "SPOT_TRADING",
+    "spottrading": "SPOT_TRADING",
+    "futures_trading": "FUTURES_TRADING",
+    "futurestrading": "FUTURES_TRADING",
+    "transfer": "TRANSFER",
+    "withdraw": "WITHDRAW",
+}
 _IDENTIFIERS = frozenset({"subUserId", "receiveUid", "receiveAccount"})
 _SENSITIVE_INPUTS = frozenset({"api_key", "passphrase", "password"})
 _PROVIDER_ERROR_CODES = frozenset({
@@ -296,6 +307,20 @@ def _created_key_result(data: dict[str, Any], arguments: dict[str, Any], secrets
     }}
 
 
+def _authority_set(value: Any) -> set[str] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    authorities: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            return None
+        authority = _AUTHORITY_ALIASES.get(item.strip().lower())
+        if authority is None:
+            return None
+        authorities.add(authority)
+    return authorities
+
+
 def _valid_result(name: str, data: dict[str, Any], arguments: dict[str, Any]) -> bool:
     if name == "transfer":
         return _nonempty_text(data.get("clientWithdrawId"))
@@ -312,7 +337,8 @@ def _valid_result(name: str, data: dict[str, Any], arguments: dict[str, Any]) ->
     if name == "update_user_status":
         return type(data.get("status")) is int and data["status"] == arguments["status"]
     if name == "update_api_key_permissions":
-        return isinstance(data.get("authorities"), list)
+        requested = _authority_set(arguments.get("authorities"))
+        return requested is not None and requested == _authority_set(data.get("authorities"))
     return data.get("apiKey") == arguments.get("api_key")
 
 
