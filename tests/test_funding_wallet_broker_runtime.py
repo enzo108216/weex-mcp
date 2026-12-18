@@ -202,6 +202,26 @@ class FundingWalletBrokerRuntimeTests(unittest.TestCase):
                 service.prepare_mutation(tool_name=_WALLET, arguments={**_WALLET_ARGS, **fields}, invocation_context=context)
         provider.resolve.assert_not_called()
 
+    def test_embedded_wallet_prepare_reports_missing_fields_before_resolving_credentials(self) -> None:
+        provider = _provider()
+        context = authenticated_context(host_policy_capabilities=frozenset({"wallet.spot.transfer_self"}),
+                                        upstream_permission_evidence={"transfer": "verified"})
+        service = build_embedded_service(settings=Settings(wallet_enabled=True), secret_provider=provider)
+        cases = (
+            (("from_account_type",), "Missing required field: from_account_type"),
+            (("to_account_type",), "Missing required field: to_account_type"),
+            (("coin",), "Missing required field: coin"),
+            (("amount",), "Missing required field: amount"),
+            (("from_account_type", "amount"), "Missing required fields: from_account_type, amount"),
+        )
+        for fields, message in cases:
+            with self.subTest(fields=fields):
+                arguments = {key: value for key, value in _WALLET_ARGS.items() if key not in fields}
+                with self.assertRaises(PreparedMutationError) as failure:
+                    service.prepare_mutation(tool_name=_WALLET, arguments=arguments, invocation_context=context)
+                self.assertEqual(str(failure.exception), message)
+        provider.resolve.assert_not_called()
+
     def test_embedded_wallet_prepare_requires_a_spot_wallet_binding_and_transfer_permission(self) -> None:
         from weex_mcp.secret_provider import SecretProviderError
 

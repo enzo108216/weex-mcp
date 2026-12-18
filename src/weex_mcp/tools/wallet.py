@@ -113,6 +113,10 @@ def _validate_wallet_arguments(arguments: dict[str, Any]) -> None:
         validate_tool_arguments(arguments, wallet_transfer_self_tool().input_schema)
     except SchemaValidationError as exc:
         raise PreparedMutationError(str(exc)) from exc
+    missing = [field for field in _REQUIRED_FIELDS if field not in arguments]
+    if missing:
+        label = "field" if len(missing) == 1 else "fields"
+        raise PreparedMutationError(f"Missing required {label}: {', '.join(missing)}")
     if arguments["from_account_type"] == arguments["to_account_type"]:
         raise PreparedMutationError("Wallet source and destination must be different account types.")
     amount = arguments["amount"]
