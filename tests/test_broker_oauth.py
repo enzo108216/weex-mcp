@@ -433,6 +433,9 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
             (403, b'{"code":"81001","data":{"code":"OK"}}', "api_key_already_bound", "81001"),
             (403, b'{"code":"81000"}', "api_key_creation_failed", "81000"),
             (408, b'{"code":0,"data":{"code":"81001"}}', "api_key_creation_result_unknown", None),
+            (429, b"", "api_key_creation_result_unknown", None),
+            (429, b"Too Many Requests", "api_key_creation_result_unknown", None),
+            (429, b'{"code":"81001"}', "api_key_creation_result_unknown", "81001"),
         )
         for status, body, expected, upstream_code in cases:
             with self.subTest(status=status, expected=expected):
@@ -468,28 +471,31 @@ class BrokerOAuthAdapterTests(unittest.TestCase):
         from weex_mcp.adapters.broker_oauth import BrokerOAuthError, WeexBrokerOAuthAdapter
 
         body = b'{"code":"00000","data":{"accessToken":"MUST_NOT_BE_USED"}}'
-        http_error = HTTPError(
-            "https://gateway.weex.com/v1/oauth/token",
-            400,
-            "Bad Request",
-            hdrs=None,
-            fp=io.BytesIO(body),
-        )
-        adapter = WeexBrokerOAuthAdapter()
-
-        with patch("weex_mcp.adapters.broker_oauth._open_no_redirect", side_effect=http_error) as mocked_urlopen:
-            with self.assertRaises(BrokerOAuthError) as ctx:
-                adapter.exchange_code_for_api_key(
-                    client_id="client",
-                    client_secret="secret",
-                    redirect_uri="https://merchant.example.com/callback",
-                    code="code",
-                    code_verifier=RFC7636_VERIFIER,
+        for status in (400, 429):
+            with self.subTest(status=status):
+                http_error = HTTPError(
+                    "https://gateway.weex.com/v1/oauth/token",
+                    status,
+                    "Fixture error",
+                    hdrs=None,
+                    fp=io.BytesIO(body),
                 )
+                adapter = WeexBrokerOAuthAdapter()
 
-        self.assertEqual(ctx.exception.code, "token_exchange_failed")
-        self.assertEqual(mocked_urlopen.call_count, 1)
-        self.assertTrue(http_error.fp.closed)
+                with patch("weex_mcp.adapters.broker_oauth._open_no_redirect", side_effect=http_error) as mocked_urlopen:
+                    with self.assertRaises(BrokerOAuthError) as ctx:
+                        adapter.exchange_code_for_api_key(
+                            client_id="client",
+                            client_secret="secret",
+                            redirect_uri="https://merchant.example.com/callback",
+                            code="code",
+                            code_verifier=RFC7636_VERIFIER,
+                        )
+
+                self.assertEqual(ctx.exception.code, "token_exchange_failed")
+                self.assertEqual(ctx.exception.stage, "token_exchange")
+                self.assertEqual(mocked_urlopen.call_count, 1)
+                self.assertTrue(http_error.fp.closed)
 
     def test_missing_access_token_stops_before_create_api(self):
         from weex_mcp.adapters.broker_oauth import BrokerOAuthError, WeexBrokerOAuthAdapter

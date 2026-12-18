@@ -130,6 +130,17 @@ class ToolSchemaTests(unittest.TestCase):
         self.assertIn("limit", schema["properties"])
         self.assertEqual(len(schema["oneOf"]), 2)
 
+    def test_kline_schema_describes_limit_as_futures_only(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry().list_tools()}
+        schema = tools["market_get_klines"]["inputSchema"]
+        futures = next(variant for variant in schema["oneOf"] if variant["title"] == "Futures K-lines")
+        for properties in (schema["properties"], futures["properties"]):
+            with self.subTest(properties=properties):
+                self.assertIn("Futures only", properties["limit"]["description"])
+                self.assertIn("decimal string", properties["limit"]["description"])
+
     def test_market_schemas_express_depth_and_kline_catalog_ranges(self):
         from weex_mcp.schema_validation import SchemaValidationError, validate_tool_arguments
         from weex_mcp.tool_registry import build_default_registry
@@ -147,6 +158,7 @@ class ToolSchemaTests(unittest.TestCase):
         validate_tool_arguments({"market": "futures", "symbol": "BTCUSDT", "interval": "12h", "limit": "1000"}, klines)
         invalid = (
             {"market": "spot", "symbol": "BTCUSDT", "interval": "3h"},
+            {"market": "spot", "symbol": "BTCUSDT", "interval": "1m", "limit": "10"},
             {"market": "futures", "symbol": "BTCUSDT", "interval": "2h"},
             {"market": "futures", "symbol": "BTCUSDT", "interval": "1m", "limit": "0"},
             {"market": "futures", "symbol": "BTCUSDT", "interval": "1m", "limit": "1001"},
@@ -837,6 +849,7 @@ class ToolSchemaTests(unittest.TestCase):
             )
 
         deal = tools["partner_get_referral_deal_data"]["inputSchema"]
+        self.assertEqual(deal["required"], ["start_time", "end_time"])
         self.assertNotIn("maxItems", deal["properties"]["user_ids"])
         validate_tool_arguments(
             {
@@ -846,3 +859,42 @@ class ToolSchemaTests(unittest.TestCase):
             },
             deal,
         )
+
+    def test_partner_referral_schemas_describe_required_calendar_date_pairs(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry(enabled_modules={"partner"}).list_tools()}
+        for name in ("partner_get_referral_assets", "partner_get_referral_deal_data"):
+            properties = tools[name]["inputSchema"]["properties"]
+            with self.subTest(name=name, field="start_time"):
+                self.assertEqual(
+                    properties["start_time"]["description"],
+                    "Required start date in YYYY-MM-DD format. Supply both start_time and end_time.",
+                )
+            with self.subTest(name=name, field="end_time"):
+                self.assertEqual(
+                    properties["end_time"]["description"],
+                    "Required end date in YYYY-MM-DD format. Must be on or after start_time.",
+                )
+
+    def test_partner_referral_schemas_distinguish_required_uid_and_optional_uid_filter(self):
+        from weex_mcp.tool_registry import build_default_registry
+
+        tools = {tool["name"]: tool for tool in build_default_registry(enabled_modules={"partner"}).list_tools()}
+        asset_uid = tools["partner_get_referral_assets"]["inputSchema"]["properties"]["user_id"]
+        deal_uids = tools["partner_get_referral_deal_data"]["inputSchema"]["properties"]["user_ids"]
+        with self.subTest(field="user_id"):
+            self.assertEqual(
+                asset_uid["description"],
+                "Required direct-user UID as a canonical positive signed 64-bit decimal string.",
+            )
+        with self.subTest(field="user_ids"):
+            self.assertEqual(
+                deal_uids["description"],
+                "Optional filter: a non-empty list of referral UIDs as canonical positive signed 64-bit decimal strings.",
+            )
+        with self.subTest(field="user_ids items"):
+            self.assertEqual(
+                deal_uids["items"]["description"],
+                "Referral UID as a canonical positive signed 64-bit decimal string.",
+            )

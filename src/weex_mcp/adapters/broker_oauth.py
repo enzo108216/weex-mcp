@@ -282,7 +282,7 @@ class WeexBrokerOAuthAdapter:
                 )
         except _BrokerOAuthHttpError as exc:
             upstream_code = _upstream_code_from_body(exc.body)
-            if 400 <= exc.status < 500 and exc.status != 408 and not _conflicting_create_http_body(exc.body):
+            if 400 <= exc.status < 500 and exc.status not in {408, 429} and not _conflicting_create_http_body(exc.body):
                 code_value = "api_key_already_bound" if upstream_code == "81001" else "api_key_creation_failed"
                 message = "WEEX Broker API key creation was rejected."
             else:

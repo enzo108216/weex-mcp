@@ -787,6 +787,9 @@ def build_default_registry(
             "limit": {"type": "string", "enum": ["15", "200"]},
         },
     }
+    market_klines_limit_description = (
+        "Futures only: maximum number of candlesticks requested, encoded as a decimal string from 1 through 1000."
+    )
     market_klines_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
@@ -806,7 +809,10 @@ def build_default_registry(
                 "properties": {
                     "market": {"const": "futures"},
                     "interval": {"enum": ["1m", "5m", "15m", "30m", "1h", "4h", "12h", "1d", "1w"]},
-                    "limit": _integer_string(minimum=1, maximum=1000),
+                    "limit": {
+                        **_integer_string(minimum=1, maximum=1000),
+                        "description": market_klines_limit_description,
+                    },
                 },
                 "required": ["market"],
             },
@@ -815,7 +821,10 @@ def build_default_registry(
             "market": {"type": "string", "enum": ["spot", "futures"]},
             "symbol": {"type": "string", "minLength": 1},
             "interval": {"type": "string", "enum": ["1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "1w"]},
-            "limit": _integer_string(minimum=1, maximum=1000),
+            "limit": {
+                **_integer_string(minimum=1, maximum=1000),
+                "description": market_klines_limit_description,
+            },
         },
     }
     market_exchange_info_schema: dict[str, Any] = {
@@ -1057,14 +1066,22 @@ def build_default_registry(
             },
         },
     }
+    partner_referral_start_date_schema = {
+        **partner_date_schema,
+        "description": "Required start date in YYYY-MM-DD format. Supply both start_time and end_time.",
+    }
+    partner_referral_end_date_schema = {
+        **partner_date_schema,
+        "description": "Required end date in YYYY-MM-DD format. Must be on or after start_time.",
+    }
     partner_referral_assets_schema: dict[str, Any] = {
         "type": "object",
         "additionalProperties": False,
         "required": ["user_id", "start_time", "end_time"],
         "properties": {
-            "user_id": partner_uid_schema,
-            "start_time": partner_date_schema,
-            "end_time": partner_date_schema,
+            "user_id": partner_uid_schema.copy(),
+            "start_time": partner_referral_start_date_schema,
+            "end_time": partner_referral_end_date_schema,
         },
     }
     partner_referral_deal_data_schema: dict[str, Any] = {
@@ -1075,10 +1092,16 @@ def build_default_registry(
             "user_ids": {
                 "type": "array",
                 "minItems": 1,
-                "items": partner_uid_schema,
+                "items": {
+                    **partner_uid_schema,
+                    "description": "Referral UID as a canonical positive signed 64-bit decimal string.",
+                },
+                "description": (
+                    "Optional filter: a non-empty list of referral UIDs as canonical positive signed 64-bit decimal strings."
+                ),
             },
-            "start_time": partner_date_schema,
-            "end_time": partner_date_schema,
+            "start_time": partner_referral_start_date_schema,
+            "end_time": partner_referral_end_date_schema,
         },
     }
     account_schema: dict[str, Any] = {
